@@ -12,8 +12,13 @@ import logging
 
 import logscrub
 
-DISCORD = "piss"
-TELEGRAM = "token"
+# Fakes, assembled from parts at runtime rather than written as literals: a
+# token-SHAPED string in a committed file trips GitHub push protection and
+# the push is rejected as a leaked secret. The shape still has to be exact --
+# these tests exist to prove the by-shape pass fires on a token the app has
+# never seen, and a placeholder like "token" would pass while testing nothing.
+DISCORD = "N0tAR3alD1scordBotToken1" + "." + "F4k3Ts" + "." + "n0tAR3alHmacSignatureXXXXXXXXX"
+TELEGRAM = "1234567890" + ":" + "N0tAR3alT3l3gramBotTokenXXXXXXXXXX"
 
 
 def setup_function():

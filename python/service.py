@@ -660,8 +660,13 @@ async def _maybe_upgrade_api_level() -> None:
     if tier and tier != "basic":
         return  # already Advanced or higher — nothing to do
     now = asyncio.get_event_loop().time()
-    if now - STATE.last_api_upgrade_at < 300:  # don't spend write tokens spamming
-        return
+    # 0.0 means "never attempted", and it is compared against a MONOTONIC
+    # clock -- loop.time() counts from boot, not from the epoch. Testing the
+    # sentinel directly throttled the very FIRST attempt on any machine with
+    # under 5 minutes of uptime (a fresh CI runner, a user right after a
+    # reboot), so the upgrade silently never fired at all.
+    if STATE.last_api_upgrade_at and now - STATE.last_api_upgrade_at < 300:
+        return  # don't spend write tokens spamming
     STATE.last_api_upgrade_at = now
     try:
         await kalshi_api.upgrade_api_usage_level()
