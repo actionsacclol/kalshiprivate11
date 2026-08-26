@@ -12,8 +12,8 @@ import logging
 
 import logscrub
 
-DISCORD = "MTIzNDU2Nzg5MDEyMzQ1Njc4.GaBcDe.abcdefghijklmnopqrstuvwxyz1234567"
-TELEGRAM = "123456789:AAHfSHFbEWq-abcdefghijklmnopqrstuvw"
+DISCORD = "token"
+TELEGRAM = "token"
 
 
 def setup_function():
