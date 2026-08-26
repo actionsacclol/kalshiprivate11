@@ -1,0 +1,75 @@
+name: Build Installers
+
+# Builds native installers on each OS and attaches them to a GitHub RELEASE
+# named after the package.json version (v<version>). Release assets do NOT
+# count against the Actions artifact-storage quota (which the old
+# upload-artifact approach exhausted). Runs ONLY on a version tag push or on
+# demand — never on ordinary branch pushes, so a doc commit to main can't
+# silently rebuild and replace the installers of a release users are already
+# downloading.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch: {}
+
+permissions:
+  contents: write   # create the release + upload assets
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            name: linux            # AppImage + deb
+          - os: windows-latest
+            name: windows          # nsis .exe
+          - os: macos-13
+            name: mac-intel        # x64 .dmg
+          - os: macos-latest
+            name: mac-apple-silicon # arm64 .dmg
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Node dependencies
+        run: npm install
+
+      - name: Build app, bundle backend, package installer
+        run: npm run dist
+        env:
+          # Build the macOS app unsigned — no Apple Developer cert/secrets needed.
+          # electron-builder ad-hoc signs arm64 so it still launches (right-click
+          # > Open the first time). No-op on Linux/Windows.
+          CSC_IDENTITY_AUTO_DISCOVERY: false
+
+      - name: Read version
+        id: ver
+        shell: bash
+        run: echo "version=$(node -p "require('./package.json').version")" >> "$GITHUB_OUTPUT"
+
+      - name: Attach installers to release v${{ steps.ver.outputs.version }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.ver.outputs.version }}
+          name: Krypt Trader v${{ steps.ver.outputs.version }}
+          # Four matrix jobs race to the same release; each only adds its own
+          # OS's files. overwrite_files lets a re-run replace stale assets.
+          overwrite_files: true
+          files: |
+            release/*.AppImage
+            release/*.deb
+            release/*.exe
+            release/*.blockmap
+            release/*.dmg
