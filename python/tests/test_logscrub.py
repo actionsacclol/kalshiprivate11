@@ -12,7 +12,7 @@ import logging
 
 import logscrub
 
-DISCORD = "token"
+DISCORD = "piss"
 TELEGRAM = "token"
 
 
