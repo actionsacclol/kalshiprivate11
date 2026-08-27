@@ -157,6 +157,10 @@ export const DEFAULT_CONFIG: TraderConfig = {
   remoteDiscordUserId: '',
   remoteTelegramChatId: '',
 
+  aiProvider: 'anthropic' as const,
+  aiModel: 'claude-opus-5',
+  aiWebSearch: false,
+
   terminalMaxContracts: 1000,
   terminalMaxNotionalUsd: 500.0,
   scriptMaxEntryCents: 97,

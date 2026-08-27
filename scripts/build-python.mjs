@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { existsSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { ensureVenv, run, VENV_PY, PY_DIR } from './python-utils.mjs';
@@ -86,6 +87,24 @@ run(VENV_PY, [
   '--hidden-import', 'kalshi_perps_api',
   '--hidden-import', 'perps_ws',
   '--hidden-import', 'perps_farmer',
+  // The WebSocket TLS fix. A frozen macOS Python has no usable OpenSSL
+  // default verify paths, so ws_ssl.py builds the wss:// context from
+  // certifi's CA bundle instead. certifi.where() points INSIDE the bundle,
+  // so cacert.pem has to be collected as DATA — --collect-submodules only
+  // brings the module. Without the .pem every market feed fails its
+  // handshake while REST keeps working, which is what shipped in v5: the
+  // mac app opened and never showed a price.
+  // AI market analysis. Both SDKs are lazy-imported inside ai_analyst's
+  // provider calls so the backend does not pay for them on every start, which
+  // is exactly the pattern PyInstaller's static analysis can miss. Both are
+  // pydantic-based and resolve model classes at import time, so --collect-all
+  // (data + binaries + submodules) rather than --collect-submodules alone.
+  '--hidden-import', 'ai_analyst',
+  '--collect-all', 'anthropic',
+  '--collect-all', 'openai',
+  '--hidden-import', 'ws_ssl',
+  '--hidden-import', 'certifi',
+  '--collect-data', 'certifi',
   '--collect-submodules', 'cryptography',
   '--collect-submodules', 'httpx',
   '--collect-submodules', 'websockets',
@@ -97,4 +116,33 @@ if (!existsSync(out)) {
   console.error('!! PyInstaller did not produce', out);
   process.exit(1);
 }
-console.log('>> OK \u2014 backend bundled at python/dist/krypt-trader-backend');
+// Smoke-test the FROZEN bundle before electron-builder packages it. PyInstaller
+// reports success for a bundle missing a runtime dependency: a hidden-import
+// naming an uninstalled module is only a warning, and a data file nobody
+// collected is not even that. Both then fail on the user's machine, where
+// there is no system-Python fallback to catch them.
+//
+// This gate exists because v5 shipped a macOS build in exactly that state: no
+// certifi CA bundle, so every wss:// feed failed its TLS handshake while REST
+// kept working. The app opened, looked fine, and never showed a price. Nothing
+// in the build said a word.
+const exe = join(out, process.platform === 'win32'
+  ? 'krypt-trader-backend.exe'
+  : 'krypt-trader-backend');
+console.log('>> Selftest: verifying the frozen bundle imports + has CA roots');
+const st = spawnSync(exe, ['--selftest'], { stdio: 'inherit', windowsHide: true });
+if (st.error) {
+  console.error(`!! Could not run the frozen backend selftest: ${st.error.message}`);
+  process.exit(1);
+}
+if (st.status !== 0) {
+  console.error(
+    '!! Frozen backend FAILED selftest (report above) -- refusing to ship it.\n' +
+    '!! Check that the build venv has all of python/requirements.txt and that\n' +
+    '!! scripts/build-python.mjs collects the failing module/data, then rebuild.\n' +
+    '!! Aborting before electron-builder.',
+  );
+  process.exit(1);
+}
+
+console.log('>> OK — backend bundled + selftest PASSED at python/dist/krypt-trader-backend');

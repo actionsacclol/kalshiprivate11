@@ -757,6 +757,84 @@ export interface RemoteStatus {
  *  a COLUMN, an INTERVAL — main and the python backend decide which of their
  *  hardcoded hosts to contact. That is the structural fix for SSRF; a URL
  *  validator in the middle would be the fragile one. */
+// ── AI market analysis ──────────────────────────────────────────────────
+
+export type AiProvider = 'anthropic' | 'openai';
+
+/** What the model thinks of the price, against its own fair value. Always
+ *  'unclear' when `fairValueCents` is null — a verdict with no number behind
+ *  it is a naked opinion rendered next to real prices. */
+export type AiVerdict = 'cheap' | 'rich' | 'fair' | 'unclear';
+
+export interface AiInsight {
+  heading: string;
+  body: string;
+}
+
+export interface AiCitation {
+  title: string;
+  url: string;
+}
+
+export interface AiAnalysis {
+  ticker: string;
+  provider: AiProvider;
+  model: string;
+  webSearchUsed: boolean;
+
+  summary: string;
+  drivers: AiInsight[];
+  /** What the resolution rules literally require. `null` when the market
+   *  record carried no rules text — absent, not "no traps". */
+  resolutionNotes: string | null;
+
+  /** The directional read, in cents. `null` when the model declined to commit,
+   *  which is a real answer and renders as an em dash. NEVER defaulted to 50:
+   *  a made-up fair value is the one number in this payload someone would
+   *  actually trade on. */
+  fairValueCents: number | null;
+  fairValueLowCents: number | null;
+  fairValueHighCents: number | null;
+  verdict: AiVerdict;
+  confidence: 'low' | 'medium' | 'high';
+  /** Observables that would move the estimate. The useful half of a forecast. */
+  wouldChangeMyMind: string[];
+
+  /** Sources the model actually opened, when web search was on. */
+  citations: AiCitation[];
+  /** Set ONLY when the reply could not be parsed as the expected object — it
+   *  carries what the model actually said, so a formatting miss shows the
+   *  analysis instead of throwing it away. `null` on a clean parse. */
+  raw: string | null;
+
+  inputTokens: number | null;
+  outputTokens: number | null;
+  /** `null` for providers whose per-token price we do not have. An estimate
+   *  we cannot ground is worse than no estimate. */
+  costUsd: number | null;
+  elapsedSec: number;
+  generatedAt: string;
+}
+
+export interface AiStatus {
+  provider: AiProvider;
+  model: string;
+  webSearch: boolean;
+  /** Whether the SELECTED provider has a key. */
+  hasKey: boolean;
+  /** Per provider, so Settings can show both without switching. */
+  keys: Record<AiProvider, boolean>;
+  models: Record<AiProvider, string[]>;
+  providers: AiProvider[];
+}
+
+/** Analysis is a normal outcome or a MESSAGE, never a thrown error: "set your
+ *  API key in Settings" is a state the panel renders, not a crash. */
+export type AiAnalyzeResult =
+  | { ok: true; analysis: AiAnalysis }
+  | { ok: false; error: string };
+
+
 export interface TerminalApi {
   discover: (args: {
     column: DiscoverColumn; limit?: number; refresh?: boolean;
@@ -799,4 +877,12 @@ export interface TerminalApi {
     => Promise<{ ok: boolean; message: string; transferId?: string }>;
   watchlist: () => Promise<string[]>;
   setWatched: (args: { ticker: string; watched: boolean }) => Promise<string[]>;
+
+  /** AI analysis. The renderer names a TICKER and nothing else — it cannot
+   *  send prompt text, and it cannot name a provider host. The whole prompt is
+   *  built in the backend from a market detail the backend fetched itself. */
+  aiStatus: () => Promise<AiStatus>;
+  aiSetKey: (args: { provider: AiProvider; key: string })
+    => Promise<{ ok: boolean; provider: AiProvider; hasKey: boolean }>;
+  aiAnalyze: (args: { ticker: string }) => Promise<AiAnalyzeResult>;
 }

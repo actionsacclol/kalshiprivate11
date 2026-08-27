@@ -194,6 +194,17 @@ export interface TraderConfig {
   /** Set by the Telegram pairing handshake, not typed by hand. */
   remoteTelegramChatId?: string;
 
+  /** AI market analysis (Terminal). The API KEY is deliberately not here:
+   *  it lives in the backend's encrypted credential store, because this
+   *  object is written to settings.json, which profile export and the
+   *  version-change backup both copy in the clear. */
+  aiProvider?: 'anthropic' | 'openai';
+  aiModel?: string;
+  /** Off by default. It costs more per analysis and it sends the market
+   *  question to the provider's search — a decision the user makes, not
+   *  one they discover on a bill. */
+  aiWebSearch?: boolean;
+
   terminalMaxContracts?: number;
   terminalMaxNotionalUsd?: number;
   scriptMaxEntryCents?: number;     // hard cap on any script submit price (1–99)

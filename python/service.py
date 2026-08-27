@@ -119,6 +119,7 @@ import kalshi_ws  # noqa: E402
 import spot_ws  # noqa: E402
 import terminal  # noqa: E402
 import remote  # noqa: E402
+import ai_analyst  # noqa: E402
 import remote_discord  # noqa: E402
 import remote_telegram  # noqa: E402
 from config import DEFAULT_CONFIG, merge_with_defaults  # noqa: E402
@@ -2474,6 +2475,50 @@ async def _rule_event(name: str, data: Any) -> None:
         logger.debug(f"remote rule push failed: {e}")
 
 
+# —— AI market analysis ────────────────────────────────────────
+# The renderer sends a TICKER and nothing else. It does not send the market
+# payload it already has on screen, and it cannot send prompt text: the whole
+# prompt is built here, from a detail this process fetched itself. That is the
+# same shape as every other terminal handler (invariant 3) and it means no
+# renderer path can steer what the model is asked.
+
+async def _h_ai_status(_p: dict) -> dict:
+    cfg = merge_with_defaults(dict(STATE.cfg or {}))
+    return await asyncio.to_thread(ai_analyst.status, cfg)
+
+
+async def _h_ai_set_key(p: dict) -> dict:
+    provider = str((p or {}).get("provider") or "")
+    if provider not in ai_analyst.PROVIDERS:
+        raise ValueError("provider must be anthropic or openai")
+    key = str((p or {}).get("key") or "").strip()
+    has = await asyncio.to_thread(ai_analyst.save_key, provider, key)
+    # Never the key itself, only that one was set or cleared.
+    logger.info(f"[ai] {provider} API key {'saved' if key else 'cleared'}")
+    return {"ok": True, "provider": provider, "hasKey": has}
+
+
+async def _h_ai_analyze(p: dict) -> dict:
+    ticker = str((p or {}).get("ticker") or "").strip()
+    if not ticker:
+        raise ValueError("ticker required")
+    cfg = merge_with_defaults(dict(STATE.cfg or {}))
+    detail = await terminal.market_detail(ticker)
+    try:
+        # Blocking SDK call with a 180s ceiling — web search turns one
+        # analysis into several round trips. Off the loop, or the whole
+        # backend (quotes, rules, the 15m cadence) stalls behind it.
+        analysis = await asyncio.to_thread(ai_analyst.analyze, detail, cfg)
+    except ai_analyst.AiError as e:
+        # Already written for a human. Returned rather than raised so the
+        # panel renders "set your key in Settings" as a state, not a crash.
+        return {"ok": False, "error": str(e)}
+    except Exception as e:
+        logger.warning(f"[ai] analysis failed for {ticker}: {type(e).__name__}: {e}")
+        return {"ok": False, "error": f"The analysis failed: {type(e).__name__}."}
+    return {"ok": True, "analysis": analysis}
+
+
 async def _h_remote_status(_p: dict) -> dict:
     cfg = merge_with_defaults(dict(STATE.cfg or {}))
     return {
@@ -2743,6 +2788,9 @@ _HANDLERS = {
     "terminalMicro": _h_terminal_micro,
     "terminalHosts": _h_terminal_hosts,
     "crossVenue": _h_crossvenue,
+    "aiStatus": _h_ai_status,
+    "aiSetKey": _h_ai_set_key,
+    "aiAnalyze": _h_ai_analyze,
     "remoteStatus": _h_remote_status,
     "remoteSetToken": _h_remote_set_token,
     "remotePairCode": _h_remote_pair_code,
@@ -3006,8 +3054,85 @@ async def _main() -> None:
         await _shutdown()
 
 
+# ---------------------------------------------------------------------------
+# Frozen-bundle selftest
+# ---------------------------------------------------------------------------
+# Run by scripts/build-python.mjs against the FROZEN exe, before
+# electron-builder packages it. It exists because the v5 macOS build shipped
+# broken and nobody found out until users did: every wss:// feed failed the TLS
+# handshake (no certifi CA bundle in the frozen macOS Python — see
+# python/ws_ssl.py), while REST kept working, so the app opened and simply
+# never showed a price. A build that produces a bundle like that must fail
+# LOUDLY at build time, not silently at a user's.
+#
+# Everything here is offline and platform-independent: import the modules the
+# bundle must carry, and prove the WebSocket SSL context has real CA roots in
+# it. No network, so it can't make the build flaky.
+def _selftest() -> int:
+    failures: list[str] = []
+
+    mods = [
+        "db", "scanner", "trader", "kalshi_api", "kalshi_auth", "categorize",
+        "config", "webhook", "kalshi_ws", "crypto15m", "crypto15m_trader",
+        "crypto15m_record", "backtest", "spot_ws", "cf_ws", "indicators",
+        "replay", "rules", "turbine_import", "turbine_backtest",
+        "crypto15m_backfill", "coin_optimizer", "strategy_generator",
+        "script_sandbox", "script_engine", "script_backtest", "script_docs",
+        "statistics", "terminal", "crossvenue", "polymarket_public", "remote",
+        "remote_discord", "remote_telegram", "logscrub", "kalshi_perps_api",
+        "perps_ws", "perps_farmer", "ws_ssl", "certifi",
+        "ai_analyst", "anthropic", "openai",
+    ]
+    import importlib
+    for name in mods:
+        try:
+            importlib.import_module(name)
+        except Exception as e:
+            failures.append(f"import {name}: {type(e).__name__}: {e}")
+
+    # logscrub is imported under try/except in three places here, each falling
+    # back to NO redaction. A bundle missing it writes the Kalshi key and both
+    # bot tokens to backend.log in the clear, with no error anywhere.
+    try:
+        import logscrub
+        probe = "selftest-secret-abcdef123456"
+        logscrub.set_known_secrets([probe])
+        if probe in logscrub.scrub(f"api key {probe} loaded"):
+            failures.append("logscrub.scrub() did not redact a registered secret")
+        logscrub.set_known_secrets([])
+    except Exception as e:
+        failures.append(f"logscrub check: {type(e).__name__}: {e}")
+
+    # The one that actually shipped broken.
+    try:
+        import certifi
+        import ws_ssl
+        where = certifi.where()
+        if not os.path.exists(where):
+            failures.append(f"certifi CA bundle missing from the bundle at {where}")
+        ctx = ws_ssl.client_context()
+        if ctx is None:
+            failures.append("ws_ssl.client_context() returned None — no certifi in the bundle")
+        else:
+            roots = ctx.cert_store_stats().get("x509_ca", 0)
+            if roots < 1:
+                failures.append(f"WebSocket SSL context loaded {roots} CA roots — every wss:// handshake will fail")
+    except Exception as e:
+        failures.append(f"websocket TLS check: {type(e).__name__}: {e}")
+
+    if failures:
+        print("SELFTEST FAILED:", file=sys.stderr)
+        for f in failures:
+            print(f"  - {f}", file=sys.stderr)
+        return 1
+    print(f"SELFTEST OK ({len(mods)} modules, certifi CA store loaded)")
+    return 0
+
+
 if __name__ == "__main__":
     _mp.freeze_support()  # required for the ProcessPoolExecutor under a frozen build
+    if "--selftest" in sys.argv[1:]:
+        sys.exit(_selftest())
     try:
         asyncio.run(_main())
     except KeyboardInterrupt:

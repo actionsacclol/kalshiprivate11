@@ -46,6 +46,7 @@ import time
 from typing import Callable, Optional
 
 import kalshi_auth
+import ws_ssl
 from kalshi_perps_api import usd_micro, cc
 
 logger = logging.getLogger("perps_ws")
@@ -219,8 +220,10 @@ class _Client:
             return
         url = os.environ.get("KRYPT_PERPS_WS_URL") or _WS_BASES[self.env]
         paths = [self._path_ok] if self._path_ok else [_WS_PATH, _WS_PATH_FALLBACK]
+        # See python/ws_ssl.py — without a certifi-backed context this
+        # handshake fails on every frozen macOS build.
         kwargs = dict(ping_interval=10, ping_timeout=10, close_timeout=5,
-                      max_size=2 ** 23)
+                      max_size=2 ** 23, ssl=ws_ssl.client_context())
         conn = None
         last_401: Optional[Exception] = None
         for signed_path in paths:

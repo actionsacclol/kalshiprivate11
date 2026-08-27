@@ -11,15 +11,17 @@ interface TrayHandlers {
   quit: () => void;
 }
 
+// Windows is the only platform whose nativeImage can decode .ico. macOS and
+// Linux silently return an EMPTY image for one — which on macOS produced a
+// zero-width, invisible, unclickable menu-bar item, i.e. no tray at all.
 function iconPath(): string {
+  const file = process.platform === 'win32' ? 'krypt.ico' : 'krypt.png';
   const candidates = [
     app.isPackaged
-      ? join(process.resourcesPath, 'app.asar.unpacked', 'resources', 'krypt.ico')
-      : join(process.cwd(), 'resources', 'krypt.ico'),
-    app.isPackaged
-      ? join(process.resourcesPath, 'krypt.ico')
-      : join(process.cwd(), 'resources', 'krypt.ico'),
-    join(__dirname, '..', 'resources', 'krypt.ico'),
+      ? join(process.resourcesPath, 'app.asar.unpacked', 'resources', file)
+      : join(process.cwd(), 'resources', file),
+    app.isPackaged ? join(process.resourcesPath, file) : join(process.cwd(), 'resources', file),
+    join(__dirname, '..', 'resources', file),
     join(__dirname, '..', 'resources', 'krypt.png'),
     join(process.cwd(), 'resources', 'krypt.png'),
   ];
@@ -29,10 +31,28 @@ function iconPath(): string {
   return candidates[candidates.length - 1];
 }
 
+// krypt.png is 632x612. Handed to Tray unscaled, macOS stretches the menu bar
+// to fit it; Linux panels do much the same. Both want roughly a 16-22pt glyph.
+function trayImage(): Electron.NativeImage {
+  const img = nativeImage.createFromPath(iconPath());
+  if (img.isEmpty()) return img;
+  if (process.platform === 'win32') return img;
+  const size = process.platform === 'darwin' ? 18 : 22;
+  const scaled = img.resize({ width: size, height: size, quality: 'best' });
+  // A template image is drawn as a mask, so the icon tracks the menu bar
+  // through light/dark mode and Reduce Transparency instead of staying a
+  // fixed-colour square that disappears against one of them.
+  if (process.platform === 'darwin') scaled.setTemplateImage(true);
+  return scaled;
+}
+
 export function installTray(handlers: TrayHandlers): Tray {
   if (tray && !tray.isDestroyed()) return tray;
-  const img = nativeImage.createFromPath(iconPath());
+  const img = trayImage();
   tray = new Tray(img.isEmpty() ? nativeImage.createEmpty() : img);
+  // An empty image is an invisible tray item on macOS. Fall back to a text
+  // title so the menu — which owns Pause Trading and Quit — stays reachable.
+  if (img.isEmpty() && process.platform === 'darwin') tray.setTitle('KT');
   tray.setToolTip('Krypt Trader');
   tray.on('click', () => handlers.openWindow());
   tray.on('double-click', () => handlers.openWindow());

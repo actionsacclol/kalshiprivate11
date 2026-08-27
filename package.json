@@ -89,6 +89,7 @@
       "**/node_modules/discord-rpc/**",
       "resources/**"
     ],
+    "afterPack": "./scripts/mac-adhoc-sign.cjs",
     "directories": {
       "buildResources": "build",
       "output": "release"

@@ -78,7 +78,11 @@ def refresh_known_secrets() -> None:
     try:
         import kalshi_auth
         found: list[str] = []
-        for name in ("discord_bot_token", "telegram_bot_token"):
+        # The AI provider keys belong here for the same reason the bot tokens
+        # do: shape rules alone would not catch them, and an API key that
+        # reaches backend.log is one the user has to go and rotate.
+        for name in ("discord_bot_token", "telegram_bot_token",
+                     "ai_anthropic_key", "ai_openai_key"):
             v = kalshi_auth.read_secret(name)
             if v:
                 found.append(v)

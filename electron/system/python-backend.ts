@@ -1,9 +1,39 @@
 import { app, BrowserWindow } from 'electron';
 import { spawn, spawnSync, ChildProcessWithoutNullStreams } from 'node:child_process';
-import { existsSync, mkdirSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import type { BackendInfo, BackendStatus, LogEntry } from '../../shared/types';
 
+
+// macOS only, once per process. Two things silently kill the bundled backend
+// on a Mac and neither produces a useful error:
+//
+//   * Quarantine. Dragging the app out of a downloaded .dmg tags EVERY file
+//     inside the bundle with com.apple.quarantine, the nested PyInstaller
+//     binary included. The app itself can be cleared (the Open Anyway prompt,
+//     or `xattr -dr` on the .app) while the backend stays tagged, and then
+//     spawn dies with a bare EPERM/"killed" that reads like a crash loop.
+//   * The executable bit. It survives PyInstaller, the electron-builder copy
+//     and the DMG, but not a zip round-trip or a Finder copy through some
+//     cloud-sync folders — and mode 644 spawns as EACCES.
+//
+// Both are repairable from inside the app, without admin rights, so repair
+// them instead of asking the user to open Terminal. Windows/Linux: no-op.
+let darwinBackendPrepared = false;
+function prepareDarwinBackend(base: string, exe: string): void {
+  if (process.platform !== 'darwin' || darwinBackendPrepared) return;
+  darwinBackendPrepared = true;
+  try {
+    if ((statSync(exe).mode & 0o111) === 0) chmodSync(exe, 0o755);
+  } catch {
+  }
+  try {
+    // -r covers _internal/, which holds the Python runtime and every .so the
+    // backend dlopens; a quarantined dylib fails the load, not the spawn.
+    spawnSync('xattr', ['-dr', 'com.apple.quarantine', base], { timeout: 10_000 });
+  } catch {
+  }
+}
 
 type Pending = {
   resolve: (val: any) => void;
@@ -187,6 +217,7 @@ class PythonBackend {
           ? join(base, 'krypt-trader-backend.exe')
           : join(base, 'krypt-trader-backend');
       if (existsSync(exe)) {
+        prepareDarwinBackend(base, exe);
         return { cmd: exe, args: [], cwd: base };
       }
       this.lastError = `bundled backend binary missing at ${exe}`;

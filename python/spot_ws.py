@@ -34,6 +34,8 @@ import time
 from collections import deque
 from typing import Optional
 
+import ws_ssl
+
 logger = logging.getLogger("spot_ws")
 
 try:
@@ -149,8 +151,10 @@ class _Client:
                     raise
 
     async def _connect_once(self) -> None:
+        # See python/ws_ssl.py — without a certifi-backed context this
+        # handshake fails on every frozen macOS build.
         kwargs = dict(ping_interval=10, ping_timeout=10, close_timeout=5,
-                      max_size=2 ** 22)
+                      max_size=2 ** 22, ssl=ws_ssl.client_context())
         async with websockets.connect(_URL, **kwargs) as ws:
             self._ws = ws
             self.connected = True

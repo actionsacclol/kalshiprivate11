@@ -35,6 +35,7 @@ from typing import Any, Callable, Optional
 import httpx
 
 import kalshi_api
+import ws_ssl
 
 logger = logging.getLogger("remote.discord")
 
@@ -180,7 +181,11 @@ class DiscordBot:
             backoff = min(_RECONNECT_MAX, backoff * 2)
 
     async def _connect_once(self) -> None:
-        async with websockets.connect(GATEWAY, max_size=2 ** 22) as ws:
+        # See python/ws_ssl.py — without a certifi-backed context this
+        # handshake fails on every frozen macOS build.
+        async with websockets.connect(
+            GATEWAY, max_size=2 ** 22, ssl=ws_ssl.client_context(),
+        ) as ws:
             hello = json.loads(await ws.recv())
             interval = float(hello["d"]["heartbeat_interval"]) / 1000.0
             await ws.send(json.dumps({

@@ -255,6 +255,17 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "remote_discord_user_id": "",        # the ONLY id the bot answers
     "remote_telegram_chat_id": "",       # set by the pairing handshake
 
+    # —— AI market analysis ────────────────────
+    # The API key is NOT here — it lives in the encrypted credential store
+    # (ai_analyst.SECRET_NAMES), because settings.json is copied by profile
+    # export and by the version-change backup, both in the clear.
+    # Web search is off by default: it costs more per analysis and it sends the
+    # market question to the provider's search, which is a decision the user
+    # makes rather than one they discover on their bill.
+    "ai_provider": "anthropic",
+    "ai_model": "claude-opus-5",
+    "ai_web_search": False,
+
     "terminal_max_contracts": 1000,     # per manual order
     "terminal_max_notional_usd": 500.0, # per manual order, fees included
 
@@ -1079,6 +1090,14 @@ def _validate_config(cfg: dict[str, Any]) -> dict[str, Any]:
         # must not become an allowlist entry.
         v = "".join(ch for ch in str(v or "") if ch.isdigit())
         cfg[_k] = v[:32]
+    # A model string from a mangled config must not travel to the provider as
+    # a 404; ai_analyst.normalize_model falls it back to that provider's
+    # default instead.
+    import ai_analyst as _ai
+    _p = str(cfg.get("ai_provider") or "").strip().lower()
+    cfg["ai_provider"] = _p if _p in _ai.PROVIDERS else d["ai_provider"]
+    cfg["ai_model"] = _ai.normalize_model(cfg["ai_provider"], cfg.get("ai_model"))
+    cfg["ai_web_search"] = bool(cfg.get("ai_web_search", d["ai_web_search"]))
     cfg["terminal_max_contracts"] = _clampi(
         cfg.get("terminal_max_contracts"), 1, 100_000, d["terminal_max_contracts"])
     cfg["terminal_max_notional_usd"] = _clampf(

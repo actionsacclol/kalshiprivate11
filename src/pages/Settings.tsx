@@ -9,6 +9,7 @@ import { useToast } from '../state/ToastProvider';
 import {
   Card, NameDialog, NumberInput, Page, PercentInput, Section, Switch, useOptimisticValue,
 } from '../components/common';
+import { AiSettings } from '../components/AiSettings';
 import { cls } from '../utils/format';
 import { computeTradeWarnings } from '../utils/warnings';
 
@@ -255,6 +256,8 @@ export function SettingsPage() {
           </p>
         </Card>
       </Section>
+
+      <AiSettings config={config} update={update} />
 
       <Section
         title="Categories"

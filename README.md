@@ -56,6 +56,24 @@ Grab the latest installer from the [**Releases**](../../releases/latest) page, r
 
 > Builds aren't code-signed yet, so the first launch may show a SmartScreen prompt — click **More info → Run anyway**. The full source is right here if you'd rather build it yourself.
 
+### Opening it on macOS
+
+The mac builds are ad-hoc signed, not notarized — Apple charges $99/yr for the
+certificate that would make this step unnecessary. So the first launch needs
+one manual approval:
+
+1. Open the `.dmg`, drag **Krypt Trader** to Applications.
+2. Launch it once. macOS refuses and offers **Done** / **Move to Trash** — pick
+   Done.
+3. **System Settings → Privacy & Security**, scroll to Security: *"Krypt Trader
+   was blocked"* → **Open Anyway**, then confirm.
+
+That is the whole procedure on macOS 15 and later. Control-click → Open no
+longer bypasses Gatekeeper there, and `xattr -dr com.apple.quarantine` is not
+needed — if you were told to run it against an older build, that build had a
+different problem (a signature broken by packaging, which reported itself as
+*"is damaged and can't be opened"*; fixed in v6.0.0).
+
 ## Build from source
 
 ```bash

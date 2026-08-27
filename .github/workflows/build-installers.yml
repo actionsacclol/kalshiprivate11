@@ -49,10 +49,24 @@ jobs:
       - name: Build app, bundle backend, package installer
         run: npm run dist
         env:
-          # Build the macOS app unsigned — no Apple Developer cert/secrets needed.
-          # electron-builder ad-hoc signs arm64 so it still launches (right-click
-          # > Open the first time). No-op on Linux/Windows.
+          # Build the macOS app without an Apple Developer cert. This does NOT
+          # mean unsigned: packaging invalidates the signature Electron ships
+          # with, and a bundle whose seal is broken is refused outright on
+          # Apple Silicon ("is damaged and can't be opened" — which no amount
+          # of `xattr -dr com.apple.quarantine` can fix, because quarantine was
+          # never the cause). scripts/mac-adhoc-sign.cjs runs as an afterPack
+          # hook and re-signs the finished bundle ad-hoc, backend binaries
+          # first; it fails the build if the result doesn't verify.
+          # No-op on Linux/Windows.
           CSC_IDENTITY_AUTO_DISCOVERY: false
+
+      # Cheap tripwire: catches a bundle that the DMG step or a future config
+      # change re-broke after the afterPack hook signed it.
+      - name: Verify macOS signature
+        if: startsWith(matrix.os, 'macos')
+        run: |
+          APP=$(ls -d release/mac*/*.app | head -1)
+          codesign --verify --deep --strict --verbose=2 "$APP"
 
       - name: Read version
         id: ver

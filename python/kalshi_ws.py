@@ -48,6 +48,7 @@ from typing import Awaitable, Callable, Optional
 
 import cf_ws
 import kalshi_auth
+import ws_ssl
 
 logger = logging.getLogger("kalshi_ws")
 
@@ -279,8 +280,11 @@ class _Client:
             return
         url = os.environ.get("KRYPT_KALSHI_WS_URL") or _WS_BASES[self.env]
         headers = kalshi_auth.sign_headers("GET", _WS_PATH)
+        # ssl= is not decoration: a frozen macOS build has no usable OpenSSL
+        # default verify paths, so the stock context fails every wss
+        # handshake while REST keeps working. See python/ws_ssl.py.
         kwargs = dict(ping_interval=10, ping_timeout=10, close_timeout=5,
-                      max_size=2 ** 23)
+                      max_size=2 ** 23, ssl=ws_ssl.client_context())
         # websockets >=12 uses additional_headers; older uses extra_headers.
         try:
             conn = websockets.connect(url, additional_headers=headers, **kwargs)

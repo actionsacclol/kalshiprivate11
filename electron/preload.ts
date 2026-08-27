@@ -155,6 +155,11 @@ const api: KryptApi = {
     shardTransfer: (args) => ipcRenderer.invoke('shard:transfer', args),
     watchlist: () => ipcRenderer.invoke('terminal:watchlist'),
     setWatched: (args) => ipcRenderer.invoke('terminal:setWatched', args),
+    // AI analysis. The renderer names a ticker; the prompt, the provider and
+    // the model are all chosen backend-side.
+    aiStatus: () => ipcRenderer.invoke('ai:status'),
+    aiSetKey: (args) => ipcRenderer.invoke('ai:setKey', args),
+    aiAnalyze: (args) => ipcRenderer.invoke('ai:analyze', args),
   },
   logs: {
     tail: (limit?: number): Promise<LogEntry[]> => ipcRenderer.invoke('logs:tail', limit),

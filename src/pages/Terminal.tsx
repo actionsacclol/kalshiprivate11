@@ -11,6 +11,7 @@ import {
 } from '../components/terminal/atoms';
 import { DiscoverFilters } from '../components/terminal/DiscoverFilters';
 import { TerminalMarketPage } from './TerminalMarket';
+import type { PageId } from '../App';
 import { useTerminal, usePoll } from '../state/TerminalProvider';
 import { cls } from '../utils/format';
 
@@ -50,9 +51,9 @@ const POLL_MS: Record<DiscoverColumn, number> = {
   watchlist: 15_000,
 };
 
-export function TerminalPage() {
+export function TerminalPage({ onNav }: { onNav?: (p: PageId) => void }) {
   const { activeTicker } = useTerminal();
-  if (activeTicker) return <TerminalMarketPage ticker={activeTicker} />;
+  if (activeTicker) return <TerminalMarketPage ticker={activeTicker} onNav={onNav} />;
   return <DiscoverScreen />;
 }
 

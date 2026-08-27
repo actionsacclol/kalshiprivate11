@@ -105,7 +105,7 @@ function PageRouter({ page, setPage }: { page: PageId; setPage: (p: PageId) => v
     case 'perps': return <PerpsPage />;
     case 'backtest': return <BacktestPage />;
     case 'scripts': return <ScriptsPage />;
-    case 'terminal': return <TerminalPage />;
+    case 'terminal': return <TerminalPage onNav={setPage} />;
     case 'terminalPortfolio': return <TerminalPortfolioPage />;
     case 'privacy': return <PrivacyPage />;
     case 'remote': return <RemotePage />;

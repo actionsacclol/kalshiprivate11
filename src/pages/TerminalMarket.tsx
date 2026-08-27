@@ -5,6 +5,7 @@ import {
 import type {
   MarketDetail, MarketSummary, RestingOrder, RuleList as RuleListT,
 } from '@shared/market';
+import type { PageId } from '../App';
 import { Card, ConfirmDialog, Page } from '../components/common';
 import {
   Caveat, Cents, Count, Pnl, ProbBar, Provenance, SidePill, TimeToClose, Unknown, Usd,
@@ -13,6 +14,7 @@ import { OrderBook } from '../components/terminal/OrderBook';
 import { ProbabilityChart } from '../components/terminal/ProbabilityChart';
 import { ResolutionRiskPanel } from '../components/terminal/ResolutionRiskPanel';
 import { CrossVenue } from '../components/terminal/CrossVenue';
+import { AiAnalysis } from '../components/terminal/AiAnalysis';
 import { MicrostructurePanel } from '../components/terminal/MicrostructurePanel';
 import { ArmRule, RuleList } from '../components/terminal/StandingRules';
 import { Tape } from '../components/terminal/Tape';
@@ -29,9 +31,18 @@ import { cls } from '../utils/format';
  * dead order book — it does not hold the chart, the rules and the position
  * shut behind it.
  */
-export function TerminalMarketPage({ ticker }: { ticker: string }) {
+export function TerminalMarketPage({
+  ticker, onNav,
+}: {
+  ticker: string;
+  /** Only so the AI panel can offer "Open Settings" when no key is set.
+   *  A dead-end instruction to go somewhere is worse than a button. */
+  onNav?: (p: PageId) => void;
+}) {
   const { closeMarket, toggleWatch, watchlist } = useTerminal();
-  const [tab, setTab] = useState<'book' | 'tape' | 'micro' | 'siblings' | 'venues'>('book');
+  const [tab, setTab] = useState<
+    'book' | 'tape' | 'micro' | 'siblings' | 'venues' | 'ai'
+  >('book');
   const [closing, setClosing] = useState(false);
   const [closeBusy, setCloseBusy] = useState(false);
   const toast = useToast();
@@ -203,7 +214,7 @@ export function TerminalMarketPage({ ticker }: { ticker: string }) {
           <Card
             header={
               <div className="flex items-center gap-1">
-                {(['book', 'tape', 'micro', 'siblings', 'venues'] as const).map((t) => (
+                {(['book', 'tape', 'micro', 'siblings', 'venues', 'ai'] as const).map((t) => (
                   <button
                     key={t}
                     onClick={() => setTab(t)}
@@ -216,7 +227,8 @@ export function TerminalMarketPage({ ticker }: { ticker: string }) {
                       : t === 'tape' ? 'Trades'
                         : t === 'micro' ? 'Our feed'
                           : t === 'siblings' ? 'Same event'
-                            : 'Other venues'}
+                            : t === 'venues' ? 'Other venues'
+                              : 'AI read'}
                   </button>
                 ))}
               </div>
@@ -233,6 +245,7 @@ export function TerminalMarketPage({ ticker }: { ticker: string }) {
             {tab === 'micro' && <MicrostructurePanel ticker={ticker} />}
             {tab === 'venues' && <CrossVenue ticker={ticker} />}
             {tab === 'siblings' && <Siblings detail={data} />}
+            {tab === 'ai' && <AiAnalysis ticker={ticker} onNav={onNav} />}
           </Card>
         </div>
 

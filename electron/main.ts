@@ -402,6 +402,13 @@ async function toggleTradingFromTray(): Promise<void> {
   });
 }
 
+// macOS: closing the window destroys it, and without this the Dock icon
+// becomes inert — there is no way back into the app. The tray menu is not a
+// substitute; it lives in the menu bar and users close to the Dock.
+app.on('activate', () => {
+  createMainWindow();
+});
+
 app.on('window-all-closed', (e: Electron.Event) => {
   e.preventDefault();
 });

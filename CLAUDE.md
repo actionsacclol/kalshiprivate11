@@ -35,6 +35,12 @@ deliberately separate; don't merge them.
   one thing I'm watching?"*
 * **The terminal** (`python/terminal.py`, ~3.6k lines) — manual trading over
   *any* Kalshi market. Answers *"what's going on and what should I do?"*
+* **AI analysis** (`python/ai_analyst.py`) sits on the terminal, not the bot.
+  The user brings a Claude or OpenAI key; the app has no AI account of its
+  own. Two providers, two call paths, deliberately not one "OpenAI-compatible"
+  shim — the APIs differ in where the system prompt goes, how web search is
+  declared, what a citation looks like and which exception means "your key is
+  wrong", and every one of those has to be right for the error to be actionable.
 
 ## Invariants — these are load-bearing, not style
 
@@ -57,6 +63,10 @@ deliberately separate; don't merge them.
    value and by shape (Discord/Telegram token patterns, PEM blocks, bearer
    headers). Bare UUIDs are deliberately *not* scrubbed — Kalshi order ids are
    UUIDs and are the most useful thing in a trading log.
+   The AI provider keys are registered there too (`ai_anthropic_key`,
+   `ai_openai_key`) rather than left to the shape rules, and they live in the
+   encrypted credential store, never in `settings.json` — profile export and
+   the version-change backup both copy that file in the clear.
 6. **Cross-venue pairing refuses to be confidently wrong.** `crossvenue.py`
    matches Kalshi↔Polymarket by IDF-weighted rarity with proper nouns as
    identity, because plain token overlap paired "Barack Obama" with "Michelle
@@ -68,19 +78,28 @@ deliberately separate; don't merge them.
    separate permission that's off by default, and every order is quoted then
    needs a confirmation code. Orders still go through `terminal.preview` /
    `terminal.submit`, so all desktop caps apply.
+8. **The AI is an argument, never an order.** `ai_analyst.py` renders absent
+   fields to the model as `--`, and the system prompt says in those words that
+   `--` is not zero — Kalshi sends `yes_bid: 0` for no-bid, and a model handed
+   that zero writes confident analysis of a price that does not exist. Coming
+   back, a fair value outside 1..99 becomes `None` and a verdict with no number
+   behind it is forced to `unclear`; that field is the one thing in the panel
+   somebody would size a position from. The panel has no trade button and no
+   order path, and an analysis runs only on a click — never on a poll, because
+   every call is billed to the user.
 
 ## Commands
 
 ```bash
 npm run dev          # vite + electron (predev sets up the Python venv)
 npm run typecheck    # tsc on both tsconfig.node.json and tsconfig.json
-npm test             # vitest (test/) — 31 tests
-npm run py:test      # pytest (python/tests/) — 767 tests
+npm test             # vitest (test/) — 41 tests
+npm run py:test      # pytest (python/tests/) — 891 tests
 npm run test:all     # typecheck + vitest + pytest
 npm run dist         # vite build + PyInstaller + electron-builder
 ```
 
-`python/live_*_check.py` are **manual** live-network harnesses (terminal,
+`python/live_*_check.py` are **manual** live-network harnesses (terminal, ai,
 remote, crossvenue, rules, sharding, staleness). They are not part of pytest
 and hit real APIs — run them deliberately, not in CI.
 
@@ -100,6 +119,32 @@ and hit real APIs — run them deliberately, not in CI.
   Windows Defender exclusion for the install dir, and deliberately does *not*
   delete user data on uninstall.
 * `--add-data` separator is OS-specific (`;` on Windows, `:` elsewhere).
+* **Every `websockets.connect` passes `ssl=ws_ssl.client_context()`.** A frozen
+  Python's OpenSSL default verify paths point at the build machine; on macOS
+  nothing fills the gap, so the stock context fails every wss:// handshake
+  while httpx REST keeps working off its own bundled certifi. That asymmetry
+  is why the v5 mac build "opened fine and never showed a price" instead of
+  looking like a network failure. `certifi` is therefore a **direct**
+  requirement and needs `--collect-data certifi` — `--collect-submodules`
+  brings the module but not `cacert.pem`, which is the file that matters.
+* **`service.py --selftest` gates the build.** `build-python.mjs` runs it
+  against the FROZEN exe and aborts before electron-builder if it fails. It
+  imports every module the bundle must carry, proves `logscrub` still redacts,
+  and proves the websocket SSL context loaded real CA roots. PyInstaller
+  reports success for a bundle missing any of these — a `--hidden-import`
+  naming an uninstalled module is a warning, an uncollected data file is
+  silent — and the app ships with no system-Python fallback to catch it.
+* **macOS ships ad-hoc signed, and that is load-bearing.** Packaging rewrites
+  the bundle Electron shipped (renamed executable, new Info.plist, injected
+  asar + PyInstaller backend), which invalidates its signature. On Apple
+  Silicon a *broken* seal is fatal where a missing one would only be
+  inconvenient — the app reports "is damaged and can't be opened" and no
+  amount of `xattr -dr com.apple.quarantine` helps, because quarantine was
+  never the cause. `scripts/mac-adhoc-sign.cjs` (the `afterPack` hook) re-signs
+  the finished bundle, nested `Resources/python` Mach-O files first because
+  `codesign --deep` treats Resources as data. It stands down when a real
+  Developer ID identity exists, and fails the build if its own signature
+  doesn't verify.
 
 ## Conventions
 
