@@ -5,6 +5,25 @@ import { ensureVenv, run, VENV_PY, PY_DIR } from './python-utils.mjs';
 
 ensureVenv();
 
+// Python 3.15 is past what the bundle has been proven on. Its pip picks
+// cryptography's new `abi3t` wheel, whose _rust.pyd links python3t.dll --
+// a DLL PyInstaller can't resolve -- so the frozen backend fails to import
+// cryptography at all ("DLL load failed while importing _rust"). Say that
+// here, not as a selftest traceback after a minute of freezing. Lift the
+// ceiling once a 3.15 build passes --selftest.
+const pyVer = spawnSync(VENV_PY, ['-c', 'import sys; print("%d.%d" % sys.version_info[:2])'], {
+  encoding: 'utf8', windowsHide: true,
+}).stdout?.trim();
+const [pyMaj, pyMin] = (pyVer || '0.0').split('.').map(Number);
+if (pyMaj !== 3 || pyMin < 10 || pyMin > 14) {
+  console.error(
+    `!! python/.venv is Python ${pyVer || '?'}; the packaged backend is built with 3.10-3.14.\n` +
+    '!! Delete python/.venv and rerun with a supported Python (set KRYPT_PYTHON\n' +
+    '!! to its path if another version is first on PATH / newest for `py -3`).',
+  );
+  process.exit(1);
+}
+
 console.log('>> Installing PyInstaller');
 // Range, not an exact pin: an exact pin (==6.6.0) rotted out of PyPI for the CI
 // runners' Python, failing the build. Any 6.x works for our usage.

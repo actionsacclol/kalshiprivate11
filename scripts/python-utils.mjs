@@ -46,6 +46,18 @@ export function tryCmd(cmd, args) {
 let _systemPy = null;
 export function findSystemPython() {
   if (_systemPy) return _systemPy;
+  // An explicit interpreter wins. CI sets it to the Python actions/setup-python
+  // installed, because `py -3` does NOT mean "the one on PATH": the Windows
+  // launcher picks the NEWEST registered Python, and when the runner image
+  // gained 3.15 the release build silently froze under it instead of 3.11.
+  const pinned = process.env.KRYPT_PYTHON;
+  if (pinned) {
+    if (!tryCmd(pinned, ['--version'])) {
+      throw new Error(`KRYPT_PYTHON=${pinned} is not a runnable Python.`);
+    }
+    _systemPy = pinned;
+    return _systemPy;
+  }
   const candidates = isWin
     ? [
         { cmd: 'py', args: ['-3', '--version'], spawnAs: 'py' },

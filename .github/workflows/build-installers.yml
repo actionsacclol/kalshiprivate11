@@ -63,6 +63,7 @@ jobs:
           fi
 
       - name: Set up Python
+        id: py
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -86,6 +87,10 @@ jobs:
           # first; it fails the build if the result doesn't verify.
           # No-op on Linux/Windows.
           CSC_IDENTITY_AUTO_DISCOVERY: false
+          # Freeze with the Python set up above. Without this, Windows' `py -3`
+          # picked the runner's newest Python (3.15) and the bundle shipped a
+          # cryptography that couldn't load its own DLL.
+          KRYPT_PYTHON: ${{ steps.py.outputs.python-path }}
 
       # Cheap tripwire: catches a bundle that the DMG step or a future config
       # change re-broke after the afterPack hook signed it.
