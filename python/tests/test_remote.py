@@ -62,7 +62,7 @@ def test_an_order_is_quoted_and_waits_for_a_code(monkeypatch):
                 "source": "kalshi-rest"}
     async def fake_pf(authed):
         return {"positions": []}
-    async def fake_submit(req, *, cfg, authed):
+    async def fake_submit(req, *, cfg, authed, scope=None):
         sent.append(req)
         return {"ok": True, "message": "Filled 10 at 45c"}
     async def fake_gate(fn, *a, **k):
@@ -93,7 +93,7 @@ def test_a_wrong_confirmation_code_does_not_trade_and_does_not_discard(monkeypat
         return {"yesBid": 44.0, "yesAsk": 45.0, "source": "kalshi-rest"}
     async def fake_pf(authed):
         return {"positions": []}
-    async def fake_submit(req, *, cfg, authed):
+    async def fake_submit(req, *, cfg, authed, scope=None):
         sent.append(req)
         return {"ok": True, "message": "ok"}
     async def fake_gate(fn, *a, **k):
@@ -351,11 +351,11 @@ def test_a_factory_reset_disarms_standing_instructions(tmp_path, monkeypatch):
     c.executescript(db.SCHEMA)
     db.insert_terminal_rule(c, {
         "kind": "stop", "ticker": "KXA-1", "side": "yes",
-        "threshold_cents": 30.0, "direction": "below", "kalshi_env": "demo",
+        "threshold_cents": 30.0, "direction": "below", "kalshi_env": "paper",
     })
     c.commit()
-    assert len(db.list_terminal_rules(c, "demo", armed_only=True)) == 1
+    assert len(db.list_terminal_rules(c, "paper", armed_only=True)) == 1
 
     db.factory_reset()
-    assert db.list_terminal_rules(c, "demo") == []
+    assert db.list_terminal_rules(c, "paper") == []
     c.close()

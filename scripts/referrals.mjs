@@ -37,7 +37,7 @@ const links = readFileSync(SRC, 'utf-8')
     return Array(Math.max(1, Number(m[2]))).fill(m[1]);
   });
 
-const bad = links.filter((l) => !/^https:\/\/kalshi\.com\/(r\/[\w-]+|sign-up\/?\?referral=[\w-]+)$/i.test(l));
+const bad = links.filter((l) => !/^https:\/\/kalshi\.com\/(r\/[\w-]+|t\/[\w-]+|sign-up\/?\?referral=[\w-]+(&utm_\w+=[\w.-]+)*)$/i.test(l));
 if (bad.length) {
   console.error('rejected non-Kalshi-referral lines:\n  ' + bad.join('\n  '));
   process.exit(1);

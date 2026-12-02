@@ -41,7 +41,7 @@ import asyncio
 import logging
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import db
 import kalshi_auth
@@ -70,10 +70,27 @@ _BALANCE_CACHE_SEC = 60.0
 _DEFAULT_MAKER_FEE_BPS = 5.0
 _FEE_REFRESH_SEC = 300.0
 _MIN_COST_SAMPLE_USD = 500.0        # measured-cost halt needs ≥ this much volume
-# Thursday maintenance 3-5 AM ET. July = EDT (UTC-4) → 07:00-09:00 UTC,
-# padded. Winter shifts an hour; the pad + Kalshi's own order rejects cover it.
-_MAINT_START_UTC = (6, 50)
-_MAINT_END_UTC = (9, 10)
+# Thursday maintenance is 3-5 AM ET — Eastern wall-clock time, so it moves
+# an hour in UTC with daylight saving. It used to be hardcoded as July's EDT
+# offset (06:50-09:10 UTC); in winter (EST) the window is 08:00-10:00 UTC, so
+# from 09:10 to 10:00 the farmer quoted into the one-sided maintenance books
+# with only Kalshi's own rejects between it and them.
+_MAINT_TZ = "America/New_York"
+_MAINT_LOCAL = ((3, 0), (5, 0))
+_MAINT_PAD = timedelta(minutes=10)
+# No time-zone data (a frozen Windows build has no IANA database unless tzdata
+# is bundled): fail CLOSED on the union of both offsets, padded — standing
+# down an extra hour on Thursdays costs nothing; quoting into maintenance does.
+_MAINT_FALLBACK_UTC = ((6, 50), (10, 10))
+
+
+def _maint_zone():
+    """The Eastern zone, or None if this Python has no time-zone data."""
+    try:
+        from zoneinfo import ZoneInfo
+        return ZoneInfo(_MAINT_TZ)
+    except Exception:
+        return None
 
 
 def _utc_day(ts: float | None = None) -> str:
@@ -82,11 +99,19 @@ def _utc_day(ts: float | None = None) -> str:
 
 
 def in_maintenance_window(dt: datetime | None = None) -> bool:
-    dt = dt or datetime.now(timezone.utc)
-    if dt.weekday() != 3:  # Thursday
+    dt = (dt or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    zone = _maint_zone()
+    if zone is None:
+        if dt.weekday() != 3:  # Thursday
+            return False
+        return _MAINT_FALLBACK_UTC[0] <= (dt.hour, dt.minute) < _MAINT_FALLBACK_UTC[1]
+    local = dt.astimezone(zone)
+    if local.weekday() != 3:   # Thursday in New York (the pad never crosses midnight)
         return False
-    hm = (dt.hour, dt.minute)
-    return _MAINT_START_UTC <= hm < _MAINT_END_UTC
+    (sh, sm), (eh, em) = _MAINT_LOCAL
+    start = local.replace(hour=sh, minute=sm, second=0, microsecond=0) - _MAINT_PAD
+    end = local.replace(hour=eh, minute=em, second=0, microsecond=0) + _MAINT_PAD
+    return start <= local < end
 
 
 # ───────── pure decision helpers (unit-tested directly) ─────────────────────
@@ -163,6 +188,7 @@ class _Farmer:
         self.day_stats: dict = {}
         self._stats_dirty: bool = True
         self._stats_day: str = ""
+        self._system_fills_seen: set[str] = set()
 
     # ── lifecycle ────────────────────────────────────────────────────
 
@@ -186,7 +212,10 @@ class _Farmer:
 
     # ── order plumbing ───────────────────────────────────────────────
 
-    async def _cancel_all(self) -> None:
+    async def _cancel_all(self) -> list[str]:
+        """Cancel every tracked quote. Returns the order ids whose cancel failed
+        (they may still be resting on Kalshi)."""
+        failed: list[str] = []
         for side in list(self.live):
             o = self.live.pop(side, None)
             if not o or not o.get("order_id"):
@@ -194,7 +223,9 @@ class _Farmer:
             try:
                 await papi.cancel_perps_order(o["order_id"])
             except Exception as e:
+                failed.append(str(o["order_id"]))
                 logger.debug(f"perps_farmer: cancel {side} failed: {e}")
+        return failed
 
     async def _place(self, ticker: str, side: str, price_micro: int, count_cc: int) -> None:
         coid = str(uuid.uuid4())
@@ -240,6 +271,9 @@ class _Farmer:
             return
         new_rows = []
         for f in fills:
+            # Any ticker: perps margin is shared, so a liquidation anywhere in
+            # the account is a reason to stop adding positions here.
+            await self._check_system_fill(f)
             tkr = f.get("market_ticker") or f.get("ticker") or ""
             if tkr != ticker:
                 continue
@@ -305,6 +339,35 @@ class _Farmer:
                     if o.get("order_id") == r["order_id"]:
                         self.live.pop(side, None)
 
+    async def _check_system_fill(self, f: dict) -> None:
+        """Halt for the day if Kalshi liquidated a position.
+
+        A liquidation arrives as a fill whose order_source is "system". Nothing
+        looked for it: the farmer re-quoted straight back into the book that had
+        just liquidated it, its loss booked as ordinary flow. A fill only says
+        "system" — exit triggers (take-profit / stop-loss) are system orders
+        too — so the order is read for its order_reason, and an unreadable one
+        counts as a liquidation (fail closed: a day off costs nothing)."""
+        if str(f.get("order_source") or "").lower() != "system":
+            return
+        fid = str(f.get("fill_id") or f.get("trade_id") or "")
+        if not fid or fid in self._system_fills_seen:
+            return
+        self._system_fills_seen.add(fid)
+        reason = str(f.get("order_reason") or "").lower()
+        if not reason and f.get("order_id"):
+            try:
+                o = await papi.get_perps_order(str(f["order_id"]))
+                reason = str((o or {}).get("order_reason") or "").lower()
+            except Exception as e:
+                logger.debug(f"perps_farmer: system order lookup failed: {e}")
+                reason = ""
+        if reason == "take_profit_stop_loss":
+            return   # the user's own exit trigger, not Kalshi closing them out
+        self._halt("Kalshi closed a perps position itself (a liquidation"
+                   + ("" if reason == "liquidation" else ", or an order it could not identify")
+                   + ") — farming is off for today. Check your perps margin on Kalshi.")
+
     def _refresh_day_stats(self) -> dict:
         day = _utc_day()
         if not self._stats_dirty and self._stats_day == day and self.day_stats:
@@ -346,6 +409,34 @@ class _Farmer:
                 f"standing by; farm resumes automatically once the fee drops to your cap"
             )
         return ""
+
+    def _lifetime_volume_usd(self) -> float | None:
+        """All farm volume ever booked in this account scope, or None if the
+        ledger could not be read (unknown, which must not read as $0)."""
+        try:
+            with db.get_db() as conn:
+                row = conn.execute(
+                    "SELECT COALESCE(SUM(count_cc * price_usd_micro), 0) FROM perp_farm_fills "
+                    "WHERE kalshi_env=?", (self.env,)).fetchone()
+            return float(row[0] or 0) / 100.0 / 1e6
+        except Exception as e:
+            logger.debug(f"perps_farmer: lifetime volume failed: {e}")
+            return None
+
+    def _reward_block(self, cfg: dict) -> str:
+        """The farmer exists for Kalshi's one-time "trade $50, get $25" reward,
+        and every leg past it loses ~5 bps — but nothing stopped it there: only
+        the $2 daily loss cap did, and the measured-cost halt needs $500 of
+        volume before it can fire. So it stops for good at the user's lifetime
+        target (default $60, a margin over $50) until they raise it."""
+        target = float(cfg.get("perps_farm_lifetime_volume_usd", 60.0) or 0)
+        if target <= 0:
+            return ""
+        vol = self._lifetime_volume_usd()
+        if vol is None or vol < target:
+            return ""
+        return (f"reward volume reached (${vol:,.2f} traded of the ${target:,.0f} target) — "
+                f"claim the reward in Kalshi. Raise the lifetime target to farm more.")
 
     def _check_economics(self, cfg: dict) -> None:
         s = self._refresh_day_stats()
@@ -440,6 +531,11 @@ class _Farmer:
         self._refresh_maker_fee()
 
         if self._halted() or in_maintenance_window():
+            await self._cancel_all()
+            return
+        reward = self._reward_block(cfg)
+        if reward:
+            self.last_error = reward
             await self._cancel_all()
             return
         if not pws.is_connected():
@@ -546,11 +642,19 @@ class _Farmer:
         realized = day.get("realized_usd_micro", 0) / 1e6 if day else 0.0
         net = realized - fees
         cost_bps = (-net / vol * 10_000) if vol > 0 and net < 0 else 0.0
+        target = float(cfg.get("perps_farm_lifetime_volume_usd", 60.0) or 0)
+        reward = self._reward_block(cfg)
         return {
             "enabled": bool(cfg.get("perps_farm_enabled", False)),
             "running": self.running,
-            "halted": self._halted(),
-            "haltReason": self.halt_reason if self._halted() else "",
+            "halted": self._halted() or bool(reward),
+            "haltReason": self.halt_reason if self._halted() else reward,
+            # All-time farm volume in this account scope (None = ledger
+            # unreadable — a dash, not $0) against the reward target (0 = off).
+            "lifetimeVolumeUsd": (round(v, 2) if (v := self._lifetime_volume_usd()) is not None
+                                  else None),
+            "lifetimeTargetUsd": target,
+            "rewardReached": bool(reward),
             "lastError": self.last_error,
             "symbol": str(cfg.get("perps_farm_symbol") or "KXBTCPERP"),
             "makerFeeBps": (round(self._maker_fee_bps, 2)
@@ -586,6 +690,32 @@ async def ensure_stopped() -> None:
     """Called when the toggle goes off — cancel resting quotes exactly once."""
     if _farmer.running or _farmer.live:
         await _farmer.stop(cancel_orders=True)
+
+
+async def stand_down_before_paper(timeout: float = 5.0) -> bool:
+    """Cancel the farmer's resting LIVE quotes while signing is still allowed.
+
+    Called by setConfig just BEFORE the account flips to Paper. After the flip
+    every signed perps call is refused and the loop gate skips the farmer, so
+    the quotes it had resting stayed on Kalshi's book — real orders that could
+    still fill, with nothing left managing them. Bounded so a slow Kalshi never
+    holds the switch up; never raises. True = nothing left that we know of."""
+    if not (_farmer.running or _farmer.live):
+        return True
+    try:
+        _farmer.running = False
+        failed = await asyncio.wait_for(_farmer._cancel_all(), timeout)
+    except Exception as e:
+        logger.warning(f"perps_farmer: could not cancel farm quotes before switching to "
+                       f"Paper ({type(e).__name__}) — check Kalshi for resting perps orders")
+        return False
+    if failed:
+        logger.warning(f"perps_farmer: cancel failed before switching to Paper for "
+                       f"{len(failed)} order(s) {failed} — they may still rest on Kalshi")
+        return False
+    return True
+
+
 
 
 async def flatten(cfg: dict) -> dict:

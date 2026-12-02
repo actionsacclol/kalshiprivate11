@@ -3,7 +3,7 @@
 // random from the encrypted referral pool on first launch (system/referrals.ts)
 // and every button goes through openKalshiReferral() below to use it.
 export const KALSHI_REFERRAL_URL =
-  'https://kalshi.com/sign-up/?referral=b1483a75-2984-48c0-87d4-42a1d4714e78';
+  'https://kalshi.com/sign-up?referral=wallst&utm_source=predictions_web_int&utm_medium=referral&utm_content=wallst';
 
 let referralCache: string | null = null;
 
@@ -22,10 +22,9 @@ export async function openKalshiReferral(): Promise<void> {
   await window.krypt.app.openExternal(await getKalshiReferralUrl());
 }
 
-export const KALSHI_DEMO_URL = 'https://demo.kalshi.co';
-export const KALSHI_DEMO_SIGNUP = 'https://demo.kalshi.co/sign-up';
-export const KALSHI_DEMO_GUIDE =
-  'https://help.kalshi.com/en/articles/13823775-creating-and-using-a-demo-account';
+/** Where a Kalshi API key is made (Account → API keys). The one place keys
+ *  come from: Paper needs none, Live uses a key from here. */
+export const KALSHI_API_KEYS_URL = 'https://kalshi.com/account/profile';
 
 export const GUIDE_VIDEO_URL = 'https://www.youtube.com/watch?v=TI1jwNCAOkw';
 
@@ -34,4 +33,4 @@ export const KRYPT_TOOLS = 'https://krypt.cc/tools';
 export const KRYPT_TRADER_PAGE = 'https://krypt.cc/tools/trader';
 export const KRYPT_DISCORD = 'https://discord.gg/muzFKR657F';
 
-export const REFERRAL_BLURB = 'Get $25 free after your first deposit using our referral.';
+export const REFERRAL_BLURB = 'Get $55 free after your first deposit using our referral.';

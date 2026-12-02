@@ -135,17 +135,17 @@ def test_pnl_snapshots_query_downsamples(fresh_db):
             conn.execute(
                 """INSERT INTO pnl_snapshots (at, kalshi_env, cash_usd,
                                               portfolio_usd, total_usd)
-                   VALUES (datetime('now', ?), 'demo', 100, 0, ?)""",
+                   VALUES (datetime('now', ?), 'paper', 100, 0, ?)""",
                 (f"-{500 - i} minutes", 100.0 + i),
             )
     with db.get_db() as conn:
-        rows = db.get_pnl_snapshots(conn, since_hours=24, env="demo", max_points=100)
+        rows = db.get_pnl_snapshots(conn, since_hours=24, env="paper", max_points=100)
     assert 0 < len(rows) <= 101
     # Newest point is always kept exact (the chart's live tip).
     assert rows[-1]["total_usd"] == pytest.approx(599.0)
     # Old rows outside the window are excluded via the indexable predicate.
     with db.get_db() as conn:
-        rows_1h = db.get_pnl_snapshots(conn, since_hours=1, env="demo", max_points=0)
+        rows_1h = db.get_pnl_snapshots(conn, since_hours=1, env="paper", max_points=0)
     assert 55 <= len(rows_1h) <= 62  # ~one per minute for the last hour
 
 
@@ -163,12 +163,12 @@ def test_pnl_prune_keeps_alltime_anchor_snapshot(fresh_db):
         ]:
             c.execute(
                 "INSERT INTO pnl_snapshots (at, kalshi_env, cash_usd, "
-                "portfolio_usd, total_usd) VALUES (datetime('now', ?), 'demo', ?, 0, ?)",
+                "portfolio_usd, total_usd) VALUES (datetime('now', ?), 'paper', ?, 0, ?)",
                 (at, total, total),
             )
         c.execute(
             "INSERT INTO pnl_snapshots (kalshi_env, cash_usd, portfolio_usd, "
-            "total_usd) VALUES ('demo', 120.0, 0, 120.0)",
+            "total_usd) VALUES ('paper', 120.0, 0, 120.0)",
         )
 
     db.cleanup_old_data()
@@ -178,6 +178,6 @@ def test_pnl_prune_keeps_alltime_anchor_snapshot(fresh_db):
             float(r["total_usd"])
             for r in c.execute("SELECT total_usd FROM pnl_snapshots ORDER BY id")
         ]
-        earliest = db.earliest_pnl_total(c, "demo")
+        earliest = db.earliest_pnl_total(c, "paper")
     assert totals == [200.0, 120.0]          # anchor + recent survive
     assert earliest == pytest.approx(200.0)  # all-time baseline is stable

@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
-import random
 import time
 import uuid
 from datetime import datetime, timezone
@@ -50,6 +49,11 @@ async def refresh_balance(cfg: dict, force: bool = False) -> tuple[int, int]:
     async with ENV_LOCK:
         env = get_env()
         cached = _balance_cache.get(env)
+        # The paper balance is a local ledger read, not a rate-limited Kalshi
+        # call, so it is never served stale: a cached figure from before a
+        # paper fill showed the cash unspent and the fill as instant profit.
+        if env == "paper":
+            force = True
         if not force and cached and (now - cached["at"]) < interval:
             return cached["cents"], cached["portfolio_cents"]
     try:
@@ -272,15 +276,6 @@ def should_trade(signal: dict, source: str, cfg: dict) -> tuple[bool, str]:
     if (signal.get("ticker") or "").split("-")[0] in _CRYPTO15M_SERIES:
         return False, "crypto15m series (owned by the 15m executor)"
 
-    # "Secret Strategy" — pure gambling. Ignore every gate (confidence, edge,
-    # category, price); each fresh signal just gets a flat random roll.
-    if cfg.get("gambling_mode"):
-        prob = float(cfg.get("gambling_trade_probability", 0.10) or 0.0)
-        pct = int(round(prob * 100))
-        if random.random() < prob:
-            return True, f"\U0001F3B0 gambling: HIT ({pct}%)"
-        return False, f"\U0001F3B0 gambling: no hit ({pct}%)"
-
     conf = float(signal.get("confidence") or 0.0)
     # Gates compare NET edge (taker fee subtracted when fee_aware_edge is on) —
     # a gross gate lets through trades whose whole edge goes to fees.
@@ -393,7 +388,7 @@ def _today_pnl_balance_delta(env: str, offset_min: int = 0) -> float | None:
 # later; a money-in-flight dip self-heals first.
 _DAY_RISK_PERSIST_SEC = 180.0
 # (env, kind) -> wall-clock (unix seconds) first-breach. Keyed by env so a
-# demo<->production switch can't transfer or destroy a live breach streak.
+# Paper<->Live switch can't transfer or destroy a live breach streak.
 # None = known-cleared; a MISSING key = unknown (fresh process), which is when
 # the persisted copy in db.risk_state is consulted — the in-memory dict alone
 # meant any backend restart mid-breach re-enabled both engines for another
@@ -648,6 +643,9 @@ async def execute_signal(
             count=contracts,
             price_cents=limit_cents,
             client_order_id=client_order_id,
+            # Sized from THIS scope's balance and booked as THIS scope's row:
+            # if the app switched Paper<->Live since, nothing is sent.
+            pin_env=env,
         )
     except KalshiAPIError as e:
         # 4xx = Kalshi REJECTED the order (confirmed not placed). 5xx and
@@ -964,12 +962,36 @@ def _parse_kalshi_order(order: dict) -> dict:
     }
 
 
+def _fill_contract_side(f: dict, order_side: str = "") -> str:
+    """Which contract a fill traded — the side whose price is ours.
+
+    Kalshi's fills now carry `outcome_side` ("buy-yes and sell-no produce
+    'yes'; buy-no and sell-yes produce 'no'"), and the deprecated `side`
+    follows it. Read as the contract, a SELL of YES at 1c came back as a NO
+    fill at 99c: the real-key smoke test of 6.4.0 sold a 2c contract for 1c and
+    booked +$0.96 of profit that never happened. Every caller here placed the
+    order itself and knows its side, so that wins; the fill's own fields are
+    only a fallback, with outcome_side flipped back for a sell.
+    """
+    s = str(order_side or "").lower()
+    if s in ("yes", "no"):
+        return s
+    outcome = str(f.get("outcome_side") or "").lower()
+    if outcome in ("yes", "no"):
+        if str(f.get("action") or "").lower() == "sell":
+            return "no" if outcome == "yes" else "yes"
+        return outcome
+    return str(f.get("side") or "").lower()
+
+
 def _parse_kalshi_fill(f: dict, default_side: str = "") -> dict:
+    """`default_side` is the side of the ORDER this fill belongs to, when the
+    caller knows it (it always should); see _fill_contract_side."""
     if f.get("count") is not None:
         count = int(_f(f.get("count")))
     else:
         count = int(round(_f(f.get("count_fp"))))
-    side = str(f.get("side") or default_side).lower()
+    side = _fill_contract_side(f, default_side)
     if side == "yes":
         cents = f.get("yes_price")
         if cents in (None, "") and f.get("yes_price_dollars") is not None:
@@ -1066,13 +1088,14 @@ async def _poll_open_orders_inner(cfg: dict) -> list[dict]:
     with db.get_db() as conn:
         # Current env only: rows from the other env would 404 against this
         # env's API and get killed as 'gone' while their orders live on.
-        pending = db.get_pending_bot_positions(conn, get_env())
+        env = get_env()
+        pending = db.get_pending_bot_positions(conn, env)
     if not pending:
         return []
 
     pos_by_key: dict[tuple[str, str], dict] = {}
     try:
-        live_positions = await get_positions(limit=1000)
+        live_positions = await get_positions(limit=1000, pin_env=env)
         for lp in live_positions:
             qty = 0.0
             for k in ("position_fp", "position"):
@@ -1183,6 +1206,11 @@ async def _poll_open_orders_inner(cfg: dict) -> list[dict]:
             return db.fetch_position_by_id(conn, pos["id"])
 
     for pos in pending:
+        # A Paper<->Live switch mid-pass: these rows belong to the scope the
+        # pass started in, and reading their orders in the other one would
+        # count misses toward giving them up. Stop; the next pass re-reads.
+        if get_env() != env:
+            break
         kid = pos.get("kalshi_order_id")
         if pos["status"] == "dry_run":
             continue
@@ -1204,7 +1232,8 @@ async def _poll_open_orders_inner(cfg: dict) -> list[dict]:
             lookup_ok = False
             if coid:
                 try:
-                    found = await find_order_by_client_id(coid, ticker=pos.get("ticker") or "")
+                    found = await find_order_by_client_id(
+                        coid, ticker=pos.get("ticker") or "", pin_env=env)
                     lookup_ok = True
                 except Exception:
                     found = None
@@ -1247,8 +1276,13 @@ async def _poll_open_orders_inner(cfg: dict) -> list[dict]:
                 _clear_failure(pos["id"])
             continue
 
+        # Every read and cancel below is of THIS row's order, so it is pinned
+        # to the row's scope: the awaits in between are where a Paper<->Live
+        # switch lands, and an unpinned call then asked the other book about
+        # an id it has never seen (a 404 that counts toward giving up).
+        pos_env = pos.get("kalshi_env") or env
         try:
-            resp = await get_order(kid)
+            resp = await get_order(kid, pin_env=pos_env)
             order = (resp.get("order") if isinstance(resp, dict) else resp) or {}
             parsed = _parse_kalshi_order(order)
         except KalshiAPIError as e:
@@ -1348,7 +1382,7 @@ async def _poll_open_orders_inner(cfg: dict) -> list[dict]:
             age_sec = float(age[0]) if age and age[0] is not None else 0.0
             if age_sec > float(cfg["order_expiration_sec"]):
                 try:
-                    await cancel_order(kid)
+                    await cancel_order(kid, ticker=pos.get("ticker"), pin_env=pos_env)
                 except KalshiAPIError as e:
                     if e.status == 404:
                         # Cancel says the order is unknown — but a concurrent
@@ -1360,7 +1394,7 @@ async def _poll_open_orders_inner(cfg: dict) -> list[dict]:
                         final404 = None
                         for _ in range(3):
                             try:
-                                resp2 = await get_order(kid)
+                                resp2 = await get_order(kid, pin_env=pos_env)
                                 final404 = _parse_kalshi_order(
                                     (resp2.get("order") if isinstance(resp2, dict) else resp2) or {}
                                 )
@@ -1406,7 +1440,7 @@ async def _poll_open_orders_inner(cfg: dict) -> list[dict]:
                 final = None
                 for _ in range(3):
                     try:
-                        resp2 = await get_order(kid)
+                        resp2 = await get_order(kid, pin_env=pos_env)
                         final = _parse_kalshi_order(
                             (resp2.get("order") if isinstance(resp2, dict) else resp2) or {}
                         )
@@ -1812,9 +1846,14 @@ async def reconcile_positions_with_kalshi() -> tuple[dict, list[dict]]:
     env = get_env()
 
     try:
-        live = await get_positions(limit=1000)
+        # Pinned: reconciling this scope's rows against the OTHER scope's
+        # positions (a switch mid-call) would orphan-close real rows and
+        # import paper ones as real.
+        live = await get_positions(limit=1000, pin_env=env)
     except Exception as e:
         logger.warning(f"reconcile: get_positions failed: {e}")
+        return summary, changed
+    if get_env() != env:
         return summary, changed
 
     def _signed_qty(p: dict) -> float:
@@ -2290,12 +2329,16 @@ async def reconcile_positions_with_kalshi() -> tuple[dict, list[dict]]:
 
 
 async def cancel_all_open() -> int:
+    # The rows are this scope's; every cancel and re-read is pinned to it, so
+    # a switch partway through refuses the rest instead of cancelling (or
+    # misreading) by id in the other book.
+    env = get_env()
     with db.get_db() as conn:
         rows = conn.execute(
-            """SELECT id, kalshi_order_id, target_contracts FROM bot_positions
+            """SELECT id, kalshi_order_id, target_contracts, ticker FROM bot_positions
                WHERE status IN ('submitted','partial')
                  AND resolved=0 AND kalshi_env=?""",
-            (get_env(),),
+            (env,),
         ).fetchall()
     canceled = 0
     for r in rows:
@@ -2303,7 +2346,7 @@ async def cancel_all_open() -> int:
         if not kid:
             continue
         try:
-            await cancel_order(kid)
+            await cancel_order(kid, ticker=r["ticker"], pin_env=env)
         except Exception as e:
             logger.warning(f"cancel_all: {kid}: {e}")
             continue
@@ -2318,7 +2361,7 @@ async def cancel_all_open() -> int:
         final = None
         for _ in range(3):
             try:
-                resp2 = await get_order(kid)
+                resp2 = await get_order(kid, pin_env=env)
                 final = _parse_kalshi_order(
                     (resp2.get("order") if isinstance(resp2, dict) else resp2) or {}
                 )

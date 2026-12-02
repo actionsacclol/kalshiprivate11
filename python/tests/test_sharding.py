@@ -271,15 +271,15 @@ def test_an_unfunded_shard_is_named_as_the_cause(monkeypatch):
 
 def test_a_dead_or_wrong_environment_credential_is_named_instead(monkeypatch):
     """Balance fails the SAME way, so the account itself is not recognised —
-    the opposite fix: re-add the keys / check the environment switch."""
+    the opposite fix: re-add the keys."""
     async def _bal(pin_env=None):
         raise kalshi_api.KalshiAPIError(400, _UNF)
     monkeypatch.setattr(kalshi_api, "get_balance", _bal)
 
     msg = run(kalshi_api.explain_order_rejection(
         _unf_error(), ticker="KXBTC15M-X", exchange_index=2))
-    assert "Re-add your keys" in msg
-    assert "demo keys do not exist in production" in msg
+    assert "re-add it under API Keys" in msg
+    assert "kalshi.com" in msg
     # It must NOT blame shard collateral — that would send them the wrong way.
     assert "collateral" not in msg
 
@@ -376,15 +376,12 @@ def test_the_shard_map_fills_itself_from_ordinary_market_reads():
 
 # ── Telling the user WHERE to fix it ────────────────────────────────────────
 
-def test_the_transfer_url_follows_the_active_environment():
-    """A demo user sent to kalshi.com lands on an account that is not theirs.
-    Verified against both hosts 2026-08-25."""
-    assert (kalshi_api.web_exchange_indexes_url("production")
-            == "https://kalshi.com/account/exchange-indexes")
-    assert (kalshi_api.web_exchange_indexes_url("demo")
-            == "https://demo.kalshi.co/account/exchange-indexes")
-    # An unrecognised env must not produce a broken URL.
-    assert kalshi_api.web_exchange_indexes_url("something-else").startswith("https://")
+def test_the_transfer_url_is_kalshi_com_whatever_it_is_asked():
+    """One Kalshi web host. Paper has no shards, and an old env name must not
+    produce a broken (or retired) URL."""
+    for env in ("production", "paper", "demo", "something-else"):
+        assert (kalshi_api.web_exchange_indexes_url(env)
+                == "https://kalshi.com/account/exchange-indexes")
 
 
 def test_every_unfunded_shard_message_says_where_to_go(monkeypatch):

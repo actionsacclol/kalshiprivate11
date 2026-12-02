@@ -32,11 +32,11 @@ def run(coro):
 
 @pytest.fixture
 def snapshot_env(tmp_path, monkeypatch):
-    """An empty ledger on demo, with the balance cache under our control."""
+    """An empty ledger in the paper scope, with the balance cache under our control."""
     dbfile = tmp_path / "shards-test.db"
     monkeypatch.setattr(db, "db_path", lambda: dbfile)
     db.init_db()
-    monkeypatch.setattr(kalshi_auth, "_current_env", "demo", raising=False)
+    monkeypatch.setattr(kalshi_auth, "_current_env", "paper", raising=False)
     monkeypatch.setattr(trader, "_balance_cache", {}, raising=False)
 
     # The snapshot refreshes the balance first; that is a network call and not
@@ -102,17 +102,38 @@ def test_affirmative_zero_survives(snapshot_env, monkeypatch):
     }
 
 
-def test_transfer_url_follows_the_active_environment(snapshot_env, monkeypatch):
-    """Sent with the data rather than hardcoded in the renderer. A demo user
-    pointed at kalshi.com lands on an account that is not theirs."""
+def test_transfer_url_is_sent_with_the_data(snapshot_env, monkeypatch):
+    """Sent with the data rather than hardcoded in the renderer (which names
+    no hosts). There is one Kalshi web host."""
     _authed(monkeypatch, {0: 10.0, 2: 10.0})
-
-    monkeypatch.setattr(kalshi_auth, "_current_env", "demo", raising=False)
-    demo = run(service._build_account_snapshot())["shardTransferUrl"]
-
     monkeypatch.setattr(kalshi_auth, "_current_env", "production", raising=False)
     prod = run(service._build_account_snapshot())["shardTransferUrl"]
+    assert prod == "https://kalshi.com/account/exchange-indexes"
 
-    assert demo != prod
-    assert "kalshi.com" in prod
-    assert demo.startswith("https://")
+# ── balanceKnown ────────────────────────────────────────────────────────────
+# The real-key smoke test of 6.4.0 opened on Live and showed "Balance $0.00,
+# Session P&L -$1.18, ROI -100%" for the first seconds: the snapshot went out
+# before the first balance read, with a placeholder $0 cash against the session
+# baseline stored in the run. The renderer dashes a snapshot that says
+# balanceKnown=false; the backend has to actually say it.
+
+def test_balance_not_read_yet_is_unknown(snapshot_env, monkeypatch):
+    _authed(monkeypatch, None)
+    snap = run(service._build_account_snapshot())
+    assert snap["balanceKnown"] is False
+
+
+def test_unauthenticated_balance_is_unknown_even_with_a_cache(snapshot_env, monkeypatch):
+    """A cached figure from before the key failed is not this key's balance."""
+    monkeypatch.setattr(service.STATE, "auth_ok", False, raising=False)
+    trader._balance_cache["paper"] = {"cents": 118, "portfolio_cents": 0, "at": 0}
+    snap = run(service._build_account_snapshot())
+    assert snap["balanceKnown"] is False
+
+
+def test_a_read_balance_is_known_and_used(snapshot_env, monkeypatch):
+    _authed(monkeypatch, None)
+    trader._balance_cache["paper"] = {"cents": 118, "portfolio_cents": 0, "at": 0}
+    snap = run(service._build_account_snapshot())
+    assert snap["balanceKnown"] is True
+    assert snap["cashUsd"] == pytest.approx(1.18)

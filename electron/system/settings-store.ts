@@ -2,6 +2,9 @@ import { app } from 'electron';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { AppState, Profile, TraderConfig } from '../../shared/types';
+import { migrateConfig, normalizeActiveProfileId } from './legacy-settings';
+import { DEFAULT_AGENT_ID, defaultAgent } from '../../shared/agents';
+import { botSettingsResetPatch } from './sanitize';
 
 
 const userDataDir = (): string => app.getPath('userData');
@@ -9,7 +12,12 @@ const userDataDir = (): string => app.getPath('userData');
 const settingsFile = (): string => join(userDataDir(), 'settings.json');
 
 export const DEFAULT_CONFIG: TraderConfig = {
-  kalshiEnv: 'demo',
+  // Paper: Kalshi's real prices, imaginary money, no Kalshi account needed.
+  // Live is the deliberate switch (Go live).
+  accountMode: 'paper',
+  paperBankrollUsd: 1000,
+  shardAutoMove: true,
+  shardAutoMoveMaxUsdDay: 1000,
   enableTrading: false,
   autoUpgradeApiLevel: true,
 
@@ -33,9 +41,6 @@ export const DEFAULT_CONFIG: TraderConfig = {
   allowedWhaleCategories: null,
   allowedMomentumCategories: null,
   contrarianOnly: true,
-
-  gamblingMode: false,
-  gamblingTradeProbability: 0.10,
 
   sizingMode: 'percent',
   fixedTradeUsd: 5,
@@ -131,6 +136,7 @@ export const DEFAULT_CONFIG: TraderConfig = {
   perpsFarmMaxInventoryContracts: 3,
   perpsFarmDailyLossUsd: 2,
   perpsFarmDailyVolumeUsd: 0,
+  perpsFarmLifetimeVolumeUsd: 60,
   perpsFarmMaxCostBps: 4,
   crypto15mIndicatorDetect: true,
   crypto15mSpotWs: true,
@@ -161,6 +167,33 @@ export const DEFAULT_CONFIG: TraderConfig = {
   aiModel: 'claude-opus-5',
   aiWebSearch: false,
 
+  mcpEnabled: false,
+  mcpPort: 47821,
+  mcpTradeMode: 'paper' as const,
+  mcpMaxOrderUsd: 25,
+  mcpDailySpendUsd: 100,
+  mcpMaxPositions: 10,
+  mcpMinEdgeCents: 3,
+  mcpDailyLossUsd: 50,
+  mcpLiveApproval: true,
+  mcpHttpEnabled: false,
+  autopilotEnabled: false,
+  autopilotIntervalMin: 60,
+  autopilotMaxRunsPerDay: 12,
+  autopilotDailyTokenBudget: 1_500_000,
+  autopilotMaxSteps: 15,
+  autopilotMission: '',
+  autopilotAgentId: DEFAULT_AGENT_ID,
+  // A fresh install starts on paper, so its Default starts on paper. A
+  // settings.json from before agents existed has no list at all, and
+  // migrateConfig derives Default's mode from that file's own trade mode.
+  mcpAgents: [defaultAgent('paper')],
+  mcpAllowResearch: false,
+  mcpAllowScripts: false,
+  mcpAllowScriptRun: false,
+  mcpAllowConfig: false,
+  mcpAllowLiveSwitches: false,
+
   terminalMaxContracts: 1000,
   terminalMaxNotionalUsd: 500.0,
   scriptMaxEntryCents: 97,
@@ -181,6 +214,8 @@ export const DEFAULT_STATE: AppState = {
   acceptedDisclaimer: false,
   windowBounds: null,
   terminalWatchlist: [],
+  trayHintShown: false,
+  onboardingSeen: 0,
 };
 
 let cached: AppState | null = null;
@@ -190,8 +225,11 @@ function ensureDir(): void {
   if (!existsSync(d)) mkdirSync(d, { recursive: true });
 }
 
-function mergeConfig(loaded: Partial<TraderConfig> | undefined): TraderConfig {
-  return { ...DEFAULT_CONFIG, ...(loaded || {}) };
+// Every path that builds a config from stored or caller-supplied data goes
+// through the legacy migration, so a removed key (gamblingMode) can't come back
+// in through a profile, a replace or a patch any more than through the file.
+function mergeConfig(loaded: Partial<TraderConfig> | undefined, live = false): TraderConfig {
+  return migrateConfig(loaded, DEFAULT_CONFIG, { live });
 }
 
 function mergeProfile(loaded: any): Profile | null {
@@ -215,8 +253,9 @@ function mergeState(loaded: any): AppState {
     ? loaded.customProfiles.map(mergeProfile).filter((p: Profile | null): p is Profile => p !== null)
     : [];
   return {
-    config: mergeConfig(loaded.config),
-    activeProfileId: loaded.activeProfileId || null,
+    config: mergeConfig(loaded.config, true),
+    // A removed built-in preset's id resolves to nothing; see legacy-settings.
+    activeProfileId: normalizeActiveProfileId(loaded.activeProfileId),
     activeCrypto15mProfileId: loaded.activeCrypto15mProfileId || null,
     customProfiles: profiles,
     startMinimized: !!loaded.startMinimized,
@@ -225,6 +264,10 @@ function mergeState(loaded: any): AppState {
       typeof loaded.enableDiscordRpc === 'boolean' ? loaded.enableDiscordRpc : true,
     acceptedDisclaimer: !!loaded.acceptedDisclaimer,
     windowBounds: loaded.windowBounds || null,
+    trayHintShown: !!loaded.trayHintShown,
+    // Missing in every pre-6.4 settings.json: 0, so an upgrade sees onboarding once.
+    onboardingSeen: Number.isInteger(loaded.onboardingSeen) && loaded.onboardingSeen > 0
+      ? Math.min(loaded.onboardingSeen, 1000) : 0,
     // Coerce defensively: settings.json is user-editable, and a non-string
     // entry here would reach the backend as a "ticker".
     terminalWatchlist: Array.isArray(loaded.terminalWatchlist)
@@ -277,7 +320,7 @@ export function get(): AppState {
 
 export function patchConfig(patch: Partial<TraderConfig>): AppState {
   const cur = get();
-  const next: AppState = { ...cur, config: { ...cur.config, ...patch } };
+  const next: AppState = { ...cur, config: mergeConfig({ ...cur.config, ...patch }) };
   return save(next);
 }
 
@@ -287,11 +330,19 @@ export function replaceConfig(config: TraderConfig): AppState {
   return save(next);
 }
 
-export function resetConfig(): AppState {
+/**
+ * Settings → Reset: the main bot's settings back to their defaults, and
+ * nothing else (see botSettingsResetPatch for what that leaves alone, and the
+ * agents / tokens / pairing a whole-config reset used to delete). The active
+ * main profile marker goes, since the config no longer matches it; the 15m
+ * one stays, because its settings did not change.
+ */
+export function resetBotSettings(): AppState {
   const cur = get();
   const next: AppState = {
-    ...cur, config: { ...DEFAULT_CONFIG },
-    activeProfileId: null, activeCrypto15mProfileId: null,
+    ...cur,
+    config: mergeConfig({ ...cur.config, ...botSettingsResetPatch(DEFAULT_CONFIG) }),
+    activeProfileId: null,
   };
   return save(next);
 }

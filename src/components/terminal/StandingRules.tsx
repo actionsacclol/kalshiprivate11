@@ -6,6 +6,7 @@ import type {
 import { useToast } from '../../state/ToastProvider';
 import { cls } from '../../utils/format';
 import { Caveat, Cents, SidePill, Unknown } from './atoms';
+import { userMessage } from '../../utils/errors';
 
 /**
  * Standing instructions: stop loss, take profit, price alert.
@@ -67,7 +68,7 @@ export function ArmRule({
       setThreshold('');
       onArmed();
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : String(e));
+      toast.error(userMessage(e));
     } finally {
       setBusy(false);
     }
@@ -165,7 +166,7 @@ export function RuleList({
       toast.push(res.message, res.ok ? 'success' : 'error');
       onChanged();
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : String(e));
+      toast.error(userMessage(e));
     } finally {
       setBusy(null);
     }

@@ -32,7 +32,7 @@ def fresh_manual_db(tmp_path, monkeypatch):
     dbfile = tmp_path / "manual-test.db"
     monkeypatch.setattr(db, "db_path", lambda: dbfile)
     db.init_db()
-    monkeypatch.setattr(kalshi_auth, "_current_env", "demo", raising=False)
+    monkeypatch.setattr(kalshi_auth, "_current_env", "paper", raising=False)
     yield
 
 
@@ -356,7 +356,7 @@ def test_l1_a_partial_exit_books_its_realised_pnl_and_fee(fresh_manual_db, monke
         client_order_id="m-1", order_id="O1", status="executed",
         filled=100, avg_cents=20.0, fees_usd=1.12, title="t")
 
-    async def _sold(order_id, side):
+    async def _sold(order_id, side, pin_env=None):
         return 60, 90.0
     monkeypatch.setattr(terminal, "_reconcile_fills", _sold)
 
@@ -398,7 +398,7 @@ def test_l1_the_closed_clone_is_invisible_to_the_open_position_lookup(
         client_order_id="m-1", order_id="O1", status="executed",
         filled=10, avg_cents=50.0, fees_usd=0.09, title="t")
 
-    async def _sold(order_id, side):
+    async def _sold(order_id, side, pin_env=None):
         return 4, 60.0
     monkeypatch.setattr(terminal, "_reconcile_fills", _sold)
     run(terminal.record_manual_sell(
@@ -406,7 +406,7 @@ def test_l1_the_closed_clone_is_invisible_to_the_open_position_lookup(
         order_id="O2", status="executed", filled=4))
 
     with db.get_db() as conn:
-        found = db.find_open_manual_position(conn, "KXT-2", "yes", "demo")
+        found = db.find_open_manual_position(conn, "KXT-2", "yes", "paper")
     assert found is not None
     assert int(found["filled_contracts"]) == 6, "only the live remainder"
 
@@ -432,7 +432,7 @@ def test_l2_a_second_manual_buy_merges_cost_fees_and_average(fresh_manual_db):
         filled=10, avg_cents=70.0, fees_usd=0.15, title="t")
 
     with db.get_db() as conn:
-        row = db.find_open_manual_position(conn, "KXT-3", "yes", "demo")
+        row = db.find_open_manual_position(conn, "KXT-3", "yes", "paper")
     assert int(row["filled_contracts"]) == 20
     assert row["cost_usd"] == pytest.approx(10.0)          # 3.00 + 7.00
     assert row["avg_fill_price_cents"] == pytest.approx(50.0)
@@ -489,12 +489,12 @@ def test_l5_balance_pct_sizing_is_clamped_to_the_crypto_shard(monkeypatch):
     async def _bal(cfg, force=False):
         return (200_000, 0)                       # $2,000 account-wide
     monkeypatch.setattr(trader, "refresh_balance", _bal)
-    monkeypatch.setattr(kalshi_auth, "_current_env", "demo", raising=False)
+    monkeypatch.setattr(kalshi_auth, "_current_env", "paper", raising=False)
     monkeypatch.setitem(kalshi_api._series_shard, "KXBTC15M", 2)
     monkeypatch.setattr(trader, "_balance_cache", dict(trader._balance_cache))
 
     def set_shards(shards):
-        trader._balance_cache["demo"] = {
+        trader._balance_cache["paper"] = {
             "cents": 200_000, "portfolio_cents": 0, "at": 0.0, "shards": shards}
 
     set_shards({0: 1950.0, 2: 50.0})

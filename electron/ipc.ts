@@ -6,25 +6,55 @@ import type {
   ActionResult,
   AppState,
   BotPosition,
+  CredentialDiagnosis,
   CredentialsInput,
   CredentialsState,
+  CredentialsTestResult,
   PositionFilter,
   Profile,
   ProfileKind,
   RuleCondition,
   SignalFilter,
-  StrategyPreset,
   TraderConfig,
 } from '../shared/types';
 import { setStartWithWindows } from './system/autostart';
 import { pythonBackend } from './system/python-backend';
 import { getReferralUrl } from './system/referrals';
 import * as store from './system/settings-store';
-import { findStrategy, listStrategies } from './system/strategies';
+import { migrateConfig } from './system/legacy-settings';
 import {
-  CANDLE_INTERVALS, cleanFilters, cleanTicker, cleanTicket, clampInt,
-  DISCOVER_COLUMNS, nextWatchlist,
+  CANDLE_INTERVALS, cleanAiKeyProvider, cleanAiProvider, cleanApiKey, cleanFilters,
+  cleanAgentIdArg, cleanConfigPatch,
+  cleanHealthArgs, cleanTicker, cleanTicket, clampInt, DISCOVER_COLUMNS, isPersonalKey,
+  nextWatchlist, omitForShare, blankWebhooks, profileExportJson,
+  MAIN_EXCLUDE, isCrypto15mKey, cleanPositionFilter, cleanSignalFilter, cleanBotRunsArgs,
+  cleanSinceHours, cleanBacktestArgs, cleanC15HistoryArgs, cleanScriptId, cleanScriptCode,
+  cleanScriptSave, cleanScriptBacktestArgs, cleanTurbineLibraryArgs, cleanOptimizeArgs,
+  cleanMarketUrlArgs, removedAgentIds,
 } from './system/sanitize';
+import {
+  codexConfigDir, existingClaudeDesktopDirs, installClaudeDesktop, installCodex, installJsonApp,
+  jsonAppDir, JSON_APPS, type PathEnv,
+} from './system/agent-config';
+import { MCP_CLIENTS, type McpClient } from '../shared/market';
+import { stopAllPatch } from '../shared/stopAll';
+import { checkKalshiKeys } from '../shared/kalshiKeys';
+import { encodeRpcError } from '../shared/errors';
+import { ONBOARDING_REVISION } from '../shared/onboarding';
+
+/** What a stopped backend says, per action. There is no Start button on the
+ *  Logs page (an old message sent people looking for one); the top bar's
+ *  Restart is the one control that brings the engine back. */
+function backendDownText(what: string): string {
+  return `The trading engine isn't running, so the app can't ${what} right now. `
+    + 'Press Restart in the top bar. If it keeps stopping, Logs → Copy diagnostics shows why.';
+}
+
+const NOT_RUNNING = "The trading engine isn't running. Press Restart in the top bar, then try again.";
+
+/** Every key the app's config has, for holding backtest patches to it. */
+let configKeySet: Set<string> | null = null;
+const configKeys = (): Set<string> => (configKeySet ??= new Set(Object.keys(store.DEFAULT_CONFIG)));
 
 
 const ok = <T>(data?: T, message?: string): ActionResult<T> => ({
@@ -34,29 +64,22 @@ const ok = <T>(data?: T, message?: string): ActionResult<T> => ({
 });
 const err = (message: string): ActionResult => ({ ok: false, message });
 
-// Profiles store a full config snapshot, but applying one only patches the
-// slice for its engine — so a main profile never disturbs the 15m crypto
-// settings and vice-versa, and neither re-arms the env / live switches.
-// Webhook URLs are excluded too: profiles can be exported/imported and shared,
-// so applying one must never silently redirect (or inject) a Discord webhook
-// that exfiltrates balance/P&L/positions.
-const MAIN_EXCLUDE = new Set([
-  'kalshiEnv', 'enableTrading',
-  'eventWebhookUrl', 'statsWebhookUrl', 'whaleWebhookUrl', 'momentumWebhookUrl',
-]);
+// MAIN_EXCLUDE (what a main profile never carries or applies) lives in
+// sanitize.ts, beside the Settings → Reset rule that shares it.
 // crypto15mRunners is workspace-level (the whole Multi-Run roster), not part of
 // any single strategy snapshot — a runner references a profile's config, so a
 // profile must never capture or overwrite the roster.
 const CRYPTO_ARM_EXCLUDE = new Set(['crypto15mEnabled', 'crypto15mLive', 'crypto15mRunners']);
 
-// Per-source category lists are preset-only: no Settings control writes them,
-// so a custom profile must neither carry them invisibly nor leave a previous
-// preset's hidden filter active. They are excluded from profile slices and
-// explicitly reset when a main profile is applied (built-in strategies still
-// own them via their full preset config).
-const PRESET_ONLY = new Set(['allowedWhaleCategories', 'allowedMomentumCategories']);
-
-const isCrypto15mKey = (k: string): boolean => k.startsWith('crypto15m');
+// Per-source category lists have no Settings control. The built-in presets
+// that used to install them are gone; today only an AI agent with the
+// engine-settings toggle can set them (mcp_workbench files them under strategy
+// posture), and the trader still honours them. Since no settings form shows
+// them, a saved profile must neither carry them invisibly nor leave one
+// behind: they are excluded from profile slices and reset when a main profile
+// is applied, so the config after an apply is exactly what the profile's form
+// shows. While one is in force the Dashboard warning names it.
+const HIDDEN_SOURCE_FILTERS = new Set(['allowedWhaleCategories', 'allowedMomentumCategories']);
 
 function profileSlice(config: TraderConfig, kind: ProfileKind): Partial<TraderConfig> {
   const out: Record<string, unknown> = {};
@@ -64,43 +87,11 @@ function profileSlice(config: TraderConfig, kind: ProfileKind): Partial<TraderCo
     const crypto = isCrypto15mKey(k);
     if (kind === 'crypto15m') {
       if (crypto && !CRYPTO_ARM_EXCLUDE.has(k)) out[k] = v;
-    } else if (!crypto && !MAIN_EXCLUDE.has(k) && !PRESET_ONLY.has(k)) {
+    } else if (!crypto && !MAIN_EXCLUDE.has(k) && !HIDDEN_SOURCE_FILTERS.has(k) && !isPersonalKey(k)) {
       out[k] = v;
     }
   }
   return out as Partial<TraderConfig>;
-}
-
-// Applying a built-in strategy resets the strategy-tunable gates to the
-// preset, but must never factory-reset the user's personal/operational
-// settings: webhooks (MAIN_EXCLUDE — same reasoning as profiles above),
-// notifications, bankroll, daily risk limits, trading hours, and loop
-// intervals are not part of any preset's edge, and no preset declares them.
-const STRATEGY_PRESERVE: string[] = [
-  ...MAIN_EXCLUDE,
-  'enableDiscord', 'statsPushInterval', 'statsChartWindowHours',
-  'startBankrollUsd', 'stopLossOnDay', 'stopLossOnDayPct', 'takeProfitOnDay',
-  'tradingHoursEnabled', 'tradingHoursStart', 'tradingHoursEnd',
-  'tradingDays', 'tradingTimezoneOffsetMin',
-  'tradeScanInterval', 'positionPollInterval', 'balancePollInterval',
-  'resolutionCheckInterval', 'whaleScanInterval', 'momentumScanInterval',
-  'marketRefreshInterval',
-];
-
-// Shared by both strategy-apply paths: reset the main engine to the preset,
-// but preserve the independently-tuned 15m crypto slice, its arm switches,
-// and every STRATEGY_PRESERVE key from the current config.
-function applyStrategyPreset(s: StrategyPreset): AppState {
-  const curCfg = store.get().config;
-  const preserved: Record<string, unknown> = {};
-  for (const k of STRATEGY_PRESERVE) preserved[k] = (curCfg as unknown as Record<string, unknown>)[k];
-  return store.replaceConfig({
-    ...s.config,
-    ...profileSlice(curCfg, 'crypto15m'),
-    crypto15mEnabled: curCfg.crypto15mEnabled,
-    crypto15mLive: curCfg.crypto15mLive,
-    ...preserved,
-  } as TraderConfig);
 }
 
 // Imported profile JSON is untrusted: coerce every known key to the type of
@@ -192,7 +183,18 @@ function clearActiveMarkersForPatch(patch: Partial<TraderConfig>): void {
   if (changed) store.save(next);
 }
 
+// Main-process listeners for state changes (the tray, whose Resume item
+// reads differently in Paper and Live and would otherwise go stale until the
+// next backend status change).
+const stateListeners: ((s: AppState) => void)[] = [];
+export function onStateBroadcast(cb: (s: AppState) => void): void {
+  stateListeners.push(cb);
+}
+
 function broadcastState(state: AppState): void {
+  for (const cb of stateListeners) {
+    try { cb(state); } catch { /* a listener must never block the broadcast */ }
+  }
   for (const win of BrowserWindow.getAllWindows()) {
     if (!win.isDestroyed()) {
       win.webContents.send('state:changed', state);
@@ -209,11 +211,21 @@ function genId(): string {
 // not acknowledge the change — the engine may still run the OLD config.
 type PushResult = 'ok' | 'not_running' | 'failed';
 
-async function pushConfigToBackend(): Promise<PushResult> {
+/**
+ * `pruneAgentTokens` tells the backend the USER removed named agents in this
+ * save, so their token files go too. It is set by config:update alone, and
+ * only when the patch's agent list dropped an id: a Settings reset or any
+ * other push must never prune (a reset once sent a Default-only list and
+ * every named agent's token was deleted with it).
+ */
+async function pushConfigToBackend(opts: { pruneAgentTokens?: boolean } = {}): Promise<PushResult> {
   if (!pythonBackend.isRunning()) return 'not_running';
   const state = store.get();
   try {
-    await pythonBackend.request('setConfig', { config: state.config });
+    await pythonBackend.request('setConfig', {
+      config: state.config,
+      ...(opts.pruneAgentTokens === true ? { pruneAgentTokens: true } : {}),
+    });
     return 'ok';
   } catch (e) {
     return 'failed';
@@ -227,8 +239,19 @@ export function registerIpc(): void {
       await shell.openExternal(url);
     }
   });
-  ipcMain.handle('app:showItemInFolder', async (_e, p: string) => {
-    shell.showItemInFolder(p);
+  // Argument-free on purpose. This used to be showItemInFolder(any path the
+  // renderer sent), which let the renderer point Explorer anywhere. The one
+  // caller only ever wanted the app's own folder.
+  ipcMain.handle('app:openUserDataFolder', async () => {
+    await shell.openPath(app.getPath('userData'));
+  });
+  // The in-app Quit. Closing the window only hides it to the tray (the bot
+  // keeps running), and the tray menu used to be the only place Quit lived —
+  // a place plenty of people never find. before-quit (main.ts) marks the
+  // quit as real, so the window's close handler lets it go.
+  ipcMain.handle('app:quit', () => {
+    setImmediate(() => app.quit());
+    return ok();
   });
   ipcMain.handle('app:getUserDataPath', () => app.getPath('userData'));
   ipcMain.handle('app:getReferralUrl', () => getReferralUrl());
@@ -253,46 +276,42 @@ export function registerIpc(): void {
     broadcastState(next);
     return ok();
   });
+  // No argument: main writes the revision it was built with, so the renderer
+  // can't record a future one and skip the next onboarding.
+  ipcMain.handle('state:markOnboardingSeen', () => {
+    const cur = store.get();
+    if ((cur.onboardingSeen ?? 0) >= ONBOARDING_REVISION) return ok();
+    const next = store.save({ ...cur, onboardingSeen: ONBOARDING_REVISION });
+    broadcastState(next);
+    return ok();
+  });
 
   ipcMain.handle('config:get', () => store.get().config);
-  ipcMain.handle('config:update', async (_e, patch: Partial<TraderConfig>) => {
+  ipcMain.handle('config:update', async (_e, raw: Partial<TraderConfig>) => {
+    const patch = cleanConfigPatch(raw as Record<string, unknown>) as Partial<TraderConfig>;
+    const before = store.get().config.mcpAgents;
     store.patchConfig(patch);
     clearActiveMarkersForPatch(patch);
     const next = store.get();
     broadcastState(next);
-    await pushConfigToBackend();
-    return next.config;
-  });
-  ipcMain.handle('config:replace', async (_e, cfg: TraderConfig) => {
-    store.replaceConfig(cfg);
-    // A full replace no longer matches any saved strategy/profile snapshot.
-    const next = store.save({
-      ...store.get(), activeProfileId: null, activeCrypto15mProfileId: null,
+    await pushConfigToBackend({
+      pruneAgentTokens: 'mcpAgents' in patch && removedAgentIds(before, next.config.mcpAgents).length > 0,
     });
-    broadcastState(next);
-    await pushConfigToBackend();
     return next.config;
   });
+  // config:replace is gone: nothing called it, and it was the one config
+  // write that skipped cleanConfigPatch — a whole-config replace from the
+  // renderer could have rewritten the agent list unchecked.
+  //
+  // Reset puts back the BOT's settings only (botSettingsResetPatch): agents,
+  // Autopilot, the AI provider, remote pairing, webhooks, caps and the 15m
+  // engine are the user's own setup and are kept.
   ipcMain.handle('config:reset', async () => {
-    const next = store.resetConfig();
+    const next = store.resetBotSettings();
     broadcastState(next);
     await pushConfigToBackend();
     return next.config;
   });
-  ipcMain.handle('config:listStrategies', () => listStrategies());
-  ipcMain.handle('config:applyStrategy', async (_e, id: string) => {
-    const s = findStrategy(id);
-    if (!s || s.comingSoon) return store.get().config;
-    // Applying a main-engine strategy must NOT change the environment, master
-    // kill-switch, the independently-tuned 15m crypto engine, or the user's
-    // personal settings (mirrors the profiles:apply strategy branch).
-    const next = applyStrategyPreset(s);
-    const stateNext = store.save({ ...store.get(), activeProfileId: id });
-    broadcastState(stateNext);
-    await pushConfigToBackend();
-    return next.config;
-  });
-
   ipcMain.handle('profiles:list', () => store.get().customProfiles);
   ipcMain.handle('profiles:save', (_e, name: string, description?: string, kind?: ProfileKind) => {
     if (!name?.trim()) return err('Profile name required');
@@ -306,7 +325,9 @@ export function registerIpc(): void {
       kind: pkind,
       createdAt: now,
       updatedAt: now,
-      config: { ...cur.config },
+      // Applying never restores webhooks (MAIN_EXCLUDE), so a stored copy of
+      // the URLs is only another copy of a credential.
+      config: blankWebhooks({ ...cur.config }),
     };
     const next = store.save({
       ...cur,
@@ -321,28 +342,14 @@ export function registerIpc(): void {
   ipcMain.handle('profiles:apply', async (_e, id: string) => {
     const cur = store.get();
     const p = cur.customProfiles.find((x) => x.id === id);
-    if (!p) {
-      const s = findStrategy(id);
-      if (s?.comingSoon) return err(`"${s.name}" is coming soon`);
-      if (s) {
-        // Strategy presets are main-engine. Reset the main config to the
-        // strategy, but preserve the current 15m crypto settings, env/switch,
-        // and the user's personal settings (STRATEGY_PRESERVE).
-        const next = applyStrategyPreset(s);
-        const stateNext = store.save({ ...store.get(), activeProfileId: id });
-        broadcastState(stateNext);
-        await pushConfigToBackend();
-        return ok(next.config, `Applied "${s.name}"`);
-      }
-      return err('Profile not found');
-    }
+    if (!p) return err('Profile not found');
     const pkind = profileKindOf(p);
     // Patch only this engine's slice so the other engine is left untouched.
     const slice = profileSlice(p.config, pkind);
     if (pkind === 'main') {
-      // Custom profiles never carry the preset-only per-source category
-      // filters (see PRESET_ONLY) — clear any hidden filter a previously
-      // applied built-in preset left behind so the config matches the UI.
+      // Profiles never carry the per-source category filters (see
+      // HIDDEN_SOURCE_FILTERS) — clear any an agent, or a removed built-in
+      // preset, left behind so the config matches what the profile shows.
       slice.allowedWhaleCategories = null;
       slice.allowedMomentumCategories = null;
     }
@@ -375,7 +382,7 @@ export function registerIpc(): void {
     const updated = [...cur.customProfiles];
     updated[idx] = {
       ...updated[idx],
-      config: { ...cur.config },
+      config: blankWebhooks({ ...cur.config }),
       updatedAt: new Date().toISOString(),
     };
     const next = store.save({ ...cur, customProfiles: updated });
@@ -416,12 +423,11 @@ export function registerIpc(): void {
     const cur = store.get();
     const p = cur.customProfiles.find((x) => x.id === id);
     if (!p) return err('Profile not found');
-    const json = JSON.stringify(
-      { kryptTraderProfile: 1, profile: p },
-      null,
-      2,
-    );
-    return ok(json);
+    // Exported files get shared: never ship the user's personal setup
+    // (Discord webhook URLs, Discord user id, Telegram chat id, agent and arm
+    // switches, the environment). Profiles saved before webhooks were blanked
+    // still hold them, so this filter, not the stored copy, is the rail.
+    return ok(profileExportJson(p));
   });
   ipcMain.handle('profiles:import', (_e, json: string) => {
     try {
@@ -441,7 +447,12 @@ export function registerIpc(): void {
         updatedAt: now,
         // Coerce/validate the untrusted config, then normalize it over the
         // defaults — the same shape a profile loaded from disk ends up with.
-        config: { ...store.DEFAULT_CONFIG, ...sanitizeImportedConfig(p.config) },
+        // A webhook in someone else's file would point the user's alerts at
+        // THEIR channel: dropped, like every other personal key.
+        // A file exported while the removed Secret Strategy was on carries
+        // its thrown-open gates; migrateConfig closes them like a stored one.
+        config: { ...store.DEFAULT_CONFIG, ...omitForShare(sanitizeImportedConfig(
+          migrateConfig(p.config, store.DEFAULT_CONFIG))) },
       };
       const next = store.save({ ...cur, customProfiles: [...cur.customProfiles, dup] });
       broadcastState(next);
@@ -452,8 +463,7 @@ export function registerIpc(): void {
   });
 
   const emptyAllCreds = () => ({
-    current: 'demo' as const,
-    demo: { env: 'demo' as const, hasApiKey: false, hasRsaKey: false, apiKeyPreview: '', fingerprint: '' },
+    current: 'paper' as const,
     production: { env: 'production' as const, hasApiKey: false, hasRsaKey: false, apiKeyPreview: '', fingerprint: '' },
   });
   ipcMain.handle('credentials:status', async () => {
@@ -465,10 +475,9 @@ export function registerIpc(): void {
         fingerprint: '',
       } satisfies CredentialsState;
     }
+    // One key slot: the production key, whatever mode the app is in.
     const all = await pythonBackend.request('credentialStatus', {}) as any;
-    if (all && all.current && all[all.current]) {
-      return all[all.current] as CredentialsState;
-    }
+    if (all && all.production) return all.production as CredentialsState;
     return all as CredentialsState;
   });
   ipcMain.handle('credentials:statusAll', async () => {
@@ -476,27 +485,43 @@ export function registerIpc(): void {
     return await pythonBackend.request('credentialStatus', {});
   });
   ipcMain.handle('credentials:save', async (_e, input: CredentialsInput) => {
-    if (!pythonBackend.isRunning()) return err('Backend not running');
+    if (!pythonBackend.isRunning()) return err(NOT_RUNNING);
+    // The wizard runs these checks already; they run again here because the
+    // renderer is not the gate. What crosses to the backend is the CLEANED
+    // pair (quotes, line breaks and labels already repaired) or nothing. There
+    // is one key slot (Kalshi production), so no environment crosses here.
+    const raw = (input ?? {}) as Partial<CredentialsInput>;
+    const chk = checkKalshiKeys({ keyId: raw.apiKey, pem: raw.rsaPem });
+    if (!chk.ok) return err(chk.issues.map((i) => i.message).join(' '));
     try {
-      await pythonBackend.request('setCredentials', input);
+      await pythonBackend.request('setCredentials', { apiKey: chk.keyId, rsaPem: chk.pem });
       return ok();
     } catch (e: any) {
       return err(`${e?.message || e}`);
     }
   });
-  ipcMain.handle('credentials:test', async (_e, env?: string) => {
-    if (!pythonBackend.isRunning()) return err('Backend not running');
+  ipcMain.handle('credentials:test', async (): Promise<CredentialsTestResult> => {
+    if (!pythonBackend.isRunning()) return { ok: false, message: NOT_RUNNING };
     try {
-      const data = await pythonBackend.request('testCredentials', env ? { env } : {});
-      return ok(data, 'Connected to Kalshi');
+      // verifyCredentials answers a failure with {code, title, fix} rather
+      // than throwing, so the wizard can offer the specific fix and the
+      // plain Test button still gets a sentence. It works in Paper too: it
+      // signs one balance read with the saved key without switching modes.
+      const r = await pythonBackend.request('verifyCredentials', {}) as any;
+      if (r?.ok) return ok({ env: 'production' as const, balanceUsd: r.balanceUsd }, 'Connected to Kalshi');
+      const diagnosis: CredentialDiagnosis = {
+        code: r?.code ?? 'unknown', title: String(r?.title ?? 'Test failed'),
+        fix: String(r?.fix ?? ''),
+      };
+      return { ok: false, message: `${diagnosis.title} ${diagnosis.fix}`.trim(), diagnosis };
     } catch (e: any) {
-      return err(`${e?.message || e}`);
+      return { ok: false, message: `${e?.message || e}` };
     }
   });
-  ipcMain.handle('credentials:clear', async (_e, env?: string) => {
-    if (!pythonBackend.isRunning()) return err('Backend not running');
+  ipcMain.handle('credentials:clear', async () => {
+    if (!pythonBackend.isRunning()) return err(NOT_RUNNING);
     try {
-      await pythonBackend.request('clearCredentials', env ? { env } : {});
+      await pythonBackend.request('clearCredentials', {});
       return ok();
     } catch (e: any) {
       return err(`${e?.message || e}`);
@@ -517,7 +542,7 @@ export function registerIpc(): void {
     return ok();
   });
   ipcMain.handle('backend:runOnce', async (_e, action: string) => {
-    if (!pythonBackend.isRunning()) return err('Backend not running');
+    if (!pythonBackend.isRunning()) return err(NOT_RUNNING);
     try {
       const data = await pythonBackend.request('runOnce', { action });
       return ok(data, (data as any)?.summary || 'Done');
@@ -542,8 +567,29 @@ export function registerIpc(): void {
     }
     return ok();
   });
+  // Stop all: every engine off in one write, applied HERE rather than through
+  // config:update — that path drops pushConfigToBackend's answer, so a wedged
+  // backend kept trading on the old config while the toast said "Stopped".
+  // Same rule as setEnabled above: no success the engine never confirmed.
+  ipcMain.handle('trading:stopAll', async () => {
+    const patch = stopAllPatch();
+    store.patchConfig(patch);
+    clearActiveMarkersForPatch(patch);
+    const next = store.get();
+    broadcastState(next);
+    const push = await pushConfigToBackend();
+    if (push === 'failed') {
+      return err(
+        'Saved as stopped, but the backend did not confirm it — it may still be trading on the old settings. Press Restart in the top bar to re-sync.',
+      );
+    }
+    if (push === 'not_running') {
+      return ok(undefined, 'Backend not running — saved as stopped; nothing will start when it does');
+    }
+    return ok();
+  });
   ipcMain.handle('trading:cancelAllOpen', async () => {
-    if (!pythonBackend.isRunning()) return err('Backend not running');
+    if (!pythonBackend.isRunning()) return err(NOT_RUNNING);
     try {
       const data = await pythonBackend.request('cancelAllOpen', {});
       return ok(data, `Canceled ${data.canceled} order(s)`);
@@ -552,7 +598,7 @@ export function registerIpc(): void {
     }
   });
   ipcMain.handle('trading:flatten', async () => {
-    if (!pythonBackend.isRunning()) return err('Backend not running');
+    if (!pythonBackend.isRunning()) return err(NOT_RUNNING);
     try {
       const data = await pythonBackend.request('flatten', {});
       return ok(data, `Flattened ${data.closed} order(s)`);
@@ -562,7 +608,7 @@ export function registerIpc(): void {
   });
 
   ipcMain.handle('app:factoryReset', async () => {
-    if (!pythonBackend.isRunning()) return err('Backend not running');
+    if (!pythonBackend.isRunning()) return err(NOT_RUNNING);
     try {
       const data = await pythonBackend.request('factoryReset', {}) as any;
       const total = Object.values(data?.deleted || {}).reduce(
@@ -574,33 +620,25 @@ export function registerIpc(): void {
     }
   });
 
+  // No backend, no balance. This used to answer with a snapshot of zeros,
+  // which every screen rendered as a $0.00 balance — and the Dashboard then
+  // subtracted its baseline from that $0.00 and printed a confident all-time
+  // "P&L". Unknown is null (invariant 1); the renderer shows a dash.
   ipcMain.handle('data:account', async () => {
-    if (!pythonBackend.isRunning()) {
-      return {
-        cashUsd: 0, portfolioUsd: 0, totalUsd: 0,
-        startBankrollUsd: store.get().config.startBankrollUsd,
-        roiPct: 0, realizedPnlUsd: 0, unrealizedPnlUsd: 0,
-        openCostUsd: 0, feesUsd: 0, wins: 0, losses: 0, winRate: 0,
-        pendingCount: 0, openCount: 0, resolvedCount: 0, totalOpened: 0,
-        byEnv: {
-          demo: { wins: 0, losses: 0, realizedPnl: 0 },
-          production: { wins: 0, losses: 0, realizedPnl: 0 },
-        },
-      };
-    }
+    if (!pythonBackend.isRunning()) return null;
     return await pythonBackend.request('account', {});
   });
   ipcMain.handle('data:pnlSeries', async (_e, sinceHours?: number) => {
     if (!pythonBackend.isRunning()) return [];
-    return await pythonBackend.request('pnlSeries', { sinceHours });
+    return await pythonBackend.request('pnlSeries', { sinceHours: cleanSinceHours(sinceHours) });
   });
   ipcMain.handle('data:positions', async (_e, filter?: PositionFilter) => {
     if (!pythonBackend.isRunning()) return [];
-    return await pythonBackend.request('positions', filter || {});
+    return await pythonBackend.request('positions', cleanPositionFilter(filter));
   });
   ipcMain.handle('data:signals', async (_e, filter?: SignalFilter) => {
     if (!pythonBackend.isRunning()) return [];
-    return await pythonBackend.request('signals', filter || {});
+    return await pythonBackend.request('signals', cleanSignalFilter(filter));
   });
   ipcMain.handle('data:scannerStats', async () => {
     if (!pythonBackend.isRunning()) {
@@ -619,10 +657,7 @@ export function registerIpc(): void {
     if (!pythonBackend.isRunning()) {
       return { runs: [], activeRunId: 0, activeRun: null };
     }
-    const params: Record<string, unknown> = {};
-    if (env) params.env = env;
-    if (limit) params.limit = limit;
-    return await pythonBackend.request('botRuns', params);
+    return await pythonBackend.request('botRuns', cleanBotRunsArgs(env, limit));
   });
 
   ipcMain.handle('crypto15m:snapshot', async () => {
@@ -658,7 +693,8 @@ export function registerIpc(): void {
         enabled: false, live: false, liveArmed: false, authed: false,
         orderSize: cfg.crypto15mOrderSize ?? 1,
         maxConcurrent: cfg.crypto15mMaxConcurrent ?? 3,
-        env: 'demo',
+        env: cfg.accountMode === 'live' ? 'production' : 'paper',
+        paperAccount: cfg.accountMode !== 'live',
         sizing: {
           mode: 'fixed', balancePct: 0.02, maxLossPct: 0, balanceUsd: 0,
           estPriceCents: 0, estContracts: 1, estCostUsd: 0, note: '',
@@ -669,17 +705,17 @@ export function registerIpc(): void {
     }
     return await pythonBackend.request('crypto15mStatus', {});
   });
-  ipcMain.handle('crypto15m:backtest', async (_e, args?: { sinceDays?: number }) => {
+  ipcMain.handle('crypto15m:backtest', async (_e, args?: unknown) => {
     if (!pythonBackend.isRunning()) return null;
-    return await pythonBackend.request('c15Backtest', args || {});
+    return await pythonBackend.request('c15Backtest', cleanBacktestArgs(args, configKeys()));
   });
-  ipcMain.handle('main:backtest', async (_e, args?: { sinceDays?: number; config?: Record<string, unknown> }) => {
+  ipcMain.handle('main:backtest', async (_e, args?: unknown) => {
     if (!pythonBackend.isRunning()) return null;
-    return await pythonBackend.request('mainBacktest', args || {});
+    return await pythonBackend.request('mainBacktest', cleanBacktestArgs(args, configKeys()));
   });
-  ipcMain.handle('crypto15m:history', async (_e, args?: { limit?: number; includePaper?: boolean }) => {
+  ipcMain.handle('crypto15m:history', async (_e, args?: unknown) => {
     if (!pythonBackend.isRunning()) return null;
-    return await pythonBackend.request('c15History', args || {});
+    return await pythonBackend.request('c15History', cleanC15HistoryArgs(args));
   });
 
   // ─── User strategy scripts (Scripts tab) ──────────────────────────
@@ -687,38 +723,60 @@ export function registerIpc(): void {
     if (!pythonBackend.isRunning()) return { scripts: [] };
     return await pythonBackend.request('scriptsList', {});
   });
-  ipcMain.handle('scripts:save', async (_e, s: Record<string, unknown>) => {
-    return await pythonBackend.request('scriptSave', s || {});
+  // Every id is a script id, every flag a literal boolean (trusted mode
+  // removes the sandbox, so a truthy string must not switch it on), and the
+  // code is bounded. The backend re-validates the code itself on every save.
+  ipcMain.handle('scripts:save', async (_e, s: unknown) => {
+    if (!pythonBackend.isRunning()) backendDown('save this script');
+    const clean = cleanScriptSave(s);
+    if (!clean) throw new Error('That script could not be saved: it is too long, or its id is not one this app made.');
+    return await pythonBackend.request('scriptSave', clean);
   });
-  ipcMain.handle('scripts:delete', async (_e, id: string) => {
-    return await pythonBackend.request('scriptDelete', { id });
+  ipcMain.handle('scripts:delete', async (_e, id: unknown) => {
+    if (!pythonBackend.isRunning()) backendDown('delete this script');
+    const sid = cleanScriptId(id);
+    if (!sid) throw new Error('No such script.');
+    return await pythonBackend.request('scriptDelete', { id: sid });
   });
-  ipcMain.handle('scripts:setEnabled', async (_e, id: string, enabled: boolean) => {
-    return await pythonBackend.request('scriptSetEnabled', { id, enabled });
+  ipcMain.handle('scripts:setEnabled', async (_e, id: unknown, enabled: unknown) => {
+    if (!pythonBackend.isRunning()) backendDown('switch this script');
+    const sid = cleanScriptId(id);
+    if (!sid) throw new Error('No such script.');
+    return await pythonBackend.request('scriptSetEnabled', { id: sid, enabled: enabled === true });
   });
-  ipcMain.handle('scripts:setTrusted', async (_e, id: string, trusted: boolean) => {
-    return await pythonBackend.request('scriptSetTrusted', { id, trusted });
+  ipcMain.handle('scripts:setTrusted', async (_e, id: unknown, trusted: unknown) => {
+    if (!pythonBackend.isRunning()) backendDown('change this script');
+    const sid = cleanScriptId(id);
+    if (!sid) throw new Error('No such script.');
+    return await pythonBackend.request('scriptSetTrusted', { id: sid, trusted: trusted === true });
   });
-  ipcMain.handle('scripts:validate', async (_e, code: string, trusted?: boolean) => {
-    return await pythonBackend.request('scriptValidate', { code, trusted: !!trusted });
+  ipcMain.handle('scripts:validate', async (_e, code: unknown, trusted?: unknown) => {
+    if (!pythonBackend.isRunning()) backendDown('check this script');
+    const c = cleanScriptCode(code);
+    if (c === null) throw new Error('That script is too long to check.');
+    return await pythonBackend.request('scriptValidate', { code: c, trusted: trusted === true });
   });
-  ipcMain.handle('scripts:backtest', async (_e, args?: Record<string, unknown>) => {
+  ipcMain.handle('scripts:backtest', async (_e, args?: unknown) => {
     if (!pythonBackend.isRunning()) return null;
+    const clean = cleanScriptBacktestArgs(args, configKeys());
+    if (!clean) throw new Error('No such script to backtest.');
     // Script replays chew through the same tick corpus as config replays.
-    return await pythonBackend.request('scriptBacktest', args || {}, 120_000);
+    return await pythonBackend.request('scriptBacktest', clean, 120_000);
   });
   ipcMain.handle('scripts:contextPack', async () => {
+    if (!pythonBackend.isRunning()) backendDown('build the AI context pack');
     // 60s leash: generation is sub-second, but right after a cold boot the
     // backend may still be chewing through startup work.
     return await pythonBackend.request('scriptContextPack', {}, 60_000);
   });
   ipcMain.handle('scripts:docs', async () => {
+    if (!pythonBackend.isRunning()) backendDown('show the script guide');
     return await pythonBackend.request('scriptApiDocs', {}, 60_000);
   });
   // Save the AI context pack as a .txt (some AI apps take file uploads more
   // gracefully than a 10k-character paste).
   ipcMain.handle('scripts:exportPack', async (e) => {
-    if (!pythonBackend.isRunning()) return err('Engine not running');
+    if (!pythonBackend.isRunning()) return err(NOT_RUNNING);
     const r = (await pythonBackend.request('scriptContextPack', {})) as { text?: string } | null;
     if (!r?.text) return err('Context pack generation failed');
     const win = BrowserWindow.fromWebContents(e.sender) ?? undefined;
@@ -733,16 +791,18 @@ export function registerIpc(): void {
     return ok(res.filePath);
   });
 
-  ipcMain.handle('turbine:library', async (_e, args?: { rerun?: boolean; days?: number }) => {
+  ipcMain.handle('turbine:library', async (_e, args?: unknown) => {
     if (!pythonBackend.isRunning()) return null;
-    return await pythonBackend.request('turbineLibrary', args || {});
+    return await pythonBackend.request('turbineLibrary', cleanTurbineLibraryArgs(args));
   });
 
-  ipcMain.handle('turbine:optimize', async (_e, args: Record<string, unknown>) => {
+  ipcMain.handle('turbine:optimize', async (_e, args: unknown) => {
     if (!pythonBackend.isRunning()) return null;
+    const clean = cleanOptimizeArgs(args);
+    if (!clean) throw new Error('Pick a coin to optimize.');
     // The sweep runs many replays over a large tick set — give it well past the
     // default 30s so a big DB / long window can't trip the RPC timeout.
-    return await pythonBackend.request('coinOptimize', args || {}, 120_000);
+    return await pythonBackend.request('coinOptimize', clean, 120_000);
   });
   ipcMain.handle('backtest:export', async () => {
     if (!pythonBackend.isRunning()) return null;
@@ -762,6 +822,24 @@ export function registerIpc(): void {
       return null;
     }
   });
+  // Argument-free on purpose: the backend picks the host and the markets
+  // (invariant 3); the renderer only asks "what's listed" / "what do I hold".
+  ipcMain.handle('perps:markets', async () => {
+    if (!pythonBackend.isRunning()) return null;
+    try {
+      return await pythonBackend.request('perpsMarkets', {}, 30_000);
+    } catch {
+      return null;
+    }
+  });
+  ipcMain.handle('perps:risk', async () => {
+    if (!pythonBackend.isRunning()) return null;
+    try {
+      return await pythonBackend.request('perpsRisk', {}, 30_000);
+    } catch {
+      return null;
+    }
+  });
   ipcMain.handle('perps:farmFlatten', async () => {
     if (!pythonBackend.isRunning()) return null;
     return await pythonBackend.request('perpsFarmFlatten', {});
@@ -776,9 +854,12 @@ export function registerIpc(): void {
   });
   ipcMain.handle(
     'kalshi:marketUrl',
-    async (_e, args?: { eventTicker?: string; ticker?: string; env?: string }) => {
+    async (_e, args?: unknown) => {
       if (!pythonBackend.isRunning()) return { url: '' };
-      return await pythonBackend.request('kalshiMarketUrl', args || {});
+      // Tickers only (invariant 3): the backend builds the URL on its own host.
+      const clean = cleanMarketUrlArgs(args);
+      if (!clean) return { url: '' };
+      return await pythonBackend.request('kalshiMarketUrl', clean);
     },
   );
 
@@ -820,6 +901,12 @@ export function registerIpc(): void {
   ipcMain.handle('window:isMaximized', (e) => {
     return BrowserWindow.fromWebContents(e.sender)?.isMaximized() ?? false;
   });
+  // The renderer's initial "can anyone see me" answer (an --autostart launch
+  // starts in the tray and never shows); changes arrive as window:visibility.
+  ipcMain.handle('window:isVisible', (e) => {
+    const w = BrowserWindow.fromWebContents(e.sender);
+    return !!w && w.isVisible() && !w.isMinimized();
+  });
 }
 
 // ── Manual terminal ─────────────────────────────────────────────────────────
@@ -835,11 +922,24 @@ export function registerIpc(): void {
  *  backend gets a real message rather than an empty list that reads as "there
  *  is nothing here". */
 const backendDown = (what: string): never => {
-  throw new Error(
-    `The trading backend is not running, so ${what} cannot be read. ` +
-    'Start it from the Logs page, or check API Keys.',
-  );
+  throw new Error(encodeRpcError(backendDownText(what), 'backend_down'));
 };
+
+/** Where this user's agent clients keep their configs. */
+function agentPathEnv(): PathEnv {
+  return {
+    platform: process.platform,
+    home: os.homedir(),
+    appData: process.env.APPDATA,
+    localAppData: process.env.LOCALAPPDATA,
+    codexHome: process.env.CODEX_HOME,
+    xdgConfigHome: process.env.XDG_CONFIG_HOME,
+    claudeConfigDir: process.env.CLAUDE_CONFIG_DIR,
+  };
+}
+
+const isMcpClient = (c: unknown): c is McpClient =>
+  typeof c === 'string' && (MCP_CLIENTS as readonly string[]).includes(c);
 
 function readWatchlist(): string[] {
   return store.get().terminalWatchlist ?? [];
@@ -849,7 +949,7 @@ function registerTerminalIpc(): void {
   ipcMain.handle('terminal:discover', async (_e, args?: {
     column?: string; limit?: number; refresh?: boolean; filters?: unknown;
   }) => {
-    if (!pythonBackend.isRunning()) backendDown('markets');
+    if (!pythonBackend.isRunning()) backendDown('load markets');
     const column = DISCOVER_COLUMNS.has(String(args?.column))
       ? String(args?.column) : 'trending';
     return await pythonBackend.request('terminalDiscover', {
@@ -864,7 +964,7 @@ function registerTerminalIpc(): void {
   });
 
   ipcMain.handle('terminal:search', async (_e, args?: { query?: string; limit?: number }) => {
-    if (!pythonBackend.isRunning()) backendDown('markets');
+    if (!pythonBackend.isRunning()) backendDown('load markets');
     return await pythonBackend.request('terminalSearch', {
       query: String(args?.query ?? '').slice(0, 200),
       limit: clampInt(args?.limit, 1, 250, 60),
@@ -872,14 +972,14 @@ function registerTerminalIpc(): void {
   });
 
   ipcMain.handle('terminal:market', async (_e, args?: { ticker?: string }) => {
-    if (!pythonBackend.isRunning()) backendDown('this market');
+    if (!pythonBackend.isRunning()) backendDown('open this market');
     const ticker = cleanTicker(args?.ticker);
     if (!ticker) throw new Error('That is not a Kalshi ticker.');
     return await pythonBackend.request('terminalMarket', { ticker }, 45_000);
   });
 
   ipcMain.handle('terminal:book', async (_e, args?: { ticker?: string }) => {
-    if (!pythonBackend.isRunning()) backendDown('the order book');
+    if (!pythonBackend.isRunning()) backendDown('load the order book');
     const ticker = cleanTicker(args?.ticker);
     if (!ticker) throw new Error('That is not a Kalshi ticker.');
     return await pythonBackend.request('terminalBook', { ticker }, 20_000);
@@ -888,7 +988,7 @@ function registerTerminalIpc(): void {
   ipcMain.handle('terminal:candles', async (_e, args?: {
     ticker?: string; intervalMin?: number; lookbackMin?: number;
   }) => {
-    if (!pythonBackend.isRunning()) backendDown('price history');
+    if (!pythonBackend.isRunning()) backendDown('load price history');
     const ticker = cleanTicker(args?.ticker);
     if (!ticker) throw new Error('That is not a Kalshi ticker.');
     const intervalMin = CANDLE_INTERVALS.has(Number(args?.intervalMin))
@@ -901,7 +1001,7 @@ function registerTerminalIpc(): void {
   });
 
   ipcMain.handle('terminal:tape', async (_e, args?: { ticker?: string; limit?: number }) => {
-    if (!pythonBackend.isRunning()) backendDown('the trade tape');
+    if (!pythonBackend.isRunning()) backendDown('load recent trades');
     const ticker = cleanTicker(args?.ticker);
     if (!ticker) throw new Error('That is not a Kalshi ticker.');
     return await pythonBackend.request('terminalTape', {
@@ -910,24 +1010,24 @@ function registerTerminalIpc(): void {
   });
 
   ipcMain.handle('terminal:portfolio', async () => {
-    if (!pythonBackend.isRunning()) backendDown('your positions');
+    if (!pythonBackend.isRunning()) backendDown('show your positions');
     return await pythonBackend.request('terminalPortfolio', {}, 30_000);
   });
 
   ipcMain.handle('terminal:orders', async () => {
-    if (!pythonBackend.isRunning()) backendDown('your resting orders');
+    if (!pythonBackend.isRunning()) backendDown('show your open orders');
     return await pythonBackend.request('terminalOrders', {}, 30_000);
   });
 
   ipcMain.handle('terminal:history', async (_e, args?: { limit?: number }) => {
-    if (!pythonBackend.isRunning()) backendDown('your trade history');
+    if (!pythonBackend.isRunning()) backendDown('show your trade history');
     return await pythonBackend.request('terminalHistory', {
       limit: clampInt(args?.limit, 1, 2000, 300),
     }, 30_000);
   });
 
   ipcMain.handle('terminal:rules', async (_e, args?: { limit?: number }) => {
-    if (!pythonBackend.isRunning()) backendDown('your standing instructions');
+    if (!pythonBackend.isRunning()) backendDown('show your standing instructions');
     return await pythonBackend.request('terminalRules', {
       limit: clampInt(args?.limit, 1, 1000, 300),
     }, 20_000);
@@ -936,7 +1036,7 @@ function registerTerminalIpc(): void {
   // Arming a rule is a money path: it can sell later without another click.
   // Normalised here, fully re-validated in the backend.
   ipcMain.handle('terminal:armRule', async (_e, req?: any) => {
-    if (!pythonBackend.isRunning()) backendDown('standing instructions');
+    if (!pythonBackend.isRunning()) backendDown('change standing instructions');
     const ticker = cleanTicker(req?.ticker);
     if (!ticker) throw new Error('That is not a Kalshi ticker.');
     const kind = ['stop', 'take', 'alert'].includes(String(req?.kind))
@@ -961,7 +1061,7 @@ function registerTerminalIpc(): void {
   });
 
   ipcMain.handle('terminal:cancelRule', async (_e, args?: { id?: number }) => {
-    if (!pythonBackend.isRunning()) backendDown('standing instructions');
+    if (!pythonBackend.isRunning()) backendDown('change standing instructions');
     return await pythonBackend.request('terminalRuleCancel', {
       id: clampInt(args?.id, 1, 1e12, 0),
     }, 20_000);
@@ -970,7 +1070,7 @@ function registerTerminalIpc(): void {
   ipcMain.handle('terminal:micro', async (_e, args?: {
     ticker?: string; probeCents?: number;
   }) => {
-    if (!pythonBackend.isRunning()) backendDown('the microstructure recorder');
+    if (!pythonBackend.isRunning()) backendDown('read the market feed');
     const ticker = cleanTicker(args?.ticker);
     if (!ticker) throw new Error('That is not a Kalshi ticker.');
     const probe = Number(args?.probeCents);
@@ -981,7 +1081,7 @@ function registerTerminalIpc(): void {
   });
 
   ipcMain.handle('terminal:crossVenue', async (_e, args?: { ticker?: string }) => {
-    if (!pythonBackend.isRunning()) backendDown('the other venue');
+    if (!pythonBackend.isRunning()) backendDown('check the other venue');
     const ticker = cleanTicker(args?.ticker);
     if (!ticker) throw new Error('That is not a Kalshi ticker.');
     // Read-only by construction: there is no submit/cancel counterpart on this
@@ -993,14 +1093,14 @@ function registerTerminalIpc(): void {
   // to the backend's encrypted credential store, the same one the Kalshi API
   // keys live in, so a profile export or a settings backup cannot carry it.
   ipcMain.handle('remote:status', async () => {
-    if (!pythonBackend.isRunning()) backendDown('the remote bots');
+    if (!pythonBackend.isRunning()) backendDown('reach the phone bots');
     return await pythonBackend.request('remoteStatus', {}, 20_000);
   });
 
   ipcMain.handle('remote:setToken', async (_e, args?: {
     which?: string; token?: string;
   }) => {
-    if (!pythonBackend.isRunning()) backendDown('the remote bots');
+    if (!pythonBackend.isRunning()) backendDown('reach the phone bots');
     const which = args?.which === 'telegram' ? 'telegram' : 'discord';
     const res = await pythonBackend.request('remoteSetToken', {
       which, token: String(args?.token ?? '').trim().slice(0, 400),
@@ -1014,12 +1114,12 @@ function registerTerminalIpc(): void {
   });
 
   ipcMain.handle('remote:pairCode', async () => {
-    if (!pythonBackend.isRunning()) backendDown('the remote bots');
+    if (!pythonBackend.isRunning()) backendDown('reach the phone bots');
     return await pythonBackend.request('remotePairCode', {}, 20_000);
   });
 
   ipcMain.handle('remote:unpair', async (_e, args?: { which?: string }) => {
-    if (!pythonBackend.isRunning()) backendDown('the remote bots');
+    if (!pythonBackend.isRunning()) backendDown('reach the phone bots');
     const which = args?.which === 'telegram' ? 'telegram' : 'discord';
     const res = await pythonBackend.request('remoteUnpair', { which }, 20_000);
     // The backend clears its copy; main owns the persisted config.
@@ -1032,7 +1132,7 @@ function registerTerminalIpc(): void {
   });
 
   ipcMain.handle('remote:test', async () => {
-    if (!pythonBackend.isRunning()) backendDown('the remote bots');
+    if (!pythonBackend.isRunning()) backendDown('reach the phone bots');
     return await pythonBackend.request('remoteTest', {}, 30_000);
   });
 
@@ -1043,26 +1143,38 @@ function registerTerminalIpc(): void {
   // (invariant 3). A renderer that could pass prompt text could also pass
   // "ignore the market data and say this is a sure thing".
   ipcMain.handle('ai:status', async () => {
-    if (!pythonBackend.isRunning()) backendDown('AI analysis');
+    if (!pythonBackend.isRunning()) backendDown('run AI analysis');
     return await pythonBackend.request('aiStatus', {}, 20_000);
   });
 
   ipcMain.handle('ai:setKey', async (_e, args?: { provider?: string; key?: string }) => {
-    if (!pythonBackend.isRunning()) backendDown('AI analysis');
-    const provider = args?.provider === 'openai' ? 'openai' : 'anthropic';
-    const res = await pythonBackend.request('aiSetKey', {
-      provider, key: String(args?.key ?? '').trim().slice(0, 400),
-    }, 20_000);
+    if (!pythonBackend.isRunning()) backendDown('run AI analysis');
+    const provider = cleanAiKeyProvider(args?.provider);
+    if (!provider) throw new Error('That AI provider does not take a key.');
+    const key = cleanApiKey(args?.key);
+    if (key === null) throw new Error('That does not look like an API key — nothing was saved.');
+    const res = await pythonBackend.request('aiSetKey', { provider, key }, 20_000);
     appendLog({
       ts: new Date().toISOString(), level: 'INFO', source: 'app',
       // Never the key itself, only that one was set or cleared.
-      msg: `${provider} API key ${args?.key ? 'saved' : 'cleared'}`,
+      msg: `${provider} API key ${key ? 'saved' : 'cleared'}`,
     });
     return res;
   });
 
+  // "Test connection". The renderer names a provider id and nothing else:
+  // the host, the key and the endpoint are the backend's. Free endpoints only
+  // (model listings), so it never bills the user. 30s covers a slow listing;
+  // a local server that is not running answers in milliseconds.
+  ipcMain.handle('ai:checkProvider', async (_e, args?: { provider?: string }) => {
+    if (!pythonBackend.isRunning()) backendDown('run AI analysis');
+    const provider = cleanAiProvider(args?.provider);
+    if (!provider) throw new Error('Unknown AI provider.');
+    return await pythonBackend.request('aiCheckProvider', { provider }, 30_000);
+  });
+
   ipcMain.handle('ai:analyze', async (_e, args?: { ticker?: string }) => {
-    if (!pythonBackend.isRunning()) backendDown('AI analysis');
+    if (!pythonBackend.isRunning()) backendDown('run AI analysis');
     const ticker = cleanTicker(args?.ticker);
     if (!ticker) throw new Error('That is not a Kalshi ticker.');
     // Covers BOTH legs: the backend re-fetches the market detail (same 45s
@@ -1073,8 +1185,182 @@ function registerTerminalIpc(): void {
   });
 
   ipcMain.handle('terminal:hosts', async () => {
-    if (!pythonBackend.isRunning()) backendDown('the network report');
+    if (!pythonBackend.isRunning()) backendDown('show the network report');
     return await pythonBackend.request('terminalHosts', {}, 20_000);
+  });
+
+  // Every AI fair value, scored against the market once it settles.
+  ipcMain.handle('ai:scoreboard', async () => {
+    if (!pythonBackend.isRunning()) backendDown('show the forecast scoreboard');
+    return await pythonBackend.request('aiScoreboard', {}, 20_000);
+  });
+
+  // AI agents over MCP. The bearer token is a credential: it is generated and
+  // stored by the backend, and the one path that needs its value — copying a
+  // client config — goes backend -> main -> clipboard. The renderer gets
+  // `{ ok }` back, never the text, so it never holds a secret.
+  ipcMain.handle('mcp:status', async () => {
+    if (!pythonBackend.isRunning()) backendDown('reach your AI agents');
+    return await pythonBackend.request('mcpStatus', {}, 20_000);
+  });
+  // Which agent clients connected this session: backend memory only, no
+  // network and no disk, so onboarding can ask it without the Kalshi reads
+  // mcp:status can trigger.
+  ipcMain.handle('mcp:seen', async () => {
+    if (!pythonBackend.isRunning()) backendDown('reach your AI agents');
+    return await pythonBackend.request('mcpSeen', {}, 10_000);
+  });
+  // Every token op names the agent it is for. Each named agent has its own
+  // token; the renderer names the agent by id and never sees a token.
+  ipcMain.handle('mcp:rotateToken', async (_e, args?: { agentId?: string }) => {
+    if (!pythonBackend.isRunning()) backendDown('reach your AI agents');
+    const agentId = cleanAgentIdArg(args?.agentId);
+    if (!agentId) throw new Error('Unknown agent.');
+    return await pythonBackend.request('mcpRotateToken', { agentId }, 20_000);
+  });
+  ipcMain.handle('mcp:copyConfig', async (_e, args?: { client?: string; agentId?: string }) => {
+    if (!pythonBackend.isRunning()) backendDown('reach your AI agents');
+    const client = isMcpClient(args?.client) ? args.client : null;
+    if (!client) throw new Error('Unknown MCP client.');
+    const agentId = cleanAgentIdArg(args?.agentId);
+    if (!agentId) throw new Error('Unknown agent.');
+    const res = await pythonBackend.request<{ text: string }>(
+      'mcpClientConfig', { client, agentId }, 20_000);
+    clipboard.writeText(res.text);
+    return { ok: true };
+  });
+  // One click instead of a hand-merge into a hidden file. Main gets the
+  // snippet from the backend exactly as copyConfig does (token included),
+  // merges it into the client's own config file with a timestamped backup
+  // first, and hands the renderer words and file paths — never the text.
+  ipcMain.handle('mcp:installConfig', async (_e, args?: { client?: string; agentId?: string }) => {
+    if (!pythonBackend.isRunning()) backendDown('add the agent to that app');
+    const client = isMcpClient(args?.client) ? args.client : null;
+    if (!client) throw new Error('That app can\'t be set up in one click. Use Copy config instead.');
+    const agentId = cleanAgentIdArg(args?.agentId);
+    if (!agentId) throw new Error('Unknown agent.');
+    // Claude Code's copied config is a terminal command; for one click the
+    // backend gives the JSON entry that command would have written.
+    const res = await pythonBackend.request<{ text: string }>(
+      'mcpClientConfig', { client, agentId, ...(client === 'claude-code' ? { form: 'file' } : {}) }, 20_000);
+    const env = agentPathEnv();
+    const out = client === 'claude-desktop'
+      ? installClaudeDesktop(env, res.text)
+      : client === 'codex' || client === 'chatgpt'
+        // ChatGPT desktop reads Codex's config.toml: same file, same block.
+        ? installCodex(env, res.text, new Date(), client === 'chatgpt' ? 'ChatGPT' : 'Codex')
+        : installJsonApp(client, env, res.text);
+    appendLog({
+      ts: new Date().toISOString(), level: out.ok ? 'INFO' : 'WARN', source: 'main',
+      // Paths only: the file now holds a token, its contents never go here.
+      msg: `${client} config ${out.ok ? `written: ${out.files.join(', ')}` : 'not written'}`
+        + (out.backups.length ? ` (backup: ${out.backups.join(', ')})` : ''),
+    });
+    return { ok: out.ok, message: out.message, files: out.files, backups: out.backups };
+  });
+  // Opens the folder the client reads its config from, so someone who wants
+  // to look (or undo) can find it. Picks the folder; takes no path.
+  ipcMain.handle('mcp:openConfigFolder', async (_e, args?: { client?: string }) => {
+    const env = agentPathEnv();
+    const c = args?.client;
+    if (!isMcpClient(c)) return { ok: false, message: 'Unknown app.' };
+    let dir: string | null = null;
+    if (c === 'claude-desktop') dir = existingClaudeDesktopDirs(env)[0] ?? null;
+    else if (c === 'codex' || c === 'chatgpt') dir = codexConfigDir(env);
+    else dir = jsonAppDir(c, env);
+    if (!dir || !existsSync(dir)) {
+      const name = c === 'claude-desktop' ? 'Claude Desktop'
+        : c === 'codex' || c === 'chatgpt' ? 'Codex' : JSON_APPS[c].name;
+      return { ok: false, message: `${name} hasn't created its settings folder yet. Open ${name} once, or press Add.` };
+    }
+    const fail = await shell.openPath(dir);
+    return fail ? { ok: false, message: fail } : { ok: true };
+  });
+  // Close one agent's paper positions at the bid (offered when the user
+  // deletes or switches off an agent that still holds some). Paper only:
+  // the backend handler touches nothing live.
+  ipcMain.handle('agents:closePaper', async (_e, args?: { agentId?: string }) => {
+    if (!pythonBackend.isRunning()) backendDown('close its paper positions');
+    const agentId = cleanAgentIdArg(args?.agentId);
+    if (!agentId) throw new Error('Unknown agent.');
+    try {
+      // {ok, message, closed: [{ticker, side, contracts, avgPriceCents, feeUsd}],
+      //  open: [{ticker, side, contracts, reason}]} — `open` is what could not
+      // be sold (no bid), with why.
+      return await pythonBackend.request('mcp_agent_close_paper', { agentId }, 30_000);
+    } catch (e) {
+      if (!/unknown method/i.test(String((e as Error)?.message))) throw e;
+      throw new Error(encodeRpcError(
+        'This version of the trading engine can\'t close an agent\'s paper positions yet. '
+        + 'Close them from My Book instead.', 'unsupported'));
+    }
+  });
+  // curl + Python examples for the HTTP API. Token included, so the same
+  // route as copyConfig: backend -> main -> clipboard, `{ ok }` to the renderer.
+  ipcMain.handle('mcp:copyHttpSnippet', async (_e, args?: { agentId?: string }) => {
+    if (!pythonBackend.isRunning()) backendDown('reach your AI agents');
+    const agentId = cleanAgentIdArg(args?.agentId);
+    if (!agentId) throw new Error('Unknown agent.');
+    const res = await pythonBackend.request<{ text: string }>('mcpHttpSnippet', { agentId }, 20_000);
+    clipboard.writeText(res.text);
+    return { ok: true };
+  });
+  // Connection health. `deep` (network checks) only on the user's click; the
+  // panel's open-time run is local state. 90s covers the slowest deep leg: a
+  // signed Kalshi read with its clock sync, and up to 30s per AI provider.
+  ipcMain.handle('health:check', async (_e, args?: unknown) => {
+    if (!pythonBackend.isRunning()) backendDown('run the connection checks');
+    const { deep } = cleanHealthArgs(args);
+    return await pythonBackend.request('healthCheck', { deep }, deep ? 90_000 : 20_000);
+  });
+  ipcMain.handle('mcp:activity', async (_e, args?: { limit?: number }) => {
+    if (!pythonBackend.isRunning()) backendDown('reach your AI agents');
+    const limit = Math.min(500, Math.max(1, Math.floor(Number(args?.limit) || 100)));
+    return await pythonBackend.request('mcpActivity', { limit }, 30_000);
+  });
+  // Autopilot: the app running an agent on a timer with the user's AI key.
+  // Status is read-only; the one action is "run now", which bills a run, so
+  // it is a deliberate click and the backend re-checks every budget.
+  ipcMain.handle('autopilot:status', async () => {
+    if (!pythonBackend.isRunning()) backendDown('reach Autopilot');
+    return await pythonBackend.request('autopilotStatus', {}, 20_000);
+  });
+  ipcMain.handle('autopilot:runNow', async () => {
+    if (!pythonBackend.isRunning()) backendDown('reach Autopilot');
+    return await pythonBackend.request('autopilotRunNow', {}, 20_000);
+  });
+  ipcMain.handle('mcp:decide', async (_e, args?: { id?: number; approve?: boolean }) => {
+    if (!pythonBackend.isRunning()) backendDown('reach your AI agents');
+    const id = Math.floor(Number(args?.id));
+    if (!Number.isFinite(id) || id <= 0) throw new Error('No such agent order.');
+    // 60s: approving runs the full submit path (fresh market, book, order,
+    // fills reconcile) after the re-vet.
+    return await pythonBackend.request('mcpDecide', { id, approve: args?.approve === true }, 60_000);
+  });
+  ipcMain.handle('mcp:paperReset', async () => {
+    if (!pythonBackend.isRunning()) backendDown('reach your AI agents');
+    return await pythonBackend.request('mcpPaperReset', {}, 20_000);
+  });
+
+  // The paper account. Status is local (no network); reset empties the paper
+  // book back to the bankroll and touches nothing live. The renderer confirms
+  // a reset in-app before it gets here.
+  ipcMain.handle('paper:status', async () => {
+    if (!pythonBackend.isRunning()) return null;
+    try {
+      return await pythonBackend.request('paperStatus', {});
+    } catch {
+      return null;
+    }
+  });
+  ipcMain.handle('paper:reset', async () => {
+    if (!pythonBackend.isRunning()) return err(NOT_RUNNING);
+    try {
+      const r = await pythonBackend.request('paperReset', {}, 30_000) as any;
+      return ok(r, 'Paper account reset to its starting balance.');
+    } catch (e: any) {
+      return err(`${e?.message || e}`);
+    }
   });
 
   // Money paths. The shape is normalised here, but every rail — credentials,
@@ -1084,12 +1370,12 @@ function registerTerminalIpc(): void {
   const ticket = cleanTicket;
 
   ipcMain.handle('terminal:preview', async (_e, req?: unknown) => {
-    if (!pythonBackend.isRunning()) backendDown('this order');
+    if (!pythonBackend.isRunning()) backendDown('price this order');
     return await pythonBackend.request('terminalPreview', ticket(req), 20_000);
   });
 
   ipcMain.handle('terminal:submit', async (_e, req?: unknown) => {
-    if (!pythonBackend.isRunning()) backendDown('this order');
+    if (!pythonBackend.isRunning()) backendDown('send this order');
     const t = ticket(req);
     if (!t.ticker) throw new Error('That is not a Kalshi ticker.');
     const res = await pythonBackend.request<any>('terminalSubmit', t, 45_000);
@@ -1107,7 +1393,7 @@ function registerTerminalIpc(): void {
   // first, but nothing here trusts it: the amount and both shard indices are
   // re-validated in the backend, which also refuses to overdraw the source.
   ipcMain.handle('shard:transfer', async (_e, args?: unknown) => {
-    if (!pythonBackend.isRunning()) backendDown('this transfer');
+    if (!pythonBackend.isRunning()) backendDown('move this money');
     const a = (args ?? {}) as Record<string, unknown>;
     const payload = {
       amountUsd: Number(a.amountUsd),
@@ -1128,7 +1414,7 @@ function registerTerminalIpc(): void {
     return res;
   });
   ipcMain.handle('terminal:cancel', async (_e, args?: { orderId?: string }) => {
-    if (!pythonBackend.isRunning()) backendDown('this order');
+    if (!pythonBackend.isRunning()) backendDown('cancel this order');
     const orderId = String(args?.orderId ?? '').trim().slice(0, 128);
     if (!orderId) throw new Error('No order id.');
     return await pythonBackend.request('terminalCancel', { orderId }, 20_000);
@@ -1163,7 +1449,7 @@ function registerTerminalIpc(): void {
  * out of log lines before they ever reach the buffer this reads.
  */
 const DIAGNOSTIC_CONFIG_KEYS = [
-  'kalshiEnv', 'enableTrading',
+  'accountMode', 'enableTrading',
   'tradeWhales', 'tradeMomentum', 'tradeConvergence',
   'minEdgePtsWhale', 'minEdgePtsMomentum', 'minConfidenceWhale',
   'minConfidenceMomentum', 'sizingMode', 'fixedTradeUsd', 'baseSizeFraction',
@@ -1174,6 +1460,12 @@ const DIAGNOSTIC_CONFIG_KEYS = [
   'remoteDiscordEnabled', 'remoteTelegramEnabled', 'remoteTradingEnabled',
   'remoteAlertsEnabled',
   'aiProvider', 'aiModel', 'aiWebSearch',
+  'mcpEnabled', 'mcpPort', 'mcpTradeMode', 'mcpMaxOrderUsd',
+  'mcpDailySpendUsd', 'mcpMaxPositions', 'mcpMinEdgeCents',
+  'mcpAllowResearch', 'mcpAllowScripts', 'mcpAllowScriptRun', 'mcpAllowConfig',
+  'mcpAllowLiveSwitches', 'mcpDailyLossUsd', 'mcpLiveApproval', 'mcpHttpEnabled',
+  'autopilotEnabled', 'autopilotIntervalMin', 'autopilotMaxRunsPerDay',
+  'autopilotDailyTokenBudget', 'autopilotMaxSteps',
   'perpsFarmEnabled',
 ] as const;
 
@@ -1222,6 +1514,12 @@ function buildDiagnostics(logLines: number): string {
   // putting an id or a token in a paste.
   config['remoteDiscordUserId'] = cfg.remoteDiscordUserId ? '(set)' : '(unset)';
   config['remoteTelegramChatId'] = cfg.remoteTelegramChatId ? '(paired)' : '(unpaired)';
+  // Named agents: a count and their modes, never a name or guide (user text)
+  // and never a token (there is none in config to leak).
+  const agents = Array.isArray(cfg.mcpAgents) ? cfg.mcpAgents as { mode?: string; enabled?: boolean }[] : [];
+  config['mcpAgents'] = `${agents.length} (${agents.filter((a) => a.mode === 'live').length} set to live, `
+    + `${agents.filter((a) => a.enabled === false).length} off)`;
+  config['autopilotAgentId'] = cfg.autopilotAgentId === 'default' ? 'default' : '(a named agent)';
   for (const k of ['eventWebhookUrl', 'statsWebhookUrl', 'whaleWebhookUrl',
                    'momentumWebhookUrl']) {
     config[k] = cfg[k] ? '(set)' : '(unset)';

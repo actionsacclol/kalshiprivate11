@@ -9,8 +9,11 @@ import { Calibration, ManualScorecard } from '../components/terminal/Calibration
 import { ShardBalances } from '../components/terminal/ShardBalances';
 import { RuleList } from '../components/terminal/StandingRules';
 import { useTerminal, usePoll } from '../state/TerminalProvider';
+import { useApp } from '../state/AppStateProvider';
 import { useToast } from '../state/ToastProvider';
 import { cls } from '../utils/format';
+import { publishActivity } from '../state/activity';
+import { userMessage } from '../utils/errors';
 
 /**
  * Track — what you actually hold, and what it actually cost.
@@ -33,32 +36,39 @@ import { cls } from '../utils/format';
  */
 export function TerminalPortfolioPage() {
   const { openMarket } = useTerminal();
+  const { config } = useApp();
   const toast = useToast();
   const [cancelling, setCancelling] = useState<string | null>(null);
+  // Every poll is keyed on the account mode. Paper ↔ Live is a different
+  // book: usePoll drops the old data the moment the key changes and reads the
+  // new book immediately, so the Live positions never sit under a Paper
+  // heading (or the reverse) for the length of a poll — up to a minute for
+  // the settled history.
+  const acctMode = config?.accountMode ?? 'paper';
 
   const pf = usePoll<TerminalPortfolio>(
     () => window.krypt.terminal.portfolio(),
     10_000,
-    [],
+    [acctMode],
   );
   const orders = usePoll<{ orders: RestingOrder[]; note: string | null }>(
     () => window.krypt.terminal.orders(),
     10_000,
-    [],
+    [acctMode],
   );
   // Armed instructions can fire without another click, so they are listed here
   // — the guide's rule: every pending one visible and cancellable on one page.
   const rules = usePoll<RuleListT>(
     () => window.krypt.terminal.rules({ limit: 300 }),
     8_000,
-    [],
+    [acctMode],
   );
   // Settled history changes slowly — poll it lazily rather than on the live
   // position cadence.
   const hist = usePoll<ManualHistory>(
     () => window.krypt.terminal.history({ limit: 400 }),
     60_000,
-    [],
+    [acctMode],
   );
 
   const data = pf.data;
@@ -71,10 +81,17 @@ export function TerminalPortfolioPage() {
     setCancelling(id);
     try {
       const res = await window.krypt.terminal.cancel({ orderId: id });
+      publishActivity(() => {
+        const o = orders.data?.orders.find((x) => x.orderId === id);
+        return {
+          kind: 'manualOrder', op: 'cancel', ok: res.ok, ticker: o?.ticker ?? null, side: o?.side ?? null,
+          action: o?.action ?? null, status: res.status, filled: null, avgCents: null, message: res.message,
+        };
+      });
       toast.push(res.message, res.ok ? 'success' : 'error');
       if (res.ok) orders.reload();
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : String(e));
+      toast.error(userMessage(e));
     } finally {
       setCancelling(null);
     }
@@ -82,8 +99,10 @@ export function TerminalPortfolioPage() {
 
   return (
     <Page
-      title="Terminal portfolio"
-      subtitle="Every position in the connected Kalshi account, priced off its own ledger."
+      title="My Book"
+      subtitle={data?.env === 'paper'
+        ? 'PAPER: every position in the paper account — real Kalshi prices, imaginary money.'
+        : 'Every position in the connected Kalshi account, priced off its own ledger.'}
       actions={
         <button
           onClick={() => { pf.reload(); orders.reload(); hist.reload(); rules.reload(); }}
@@ -120,8 +139,8 @@ export function TerminalPortfolioPage() {
           <span>
             {data.note}
             {/* A warning about collateral sitting on the wrong exchange is
-                only actionable if it says where to go. The URL follows the
-                active environment, so a demo user is not sent to kalshi.com. */}
+                only actionable if it says where to go. The URL comes from the
+                backend: the renderer names no hosts. */}
             {starvedShard && data.shardTransferUrl && (
               <button
                 onClick={() => void window.krypt.app.openExternal(data.shardTransferUrl)}
@@ -144,7 +163,7 @@ export function TerminalPortfolioPage() {
               ? Object.values(data.shardCash)
                 .map((sh) => `${sh.name} $${sh.cashUsd.toFixed(0)}`)
                 .join(' · ')
-              : data ? `${data.env} environment` : undefined
+              : data ? (data.env === 'paper' ? 'paper account' : 'your Kalshi account') : undefined
           }
         />
         <StatCard
@@ -168,7 +187,7 @@ export function TerminalPortfolioPage() {
         <StatCard
           label="Realised"
           value={<Pnl value={data?.totalRealizedUsd ?? null} />}
-          hint="settled and closed, per Kalshi"
+          hint={data?.env === 'paper' ? 'settled and closed, paper ledger' : 'settled and closed, per Kalshi'}
         />
       </div>
 
@@ -187,7 +206,7 @@ export function TerminalPortfolioPage() {
             title="No open positions"
             description={
               data?.note
-                ?? 'Nothing is held in this environment. Open a market from the Terminal and trade it by hand.'
+                ?? 'Nothing is held in this account. Open a market from the Terminal and trade it by hand.'
             }
           />
         ) : (

@@ -1,12 +1,27 @@
-"""AI market analysis. The user brings their own key; we bring the context.
+"""AI market analysis. The user brings their own key (or their own machine);
+we bring the context.
 
-Two providers, deliberately kept as two separate call paths rather than one
-"OpenAI-compatible" shim pointed at both. A shim would have to lie about one of
-them: the two APIs differ in where the system prompt goes, how the web-search
-tool is declared, what a citation looks like, and which exceptions mean "your
-key is wrong" versus "try again later". Every one of those differences is
-something this module has to get right for the error to be actionable, so they
-live in `_call_anthropic` and `_call_openai` where they can each be correct.
+Six providers, and deliberately not one "OpenAI-compatible" shim pointed at
+all of them. A shim would have to lie about most of them: the APIs differ in
+where the system prompt goes, how web search is declared (or whether it
+exists), what a citation looks like, and which failure means "your key is
+wrong" versus "try again later" versus "start the server". Every one of those
+is something this module has to get right for the error to be actionable.
+
+  * Anthropic and OpenAI keep their own SDK call paths here
+    (`_call_anthropic`, `_call_openai`).
+  * OpenRouter, Gemini, Ollama and LM Studio live in `ai_providers`, which
+    holds a per-provider capability table (web search, tool calling, token
+    accounting, pricing) and a per-provider error table. OpenRouter and LM
+    Studio share a Chat Completions transport because they really are that
+    API; Gemini and Ollama use their native APIs, for reasons written down
+    there.
+
+What is NOT per provider is the parsing. Every reply, whoever produced it,
+goes through the same `_extract_json` and `_shape`: a fair value outside 1..99
+is None, a verdict with no number is "unclear", absent inputs were "--". A
+local 8B model is exactly the kind of model that writes a confident 50, so the
+safety cannot be something one provider path does and another forgets.
 
 Three rules this module inherits from the rest of the terminal:
 
@@ -21,8 +36,9 @@ Three rules this module inherits from the rest of the terminal:
     to a model as a zero produces confident analysis of a price that does not
     exist.
   * No URLs or hosts from the renderer (invariant 3). The renderer names a
-    ticker. Provider hosts come from the SDKs; the only knob is a boolean for
-    whether the model may search the web at all.
+    ticker, a provider id and a model id. Provider hosts come from the SDKs
+    or from constants in ai_providers; the only knob is a boolean for whether
+    the model may search the web at all.
 
 The output is advisory and says so. It never places an order: the trade ticket
 is reached the same way it always was, by a human deciding to.
@@ -31,28 +47,38 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 import time
 from typing import Any, Optional
 
+import ai_providers
 import kalshi_auth
+from ai_providers import CAPS, AiError  # noqa: F401  (AiError re-exported)
 
 logger = logging.getLogger("ai_analyst")
 
-PROVIDERS = ("anthropic", "openai")
+PROVIDERS = ("anthropic", "openai", "openrouter", "gemini", "ollama", "lmstudio")
+# Providers that run on this machine and take no key.
+LOCAL_PROVIDERS = tuple(p for p in PROVIDERS if CAPS[p].local)
 
 # The key lives in the same encrypted store as the Kalshi credentials and the
 # bot tokens -- never in settings.json, which profile export and backup both
-# copy in the clear.
+# copy in the clear. Local providers have no key and no entry here.
 SECRET_NAMES = {
     "anthropic": "ai_anthropic_key",
     "openai": "ai_openai_key",
+    "openrouter": "ai_openrouter_key",
+    "gemini": "ai_gemini_key",
 }
 
-# Curated, not exhaustive. Both lists are ordered most-capable-first and are
-# what the Settings dropdown offers; a model string outside them is rejected
-# rather than passed through, so a typo fails here with a clear message instead
-# of as a 404 from the provider.
+# Curated for the two SDK providers: ordered most-capable-first, and a model
+# string outside them is rejected rather than passed through, so a typo fails
+# here with a clear message instead of as a 404 from the provider. The other
+# four have open catalogues (hundreds of OpenRouter ids; whatever the user has
+# pulled locally), so their lists are suggestions and any SHAPE-valid id is
+# accepted -- see ai_providers.clean_model.
+CURATED = ("anthropic", "openai")
 MODELS = {
     "anthropic": (
         "claude-opus-5",
@@ -66,8 +92,10 @@ MODELS = {
         "gpt-5.4",
         "gpt-5.4-mini",
     ),
+    **{p: ai_providers.SUGGESTED[p] for p in ai_providers.HTTP_PROVIDERS},
 }
-DEFAULT_MODEL = {"anthropic": "claude-opus-5", "openai": "gpt-5.5"}
+DEFAULT_MODEL = {"anthropic": "claude-opus-5", "openai": "gpt-5.5",
+                 **ai_providers.DEFAULT_MODEL}
 
 # USD per million tokens, (input, output). Anthropic publishes these; we do not
 # have them for the gpt-5.x line, so OpenAI analyses report cost as None and
@@ -151,12 +179,20 @@ def normalize_model(provider: str, model: Any) -> str:
     to the provider's default rather than travelling to the API, so a stale
     saved setting degrades to a working call instead of a 404."""
     provider = _norm_provider(provider)
+    if provider not in CURATED:
+        return ai_providers.clean_model(provider, model)
     m = str(model or "").strip()
     return m if m in MODELS[provider] else DEFAULT_MODEL[provider]
 
 
+def needs_key(provider: str) -> bool:
+    return CAPS[_norm_provider(provider)].needs_key
+
+
 def save_key(provider: str, key: str) -> bool:
     provider = _norm_provider(provider)
+    if provider not in SECRET_NAMES:
+        raise ValueError(f"{CAPS[provider].label} runs on this machine and takes no key")
     name = SECRET_NAMES[provider]
     key = str(key or "").strip()
     if key:
@@ -175,11 +211,40 @@ def save_key(provider: str, key: str) -> bool:
 
 
 def has_key(provider: str) -> bool:
-    return kalshi_auth.has_secret(SECRET_NAMES[_norm_provider(provider)])
+    """Whether a key is STORED. False for a local provider, which has none."""
+    name = SECRET_NAMES.get(_norm_provider(provider))
+    return bool(name) and kalshi_auth.has_secret(name)
+
+
+def ready(provider: str) -> bool:
+    """Whether a call could be attempted: a key is stored, or none is needed.
+    Whether the local server is actually up is check_provider's question --
+    that needs a network call, and this is read on every status poll."""
+    return has_key(provider) or not needs_key(provider)
 
 
 def _read_key(provider: str) -> Optional[str]:
-    return kalshi_auth.read_secret(SECRET_NAMES[_norm_provider(provider)])
+    name = SECRET_NAMES.get(_norm_provider(provider))
+    return kalshi_auth.read_secret(name) if name else None
+
+
+def _models_for(provider: str) -> list:
+    """The curated list, or the suggestions plus whatever the last free
+    listing returned. Never a network call: status() is polled."""
+    base = list(MODELS[provider])
+    if provider in CURATED:
+        return base
+    listed = [m.id for m in ai_providers.cached_models(provider)]
+    return listed + [m for m in base if m not in listed] if listed else base
+
+
+def capabilities(provider: str) -> dict:
+    c = CAPS[_norm_provider(provider)]
+    return {"label": c.label, "local": c.local, "needsKey": c.needs_key,
+            "webSearch": c.web_search, "webSearchHow": c.web_search_how,
+            "tools": c.tools, "toolsHow": c.tools_how, "tokens": c.tokens,
+            "pricing": c.pricing, "catalogue": c.catalogue,
+            "modelsEndpoint": c.models_endpoint}
 
 
 def status(cfg: Optional[dict] = None) -> dict:
@@ -190,12 +255,52 @@ def status(cfg: Optional[dict] = None) -> dict:
     return {
         "provider": provider,
         "model": normalize_model(provider, cfg.get("ai_model")),
-        "webSearch": bool(cfg.get("ai_web_search")),
-        "hasKey": has_key(provider),
-        "keys": {p: kalshi_auth.has_secret(SECRET_NAMES[p]) for p in PROVIDERS},
-        "models": {p: list(MODELS[p]) for p in PROVIDERS},
+        # What the setting asks for AND the provider can do: a local model has
+        # no search, and "web search on" above its answer would be a lie.
+        "webSearch": bool(cfg.get("ai_web_search")) and CAPS[provider].web_search,
+        # "Could an analysis be attempted": true for a local provider, which
+        # needs no key. The panel's "set your key" screen keys off this.
+        "hasKey": ready(provider),
+        "keys": {p: has_key(p) for p in PROVIDERS},
+        "models": {p: _models_for(p) for p in PROVIDERS},
         "providers": list(PROVIDERS),
+        "capabilities": {p: capabilities(p) for p in PROVIDERS},
+        # USD per million tokens, only where a price is published (PRICING).
+        # The Autopilot quickstart turns a token budget into "about $X a day"
+        # from these; a model missing here gets "cost depends on your
+        # provider", never a guessed number.
+        "prices": {m: {"inPerMTok": i, "outPerMTok": o} for m, (i, o) in PRICING.items()},
     }
+
+
+def check_provider(provider: str, cfg: Optional[dict] = None) -> dict:
+    """{ok, message, models?} for one provider, from FREE endpoints only: a
+    model listing (and, for OpenRouter, its key-info endpoint). Never a billed
+    completion. Blocking; call it off the loop.
+
+    The connection-health panel calls this by name; keep the name and shape."""
+    p = str(provider or "").strip().lower()
+    if p not in PROVIDERS:
+        return {"ok": False, "provider": p, "message": f"Unknown AI provider: {p or '--'}"}
+    cfg = cfg or {}
+    model = (normalize_model(p, cfg.get("ai_model"))
+             if _norm_provider(cfg.get("ai_provider")) == p else DEFAULT_MODEL[p])
+    res = ai_providers.check(p, _read_key(p), model)
+    if p in CURATED and res.get("ok"):
+        # Offer only what we would actually send, in our order.
+        listed = set(res.get("models") or [])
+        res["models"] = [m for m in MODELS[p] if m in listed] or list(MODELS[p])
+        res.pop("modelInfo", None)
+    res.setdefault("provider", p)
+    res["model"] = model
+    return res
+
+
+def tool_support(provider: str, model: Any) -> tuple[bool, str]:
+    """Whether Autopilot can run on this provider/model -- it works only
+    through tools. Blocking (a local call or a free listing)."""
+    p = _norm_provider(provider)
+    return ai_providers.tool_support(p, _read_key(p), normalize_model(p, model))
 
 
 # ---------------------------------------------------------------------------
@@ -447,13 +552,37 @@ def _cents_or_none(v: Any) -> Optional[int]:
     None, because a price outside the tradable band is not a fair value the
     trader can act on and pretending otherwise is the failure this whole file
     is trying to avoid."""
-    if v is None:
+    # bool is an int to Python: `true` would have become a confident 1c.
+    if v is None or isinstance(v, bool):
         return None
     try:
-        n = int(round(float(v)))
+        f = float(v)
     except (TypeError, ValueError):
         return None
-    return n if 1 <= n <= 99 else None
+    # Checked BEFORE rounding, for two reasons. json.loads accepts Infinity,
+    # and int(round(inf)) is an OverflowError that turned the whole analysis
+    # into "The analysis failed". And a model answering in probability (0.62)
+    # rounded to 1 -- inside the band, so it survived as a 1c fair value next
+    # to a "cheap" verdict, and went into the forecast ledger as 1%.
+    if not math.isfinite(f) or not (1.0 <= f <= 99.0):
+        return None
+    return int(round(f))
+
+
+def _probability_shaped(*vals: Any) -> bool:
+    """True when the model answered in probabilities, not cents: some value
+    is a fraction strictly between 0 and 1. Then EVERY number in the answer
+    is suspect -- a 1.0 beside a 0.55 is 100%, not 1c -- so none is used."""
+    for v in vals:
+        if isinstance(v, bool) or v is None:
+            continue
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(f) and 0.0 < f < 1.0:
+            return True
+    return False
 
 
 def _one_of(v: Any, allowed: tuple, dflt: str) -> str:
@@ -499,11 +628,24 @@ def _shape(parsed: Optional[dict], raw: str) -> dict:
             "raw": raw or "",
         }
 
-    fair = _cents_or_none(parsed.get("fairValueCents"))
-    low = _cents_or_none(parsed.get("fairValueLowCents"))
-    high = _cents_or_none(parsed.get("fairValueHighCents"))
+    raw_fair = parsed.get("fairValueCents")
+    raw_low = parsed.get("fairValueLowCents")
+    raw_high = parsed.get("fairValueHighCents")
+    if _probability_shaped(raw_fair, raw_low, raw_high):
+        # Not converted: 0.62 -> 62c is a guess about what the model meant,
+        # and this is the one number in the panel someone sizes from.
+        fair = low = high = None
+    else:
+        fair = _cents_or_none(raw_fair)
+        low = _cents_or_none(raw_low)
+        high = _cents_or_none(raw_high)
     if low is not None and high is not None and low > high:
         low, high = high, low
+    if fair is not None and low is not None and high is not None \
+            and not (low <= fair <= high):
+        # A fair value outside its own range contradicts itself; which half
+        # is wrong is unknowable, so neither is shown as a number to act on.
+        fair = None
     # A verdict without a number behind it is a naked opinion in a UI that
     # renders it next to real prices. Force it back to unclear.
     verdict = _one_of(parsed.get("verdict"), ("cheap", "rich", "fair", "unclear"), "unclear")
@@ -536,8 +678,49 @@ def _cost_usd(model: str, in_tok: Optional[int], out_tok: Optional[int]) -> Opti
 # Provider calls
 # ---------------------------------------------------------------------------
 
-class AiError(Exception):
-    """Carries a message already written for a user, not a stack trace."""
+# AiError is defined in ai_providers (imported above) so both modules raise the
+# same class; `ai_analyst.AiError` stays the name callers catch.
+
+
+def anthropic_error(e: Exception, model: str) -> AiError:
+    """A provider exception -> a message a user can act on. Shared with the
+    autopilot's tool loop, so "your key is wrong" reads the same everywhere.
+    Order matters: the timeout class is a subclass of the connection class."""
+    import anthropic
+    if isinstance(e, anthropic.AuthenticationError):
+        return AiError("That Anthropic API key was rejected. Check it in Settings.")
+    if isinstance(e, anthropic.PermissionDeniedError):
+        return AiError("That Anthropic key is valid but not allowed to use this model.")
+    if isinstance(e, anthropic.NotFoundError):
+        return AiError(f"Anthropic has no model called {model}. Pick another in Settings.")
+    if isinstance(e, anthropic.RateLimitError):
+        return AiError("Anthropic rate-limited this key. Wait a moment and try again.")
+    if isinstance(e, anthropic.APITimeoutError):
+        return AiError("Anthropic did not answer in time. Try again, or turn web search off.")
+    if isinstance(e, anthropic.APIConnectionError):
+        return AiError("Could not reach Anthropic. Check the connection and try again.")
+    if isinstance(e, anthropic.APIStatusError):
+        return AiError(f"Anthropic returned {e.status_code}: {_first_line(str(e))}")
+    return AiError(f"Anthropic call failed: {_first_line(str(e))}")
+
+
+def openai_error(e: Exception, model: str) -> AiError:
+    import openai
+    if isinstance(e, openai.AuthenticationError):
+        return AiError("That OpenAI API key was rejected. Check it in Settings.")
+    if isinstance(e, openai.PermissionDeniedError):
+        return AiError("That OpenAI key is valid but not allowed to use this model.")
+    if isinstance(e, openai.NotFoundError):
+        return AiError(f"OpenAI has no model called {model}. Pick another in Settings.")
+    if isinstance(e, openai.RateLimitError):
+        return AiError("OpenAI rate-limited this key. Wait a moment and try again.")
+    if isinstance(e, openai.APITimeoutError):
+        return AiError("OpenAI did not answer in time. Try again, or turn web search off.")
+    if isinstance(e, openai.APIConnectionError):
+        return AiError("Could not reach OpenAI. Check the connection and try again.")
+    if isinstance(e, openai.APIStatusError):
+        return AiError(f"OpenAI returned {e.status_code}: {_first_line(str(e))}")
+    return AiError(f"OpenAI call failed: {_first_line(str(e))}")
 
 
 def _call_anthropic(key: str, model: str, prompt: str, web_search: bool) -> dict:
@@ -548,8 +731,13 @@ def _call_anthropic(key: str, model: str, prompt: str, web_search: bool) -> dict
         kind = _WEB_SEARCH_MODERN if model in _MODERN_SEARCH_MODELS else _WEB_SEARCH_BASIC
         tools.append({"type": kind, "name": "web_search", "max_uses": 6})
 
-    client = anthropic.Anthropic(api_key=key, timeout=_TIMEOUT_SEC, max_retries=2)
+    # Ours to close: an Analyse click that never closed its client left a
+    # connection pool behind per click. Closed in `finally` so a constructor
+    # that raises does not leak it either.
+    http = ai_providers.counted_client(_TIMEOUT_SEC)
     try:
+        client = anthropic.Anthropic(api_key=key, timeout=_TIMEOUT_SEC, max_retries=2,
+                                     http_client=http)
         resp = client.messages.create(
             model=model,
             max_tokens=_MAX_TOKENS,
@@ -562,20 +750,10 @@ def _call_anthropic(key: str, model: str, prompt: str, web_search: bool) -> dict
             tools=tools or anthropic.NOT_GIVEN,
             messages=[{"role": "user", "content": prompt}],
         )
-    except anthropic.AuthenticationError:
-        raise AiError("That Anthropic API key was rejected. Check it in Settings.")
-    except anthropic.PermissionDeniedError:
-        raise AiError("That Anthropic key is valid but not allowed to use this model.")
-    except anthropic.NotFoundError:
-        raise AiError(f"Anthropic has no model called {model}. Pick another in Settings.")
-    except anthropic.RateLimitError:
-        raise AiError("Anthropic rate-limited this key. Wait a moment and try again.")
-    except anthropic.APITimeoutError:
-        raise AiError("Anthropic did not answer in time. Try again, or turn web search off.")
-    except anthropic.APIConnectionError:
-        raise AiError("Could not reach Anthropic. Check the connection and try again.")
-    except anthropic.APIStatusError as e:
-        raise AiError(f"Anthropic returned {e.status_code}: {_first_line(str(e))}")
+    except anthropic.APIError as e:
+        raise anthropic_error(e, model) from e
+    finally:
+        http.close()
 
     # A refusal is an HTTP 200 with no analysis in it; reading .content first
     # would hand back an empty summary and no explanation.
@@ -611,8 +789,10 @@ def _call_openai(key: str, model: str, prompt: str, web_search: bool) -> dict:
 
     tools = [{"type": "web_search"}] if web_search else []
 
-    client = openai.OpenAI(api_key=key, timeout=_TIMEOUT_SEC, max_retries=2)
+    http = ai_providers.counted_client(_TIMEOUT_SEC)
     try:
+        client = openai.OpenAI(api_key=key, timeout=_TIMEOUT_SEC, max_retries=2,
+                               http_client=http)
         resp = client.responses.create(
             model=model,
             instructions=_SYSTEM,
@@ -620,20 +800,10 @@ def _call_openai(key: str, model: str, prompt: str, web_search: bool) -> dict:
             max_output_tokens=_MAX_TOKENS,
             tools=tools or openai.NOT_GIVEN,
         )
-    except openai.AuthenticationError:
-        raise AiError("That OpenAI API key was rejected. Check it in Settings.")
-    except openai.PermissionDeniedError:
-        raise AiError("That OpenAI key is valid but not allowed to use this model.")
-    except openai.NotFoundError:
-        raise AiError(f"OpenAI has no model called {model}. Pick another in Settings.")
-    except openai.RateLimitError:
-        raise AiError("OpenAI rate-limited this key. Wait a moment and try again.")
-    except openai.APITimeoutError:
-        raise AiError("OpenAI did not answer in time. Try again, or turn web search off.")
-    except openai.APIConnectionError:
-        raise AiError("Could not reach OpenAI. Check the connection and try again.")
-    except openai.APIStatusError as e:
-        raise AiError(f"OpenAI returned {e.status_code}: {_first_line(str(e))}")
+    except openai.APIError as e:
+        raise openai_error(e, model) from e
+    finally:
+        http.close()
 
     citations = []
     for item in (getattr(resp, "output", None) or []):
@@ -657,6 +827,23 @@ def _call_openai(key: str, model: str, prompt: str, web_search: bool) -> dict:
         # figure. See the module docstring.
         "costUsd": None,
     }
+
+
+# Reasoning models served locally or through OpenRouter (qwen3, deepseek-r1)
+# often put their chain of thought in the reply, and that thought routinely
+# contains a draft {...}. The parser takes the FIRST balanced object, so a
+# draft fair value would win over the real one. Thought is not the answer.
+_THINK = re.compile(r"<(think|thinking|reasoning)>.*?</\1>", re.S | re.I)
+_THINK_OPEN = re.compile(r"<(think|thinking|reasoning)>", re.I)
+
+
+def _strip_reasoning(text: str) -> str:
+    out = _THINK.sub("", text or "")
+    # An unclosed tag means the reply ran out mid-thought: there is no answer.
+    m = _THINK_OPEN.search(out)
+    if m:
+        out = out[:m.start()]
+    return out.strip()
 
 
 def _first_line(s: str) -> str:
@@ -691,9 +878,8 @@ def analyze(detail: dict, cfg: Optional[dict] = None) -> dict:
     web_search = bool(cfg.get("ai_web_search"))
 
     key = _read_key(provider)
-    if not key:
-        label = "Anthropic" if provider == "anthropic" else "OpenAI"
-        raise AiError(f"Set your {label} API key in Settings to analyse markets.")
+    if needs_key(provider) and not key:
+        raise AiError(f"Set your {CAPS[provider].label} API key in Settings to analyse markets.")
 
     market = (detail.get("market") or {}) if isinstance(detail, dict) else {}
     ticker = str(market.get("ticker") or "")
@@ -704,12 +890,21 @@ def analyze(detail: dict, cfg: Optional[dict] = None) -> dict:
     started = time.time()
     if provider == "anthropic":
         res = _call_anthropic(key, model, prompt, web_search)
-    else:
+    elif provider == "openai":
         res = _call_openai(key, model, prompt, web_search)
+    else:
+        # LM Studio's empty id means "the model you have loaded"; resolve it
+        # here so the result names the model that actually answered.
+        model = ai_providers.resolve_model(provider, model)
+        res = ai_providers.call(provider, key, model, _SYSTEM, prompt, web_search,
+                                _TIMEOUT_SEC)
+    # Search that did not happen is not reported as having happened: a local
+    # provider has none, whatever the setting says.
+    web_used = bool(res.get("webSearchUsed", web_search))
     elapsed = time.time() - started
 
     text = res["text"]
-    parsed = _extract_json(text)
+    parsed = _extract_json(_strip_reasoning(text))
     if parsed is None and text:
         logger.info(
             "[ai] %s/%s returned prose rather than JSON for %s; showing it raw",
@@ -719,13 +914,13 @@ def analyze(detail: dict, cfg: Optional[dict] = None) -> dict:
     body = _shape(parsed, text)
     logger.info(
         "[ai] analysed %s via %s/%s in %.1fs (websearch=%s, verdict=%s)",
-        ticker, provider, model, elapsed, web_search, body["verdict"],
+        ticker, provider, model, elapsed, web_used, body["verdict"],
     )
     return {
         "ticker": ticker,
         "provider": provider,
         "model": model,
-        "webSearchUsed": web_search,
+        "webSearchUsed": web_used,
         "citations": _dedupe_citations(res["citations"]),
         "inputTokens": res["inputTokens"],
         "outputTokens": res["outputTokens"],

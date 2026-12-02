@@ -78,7 +78,7 @@ def test_credentials_encrypted_at_rest(tmp_path, monkeypatch):
 
     monkeypatch.setenv("KRYPT_TRADER_USERDATA", str(tmp_path))
     ka.reset_credential_cache()
-    ka.set_env("demo")
+    ka.set_env("production")
 
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     pem = key.private_bytes(
@@ -87,12 +87,12 @@ def test_credentials_encrypted_at_rest(tmp_path, monkeypatch):
         encryption_algorithm=serialization.NoEncryption(),
     ).decode("utf-8")
 
-    ka.save_credentials("my-api-key-uuid", pem, "demo")
+    ka.save_credentials("my-api-key-uuid", pem)
 
     assert ka._load_api_key() == "my-api-key-uuid"
     assert ka._load_private_key() is not None
 
-    raw = ka._env_api_key_file("demo").read_bytes()
+    raw = ka._env_api_key_file("production").read_bytes()
     if ka._dpapi_available():
         assert raw.startswith(ka._DPAPI_MARKER)
         assert b"my-api-key-uuid" not in raw

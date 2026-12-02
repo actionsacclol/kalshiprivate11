@@ -22,7 +22,7 @@
  * below that can be absent is typed `| null` so the compiler keeps us honest.
  */
 
-import type { KalshiEnv } from './types';
+import type { BookEnv } from './types';
 
 /** Where a specific number on a row actually came from. Carried per field so
  *  the UI can say "this price is our own websocket tape, that one is a 40s-old
@@ -365,11 +365,10 @@ export interface TerminalPortfolio {
   /** Cash per exchange shard, keyed by index. Kalshi's own `balance` field is
    *  scoped to one shard; this is where the money actually is. */
   shardCash: Record<string, { name: string; cashUsd: number }>;
-  /** Kalshi's exchange-balances page for the ACTIVE environment — where a
-   *  user moves collateral between shards. Sent by the backend so a demo
-   *  user is never pointed at kalshi.com. */
+  /** Kalshi's exchange-balances page — where a user moves collateral
+   *  between shards. Sent by the backend: the renderer names no hosts. */
   shardTransferUrl: string;
-  env: KalshiEnv;
+  env: BookEnv;
   fetchedAt: string;
   note: string | null;
 }
@@ -400,6 +399,9 @@ export interface TicketRequest {
   action: OrderAction;
   count: number;
   priceCents: number;
+  /** The account mode this ticket was filled in under. The backend refuses
+   *  the order if the app is in the other mode by the time it arrives. */
+  expectMode?: 'paper' | 'live';
 }
 
 /** Priced entirely in the python backend — the renderer never computes what an
@@ -436,6 +438,8 @@ export interface TicketResult {
    *  than from what we asked for. An unreconciled fill is recorded, excluded
    *  from portfolio figures, and counted in the warning strip. */
   reconciled: boolean;
+  /** Set on a refusal the renderer can act on, e.g. 'mode_mismatch'. */
+  code?: string;
 }
 
 /** One hand-placed trade, as recorded in the local ledger. */
@@ -485,7 +489,7 @@ export interface CalibrationBucket {
  * a prediction-market terminal can make that a crypto one cannot.
  */
 export interface ManualHistory {
-  env: KalshiEnv;
+  env: BookEnv;
   trades: ManualTrade[];
   closedCount: number;
   openCount: number;
@@ -551,7 +555,7 @@ export interface TerminalRule {
 export interface RuleList {
   rules: TerminalRule[];
   armedCount: number;
-  env: KalshiEnv;
+  env: BookEnv;
   fetchedAt: string;
 }
 
@@ -759,7 +763,46 @@ export interface RemoteStatus {
  *  validator in the middle would be the fragile one. */
 // ── AI market analysis ──────────────────────────────────────────────────
 
-export type AiProvider = 'anthropic' | 'openai';
+/** The renderer names one of these and a model id — never a host or URL.
+ *  `ollama` and `lmstudio` run on this machine and take no key. */
+export type AiProvider =
+  | 'anthropic' | 'openai' | 'openrouter' | 'gemini' | 'ollama' | 'lmstudio';
+
+/** What a provider can do, from the backend's capability table. Rendered so
+ *  Settings can say "no web search on a local model" instead of offering a
+ *  switch that would quietly do nothing. */
+export interface AiProviderCaps {
+  label: string;
+  local: boolean;
+  needsKey: boolean;
+  webSearch: boolean;
+  webSearchHow: string;
+  /** 'all' = every model we send can call tools; 'per-model' = Test
+   *  connection says, and Autopilot checks before every run. */
+  tools: 'all' | 'per-model';
+  toolsHow: string;
+  tokens: string;
+  /** 'published' our price table; 'provider' the provider reports its own
+   *  charge; 'none' no grounded price (cost renders as an em dash); 'free'
+   *  runs on this machine. */
+  pricing: 'published' | 'provider' | 'none' | 'free';
+  catalogue: 'curated' | 'listed';
+  modelsEndpoint: string;
+}
+
+/** "Test connection". Free endpoints only — a model listing, never a billed
+ *  completion. `tools` is whether the selected model can drive Autopilot,
+ *  when the provider could say. */
+export interface AiProviderCheck {
+  ok: boolean;
+  provider: AiProvider;
+  message: string;
+  model?: string;
+  models?: string[];
+  modelInfo?: { id: string; tools: boolean | null; context: number | null; loaded: boolean | null }[];
+  tools?: boolean;
+  webSearch?: boolean;
+}
 
 /** What the model thinks of the price, against its own fair value. Always
  *  'unclear' when `fairValueCents` is null — a verdict with no number behind
@@ -820,12 +863,20 @@ export interface AiStatus {
   provider: AiProvider;
   model: string;
   webSearch: boolean;
-  /** Whether the SELECTED provider has a key. */
+  /** Whether an analysis could be attempted on the SELECTED provider: a key
+   *  is stored, or none is needed (local). Whether the local server is up is
+   *  `aiCheckProvider`'s question. */
   hasKey: boolean;
-  /** Per provider, so Settings can show both without switching. */
+  /** Per provider: whether a key is STORED. Always false for local ones. */
   keys: Record<AiProvider, boolean>;
+  /** Curated lists for Anthropic/OpenAI; suggestions plus the last free
+   *  listing for the rest. */
   models: Record<AiProvider, string[]>;
   providers: AiProvider[];
+  capabilities: Record<AiProvider, AiProviderCaps>;
+  /** USD per million tokens, ONLY for models with a published price. A model
+   *  missing here has no estimate, never a guessed one. */
+  prices?: Record<string, { inPerMTok: number; outPerMTok: number }>;
 }
 
 /** Analysis is a normal outcome or a MESSAGE, never a thrown error: "set your
@@ -884,5 +935,423 @@ export interface TerminalApi {
   aiStatus: () => Promise<AiStatus>;
   aiSetKey: (args: { provider: AiProvider; key: string })
     => Promise<{ ok: boolean; provider: AiProvider; hasKey: boolean }>;
+  /** Key / connection test on free endpoints (model listings) only. The
+   *  renderer names a provider; the backend picks host, key and endpoint. */
+  aiCheckProvider: (args: { provider: AiProvider }) => Promise<AiProviderCheck>;
   aiAnalyze: (args: { ticker: string }) => Promise<AiAnalyzeResult>;
+  /** Every AI fair value scored against the market once it settles. */
+  aiScoreboard: () => Promise<ForecastScoreboard>;
+
+  /** AI agents over MCP (Cursor / Claude / Codex). */
+  mcpStatus: () => Promise<McpStatus>;
+  /** A new token for ONE named agent (Default when omitted). Clients
+   *  configured as that agent stop working; the others are untouched. */
+  mcpRotateToken: (args?: { agentId?: string }) => Promise<{ ok: boolean }>;
+  /** Puts the client config — that agent's token included — on the
+   *  clipboard from the main process. Returns only `{ ok }`: the renderer
+   *  never holds a token. `agentId` defaults to the Default agent. */
+  mcpCopyConfig: (args: { client: McpClient; agentId?: string }) => Promise<{ ok: boolean }>;
+  /** curl + Python `requests` examples for the HTTP API, token included, put
+   *  on the clipboard by main. Same rule as mcpCopyConfig: only `{ ok }` here. */
+  mcpCopyHttpSnippet: (args?: { agentId?: string }) => Promise<{ ok: boolean }>;
+  /** One click: main merges this agent's server entry into Claude Desktop's
+   *  or Codex's own config file (timestamped backup first, every other entry
+   *  kept, an unreadable file refused). The renderer gets words and paths. */
+  mcpInstallConfig?: (args: { client: McpClient; agentId?: string }) => Promise<{
+    ok: boolean; message: string; files: string[]; backups: string[];
+  }>;
+  /** Opens the folder that client reads its config from. Takes no path. */
+  mcpOpenConfigFolder?: (args: { client: McpClient }) => Promise<{ ok: boolean; message?: string }>;
+  /** Close one agent's PAPER positions at the bid. Nothing live is touched. */
+  agentsClosePaper?: (args: { agentId: string }) => Promise<{
+    ok?: boolean; message?: string;
+    closed?: { ticker: string; side: string; contracts: number; avgPriceCents: number | null; feeUsd: number | null }[];
+    /** What could not be sold (no bid), and why. */
+    open?: { ticker: string; side: string; contracts: number; reason: string }[];
+  }>;
+  /** Every connection, one row each, with a fix for the broken ones. `deep`
+   *  runs the network checks (signed Kalshi read, AI key check, loopback
+   *  call); pass it only on the user's click. */
+  healthCheck: (args?: { deep?: boolean }) => Promise<HealthReport>;
+  mcpActivity: (args?: { limit?: number }) => Promise<McpActivity>;
+  mcpPaperReset: () => Promise<{ ok: boolean; removed: Record<string, number> }>;
+  /** Approve or reject a live agent order waiting for the user. Approval is
+   *  re-vetted against the market as it is now before anything is sent. */
+  mcpDecide: (args: { id: number; approve: boolean }) => Promise<{ ok: boolean; message: string }>;
+  autopilotStatus: () => Promise<AutopilotStatus>;
+  /** Starts one run now (billed to the user's key). Budgets are re-checked. */
+  autopilotRunNow: () => Promise<{ ok: boolean; message: string }>;
+  onMcpOrder: (cb: (d: { mode: McpTradeMode | 'action'; message: string }) => void) => () => void;
+  /** Agent clients seen this session (backend memory only — no network). */
+  mcpSeen: () => Promise<McpSeen>;
+  /** Every agent tool call, from the backend's one dispatcher. Throttled
+   *  there; fields are whitelisted there (no args, no token). */
+  onMcpToolCall: (cb: (d: McpToolCallEvent) => void) => () => void;
+}
+
+/** One agent tool call (or a client connecting), as the backend built it in
+ *  mcp_server.call_tool. Every string here passed a shape and secret check;
+ *  free text an AI wrote (a search query, a rationale) is never included. */
+export interface McpToolCallEvent {
+  v: 1;
+  kind: 'call' | 'connect';
+  /** Epoch ms. */
+  at: number;
+  /** The handshake's client name + version ("claude-code 2.1"), or
+   *  "autopilot (<model>)"; "unknown" when it had nothing safe to show. */
+  client: string;
+  /** Set by a non-MCP transport (e.g. the HTTP API); null for MCP. */
+  transport: string | null;
+  /** The model the client last named in record_forecast, if any. */
+  model: string | null;
+  tool: string | null;
+  /** refused = a rail or a bad argument said no; error = it broke. */
+  outcome: 'ok' | 'refused' | 'error';
+  /** The first line of the refusal, scrubbed. */
+  reason: string | null;
+  durationMs: number;
+  summary: string;
+  ticker: string | null;
+  fairCents: number | null;
+  /** Best side's edge after fees (10-lot), from record_forecast's answer. */
+  edgeCents: number | null;
+  /** record_forecast: the market mid it was argued against (the backend's
+   *  own read, 1..99); null when there was no two-sided quote. */
+  midCents?: number | null;
+  side: 'yes' | 'no' | null;
+  /** Order tools: the trade mode the call ran under. */
+  mode: 'paper' | 'live' | null;
+  /** Events the backend's throttle dropped just before this one. */
+  suppressed?: number;
+  /** The named agent the caller's TOKEN resolved to (never what it claims). */
+  agentId?: string | null;
+  /** That agent's name — user text, cleaned and capped by the backend. */
+  agentName?: string | null;
+}
+
+export interface McpSeen {
+  clients: { client: string; firstAt: number; lastAt: number; calls: number; model: string | null; agentId?: string }[];
+  /** Per named agent, this session: memory only. */
+  agents?: { agentId: string; firstAt: number; lastAt: number; calls: number; clients: string[] }[];
+  now: number;
+}
+
+// ── Forecast scoreboard ─────────────────────────────────────────────────────
+
+/** `too-few` under the minimum sample; `indistinguishable` inside two
+ *  standard errors. The scoreboard does not crown a winner it cannot back. */
+export type ForecastVerdict = 'too-few' | 'indistinguishable' | 'ai-better' | 'market-better';
+
+export interface ForecastScore {
+  /** Settled markets with a forecast. */
+  n: number;
+  /** Of those, how many had a two-sided market quote to compare against. */
+  nPaired: number;
+  /** Brier score, lower is better. `null` when there is nothing to score. */
+  brierAi: number | null;
+  /** The AI's Brier on the paired subset only — the like-for-like number. */
+  brierAiPaired: number | null;
+  brierMarket: number | null;
+  /** 1 − brierAi/brierMarket on the paired subset. >0 = AI's error smaller. */
+  skill: number | null;
+  diffMean: number | null;
+  diffSe: number | null;
+  verdict: ForecastVerdict;
+}
+
+export interface ForecastRow {
+  id: number;
+  createdAt: string | null;
+  ticker: string;
+  title: string | null;
+  source: 'panel' | 'mcp';
+  model: string | null;
+  /** The MCP client that recorded it; null for the Analyse button (and for
+   *  agent forecasts recorded before the client was stored apart). */
+  client: string | null;
+  /** The named agent that made it; null for the Analyse button. */
+  agentId?: string | null;
+  fairValueCents: number | null;
+  marketMidCents: number | null;
+  /** YES payout 0..1; `null` until the market settles. */
+  outcome: number | null;
+  resolvedAt: string | null;
+  brierAi: number | null;
+  brierMarket: number | null;
+}
+
+export interface ForecastScoreboard {
+  totalForecasts: number;
+  pending: number;
+  resolved: number;
+  scoredMarkets: number;
+  minScored: number;
+  overall: ForecastScore;
+  bySource: (ForecastScore & { source: 'panel' | 'mcp' })[];
+  buckets: { lo: number; hi: number; n: number; meanForecast: number; hitRate: number }[];
+  /** One row per distinct (source, client, model, named agent), scored on
+   *  its own calls.
+   *  Optional: an older backend does not send it. */
+  byForecaster?: ForecasterScore[];
+  /** One row per named agent (agent forecasts only), scored on its own
+   *  calls. Optional: an older backend does not send it. */
+  byAgent?: AgentScore[];
+  recent: ForecastRow[];
+}
+
+export interface AgentScore extends ForecastScore {
+  agentId: string;
+  total: number;
+  pending: number;
+  lastAt: string | null;
+}
+
+export interface ForecasterScore extends ForecastScore {
+  source: 'panel' | 'mcp';
+  client: string | null;
+  model: string | null;
+  /** The named agent behind these calls ("default" for the Default agent and
+   *  legacy agent rows); null for the Analyse button. Optional: an older
+   *  backend grouped by client and model only. */
+  agentId?: string | null;
+  total: number;
+  pending: number;
+  lastAt: string | null;
+  /** Its latest unsettled call per market from the last 48 h, newest first. */
+  open: { ticker: string; fairValueCents: number; marketMidCents: number | null; createdAt: string | null }[];
+}
+
+// ── AI agents (MCP) ─────────────────────────────────────────────────────────
+
+export type McpTradeMode = 'off' | 'paper' | 'live';
+/** Every MCP client the AI Agents page offers. Mirrors mcp_server.CLIENTS:
+ *  the backend builds each one's config (token included), main writes it. */
+export const MCP_CLIENTS = [
+  'claude-code', 'cursor', 'claude-desktop', 'codex', 'chatgpt', 'windsurf', 'gemini-cli', 'vscode', 'opencode',
+] as const;
+export type McpClient = typeof MCP_CLIENTS[number];
+
+export interface McpRails {
+  maxOrderUsd: number;
+  dailySpendUsd: number;
+  maxOpenPositions: number;
+  minEdgeCents: number;
+  dailyLossUsd: number;
+  forecastTtlMin: number;
+}
+
+export interface McpStatus {
+  enabled: boolean;
+  running: boolean;
+  port: number;
+  lastError: string | null;
+  hasToken: boolean;
+  tradeMode: McpTradeMode;
+  env: string;
+  calls: number;
+  lastCallAt: string | null;
+  lastTool: string | null;
+  /** Client names from the MCP handshake, e.g. "claude-code 2.1", and HTTP
+   *  callers as "http:<user-agent>". Self-declared labels, not identities. */
+  clients: string[];
+  /** The most recent client to make a request this session. */
+  lastSeen: { client: string; at: string } | null;
+  /** The plain HTTP API (/api/v1) is switched on. */
+  httpEnabled: boolean;
+  spentTodayUsd: number;
+  rails: McpRails;
+  permissions: Record<McpPermission, boolean>;
+  liveApproval: boolean;
+  /** Live agent orders waiting for the user. */
+  pending: McpOrderRow[];
+  /** Today's agent P&L for the loss stop; `null` when trading is off. */
+  lossToday: {
+    realizedUsd: number; unrealizedUsd: number; lossUsd: number; unmarked: string[];
+    /** Cost of positions with no bid to mark at, counted at cost in the stop. */
+    unmarkedCostUsd?: number;
+    /** Live: positions could not be read, so buys are refused until they can. */
+    positionsUnreadable?: boolean;
+  } | null;
+  /** Tools a client sees right now. Clients cache the list: after changing a
+   *  permission, reconnect the client to see the new set. */
+  toolCount: number;
+  /** Per named agent: token present (never the token), the mode it actually
+   *  trades in, spend today, last seen this session. */
+  agents?: McpAgentStatus[];
+}
+
+export interface McpAgentStatus {
+  id: string;
+  hasToken: boolean;
+  effectiveMode: McpTradeMode;
+  /** The server name its copied configs file it under. */
+  serverName: string;
+  spentTodayUsd: number | null;
+  /** Epoch ms, this session; null if not seen since the app started. */
+  lastSeenAt: number | null;
+  calls: number;
+  clients: string[];
+}
+
+// ── Connection health ───────────────────────────────────────────────────────
+
+export type HealthStatus = 'ok' | 'warn' | 'fail' | 'off';
+
+/** What a row's button does. `nav` names an in-app page; `copy` carries a
+ *  command the backend built from its own values — never a secret. */
+export type HealthAction =
+  | { kind: 'nav'; page: string; label: string }
+  | { kind: 'copy'; text: string; label: string };
+
+export interface HealthRow {
+  id: string;
+  label: string;
+  status: HealthStatus;
+  detail: string;
+  fix: string | null;
+  action: HealthAction | null;
+  /** This check CAN touch the network, so it only does on "Run checks". */
+  network: boolean;
+  /** This result came from an end-to-end probe, not local state. */
+  tested: boolean;
+}
+
+export interface HealthReport {
+  checkedAt: string;
+  deep: boolean;
+  rows: HealthRow[];
+}
+
+export type McpPermission =
+  | 'mcp_allow_research' | 'mcp_allow_scripts' | 'mcp_allow_script_run'
+  | 'mcp_allow_config' | 'mcp_allow_live_switches';
+
+/** A non-order agent action: a script saved or switched, a setting changed —
+ *  or the refusal of one. */
+export interface McpActionRow {
+  id: number;
+  at: string;
+  client: string | null;
+  tool: string;
+  ok: boolean;
+  summary: string;
+}
+
+export interface McpOrderRow {
+  id: number;
+  at: string;
+  env: string;
+  mode: 'paper' | 'live';
+  client: string | null;
+  /** The named agent that asked; legacy rows belong to Default. */
+  agentId?: string;
+  /** null when that agent has since been deleted. */
+  agentName?: string | null;
+  ticker: string;
+  side: 'yes' | 'no';
+  action: 'buy' | 'sell';
+  count: number;
+  priceCents: number;
+  forecastId: number | null;
+  committedUsd: number | null;
+  ok: boolean;
+  orderId: string | null;
+  filled: number | null;
+  avgFillCents: number | null;
+  message: string;
+  /** `unknown`: the send errored after it may have reached Kalshi — it keeps
+   *  counting against the caps until someone looks. `cancelled`: the agent
+   *  cancelled it; `filled` is what it actually traded. */
+  status: 'pending' | 'deciding' | 'approved' | 'rejected' | 'expired' | 'failed'
+    | 'unknown' | 'cancelled' | null;
+}
+
+export interface PaperPosition {
+  ticker: string;
+  title: string | null;
+  side: 'yes' | 'no';
+  contracts: number;
+  avgCostCents: number;
+  costUsd: number;
+  /** Best bid on the held side. `null` = nobody bidding, so no mark. */
+  markCents: number | null;
+  unrealizedUsd: number | null;
+  /** Whose position: positions are kept per named agent. */
+  agentId?: string;
+}
+
+/** One named agent's paper record. */
+export interface AgentPaperSummary {
+  agentId: string;
+  realizedUsd: number;
+  /** null when a held side has no bid to mark at — unmarked is not $0. */
+  unrealizedUsd: number | null;
+  openPositions: number;
+  fills: number;
+}
+
+export interface PaperBook {
+  bankrollUsd: number;
+  cashUsd: number;
+  realizedUsd: number;
+  positions: PaperPosition[];
+  fills: {
+    id: number; at: string; ticker: string; side: 'yes' | 'no';
+    kind: 'buy' | 'sell' | 'settle'; contracts: number; priceCents: number;
+    feeUsd: number; cashDeltaUsd: number; forecastId: number | null;
+  }[];
+}
+
+export interface AutopilotRun {
+  id: number;
+  startedAt: string;
+  finishedAt: string | null;
+  trigger: 'schedule' | 'manual';
+  provider: string;
+  model: string;
+  /** 'context': the conversation outgrew the model's window and the run
+   *  stopped rather than let a local server silently truncate it. */
+  status: 'running' | 'ok' | 'steps' | 'budget' | 'context' | 'stopped' | 'error';
+  steps: number;
+  inputTokens: number | null;
+  outputTokens: number | null;
+  /** True when some turn reported no usage and its tokens were estimated
+   *  from text length (local servers). Absent on older backends. */
+  tokensEstimated?: boolean;
+  /** `null` where the provider publishes no per-token price. */
+  costUsd: number | null;
+  summary: string;
+  error: string | null;
+  tools: { tool: string; ok: boolean; brief: string }[];
+}
+
+export interface AutopilotStatus {
+  enabled: boolean;
+  running: boolean;
+  startedAt: string | null;
+  step: number;
+  lastError: string | null;
+  nextRunAt: string | null;
+  /** Why the next run would not start, e.g. no key or budget spent. */
+  blockedReason: string | null;
+  today: { runs: number; tokens: number; costUsd: number | null };
+  limits: { intervalMin: number; maxRunsPerDay: number; dailyTokenBudget: number; maxSteps: number };
+  provider: string;
+  providerLabel?: string;
+  model: string;
+  /** Where the token budget's numbers come from on this provider. */
+  tokenAccounting?: string;
+  toolCount: number;
+  runs: AutopilotRun[];
+  /** The named agent it runs as; name null if that agent no longer exists. */
+  agentId?: string;
+  agentName?: string | null;
+}
+
+export interface McpActivity {
+  orders: McpOrderRow[];
+  paper: PaperBook;
+  /** Per named agent, marked with the same marks as `paper`. */
+  paperByAgent?: Record<string, AgentPaperSummary>;
+  actions: McpActionRow[];
 }

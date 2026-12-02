@@ -59,7 +59,6 @@ except Exception:  # pragma: no cover - websockets missing
     _WS_IMPORT_OK = False
 
 _WS_BASES = {
-    "demo": "wss://external-api-margin-ws.demo.kalshi.co/trade-api/ws/v2/margin",
     "production": "wss://external-api-margin-ws.kalshi.com/trade-api/ws/v2/margin",
 }
 _WS_PATH = "/trade-api/ws/v2/margin"   # primary signed path (inferred)
@@ -135,7 +134,7 @@ class _Client:
             if not _WS_IMPORT_OK and not _DISABLED:
                 logger.warning("perps_ws: `websockets` not installed — REST poll only")
             return
-        self.env = env if env in _WS_BASES else "production"
+        self.env = env if (env in _WS_BASES or env == "paper") else "production"
         self.on_ticker = on_ticker
         self._stop = False
         loop = asyncio.get_event_loop()
@@ -161,7 +160,7 @@ class _Client:
         return self._task is not None and not self._task.done() and not self._stop
 
     def set_env(self, env: str) -> None:
-        env = env if env in _WS_BASES else "production"
+        env = env if (env in _WS_BASES or env == "paper") else "production"
         if env != self.env:
             self.env = env
             self._gen += 1  # force reconnect to the new host
@@ -214,7 +213,8 @@ class _Client:
         return sc
 
     async def _connect_once(self, gen: int) -> None:
-        if not kalshi_auth.credentials_present(self.env):
+        # Paper never dials: the handshake is signed, and Paper signs nothing.
+        if self.env == "paper" or not kalshi_auth.credentials_present(self.env):
             # No creds for this env yet — the REST poll remains the baseline.
             await asyncio.sleep(5)
             return

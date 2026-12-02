@@ -61,7 +61,6 @@ except Exception:  # pragma: no cover - websockets missing
 
 # Dedicated WS hosts (recommended by the docs); the legacy app hosts still work.
 _WS_BASES = {
-    "demo": "wss://external-api-ws.demo.kalshi.co/trade-api/ws/v2",
     "production": "wss://external-api-ws.kalshi.com/trade-api/ws/v2",
 }
 _WS_PATH = "/trade-api/ws/v2"  # the signed path is constant across hosts
@@ -188,7 +187,7 @@ class _Client:
             if not _WS_IMPORT_OK and not _DISABLED:
                 logger.warning("kalshi_ws: `websockets` not installed — staying on REST")
             return
-        self.env = env if env in _WS_BASES else "production"
+        self.env = env if (env in _WS_BASES or env == "paper") else "production"
         self.on_fill = on_fill
         self.on_lifecycle = on_lifecycle
         self.on_trade = on_trade
@@ -213,7 +212,7 @@ class _Client:
         self.connected = False
 
     def set_env(self, env: str) -> None:
-        env = env if env in _WS_BASES else "production"
+        env = env if (env in _WS_BASES or env == "paper") else "production"
         if env != self.env:
             self.env = env
             self._gen += 1  # force reconnect to the new host
@@ -274,7 +273,9 @@ class _Client:
                     raise
 
     async def _connect_once(self, gen: int) -> None:
-        if not kalshi_auth.credentials_present(self.env):
+        # Paper never dials: the handshake is signed, and Paper signs nothing.
+        # Market data falls back to public REST, labelled as such.
+        if self.env == "paper" or not kalshi_auth.credentials_present(self.env):
             # No creds for this env yet — wait and let a later tick retry.
             await asyncio.sleep(5)
             return

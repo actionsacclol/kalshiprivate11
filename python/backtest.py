@@ -243,7 +243,7 @@ def format_report(report: dict, source_label: str) -> str:
     L.append(f"resolved signals: {o['n']}  (whale {n_w}, momentum {n_m})")
     L.append("")
     if o["n"] == 0:
-        L.append("No resolved signals found. Run the bot (even in demo/dry-run) long")
+        L.append("No resolved signals found. Run the bot (even on paper) long")
         L.append("enough for signals to settle, then re-run this backtest.")
         return "\n".join(L)
 

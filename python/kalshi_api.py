@@ -11,17 +11,82 @@ import uuid
 
 import httpx
 
+import kalshi_auth
 import kalshi_ws
-from kalshi_auth import sign_headers, get_env, sync_server_time, ENV_LOCK
+from kalshi_auth import sign_headers, get_env, sync_server_time, ENV_LOCK, PAPER
 
 logger = logging.getLogger(__name__)
 
 PUBLIC_BASE = "https://api.elections.kalshi.com/trade-api/v2"
 
 _TRADE_BASES = {
-    "demo": "https://demo-api.kalshi.co",
     "production": "https://api.elections.kalshi.com",
 }
+
+
+# ── Paper routing ───────────────────────────────────────────────────────────
+#
+# The account functions below (orders, fills, positions, balance) are the ONE
+# place every engine reaches Kalshi's portfolio API — the auto-trader, the
+# terminal ticket, phone orders, standing rules and agent live orders all come
+# through here. In Paper mode each one answers from paper_exchange instead:
+# real production order books, imaginary money, the same response shapes, so
+# no engine needs a paper branch of its own and a new engine cannot forget one.
+#
+# Routing is decided by the env the call is PINNED to (or the current one), so
+# a paper position swept while the app is Live still settles on paper, and a
+# live position is never routed to paper. Underneath, `_signed_request`
+# refuses outright in Paper and `kalshi_auth.sign_headers` refuses before a key
+# is read — three layers, and the last two hold even if a function here is
+# added without a route.
+
+def _paper_mode_error() -> "KalshiAPIError":
+    return KalshiAPIError(403, {"error": {
+        "code": "paper_mode",
+        "message": ("Paper mode: this needs your real Kalshi account. Add a "
+                    "Kalshi key and switch to Live to use it."),
+    }})
+
+
+def _routes_to_paper(pin_env: str | None = None) -> bool:
+    return (pin_env or get_env()) == PAPER
+
+
+def _scope_changed_error(decided: str, now: str) -> "KalshiAPIError":
+    # NOT env_changed: callers treat that one as "may have been delivered"
+    # and go to client-order-id recovery. This is raised before anything is
+    # routed or signed, so it is a plain rejection.
+    return KalshiAPIError(409, {"error": {
+        "code": "scope_changed",
+        "message": (f"The app switched from {'Paper' if decided == PAPER else 'Live'} to "
+                    f"{'Paper' if now == PAPER else 'Live'} after this was decided; "
+                    f"nothing was sent."),
+    }})
+
+
+def is_scope_changed(err: Exception) -> bool:
+    """The order was refused because the app switched Paper<->Live after it
+    was decided. Raised before routing or signing: NOT delivered, so callers
+    book a plain rejection and skip lost-order recovery."""
+    return (isinstance(err, KalshiAPIError) and err.status == 409
+            and "scope_changed" in str(err.body))
+
+
+def _check_scope(pin_env: str | None) -> None:
+    """A call decided under one scope (paper | production) must not be carried
+    out under the other. Without this a buy sized from the paper balance and
+    booked as a paper row could go out with real money after a Go live in the
+    seconds between deciding and sending — and a Live exit could sell paper
+    contracts after a switch back."""
+    if pin_env is not None:
+        now = get_env()
+        if pin_env != now:
+            raise _scope_changed_error(pin_env, now)
+
+
+def _paper():
+    import paper_exchange   # deferred: paper_exchange imports this module
+    return paper_exchange
 
 PATH_PREFIX = "/trade-api/v2"
 REQUEST_TIMEOUT = 25.0
@@ -289,7 +354,11 @@ async def fetch_market_checked(ticker: str) -> tuple[dict | None, str]:
     if isinstance(data, dict):
         m = data.get("market", data)
         return (m, "found") if isinstance(m, dict) and m.get("ticker") else (None, "missing")
-    if status is not None and 400 <= status < 500:
+    # 429 and 408 are 4xx but say nothing about the market: they are Kalshi
+    # telling us to slow down. _pub_get_ex hands back the last 429 when its
+    # retries run out, and reading that as "missing" told a user a real market
+    # did not exist — and refused a stop-loss on it — during a rate limit.
+    if status is not None and 400 <= status < 500 and status not in (408, 429):
         return None, "missing"
     return None, "unreachable"
 
@@ -474,6 +543,8 @@ async def fetch_orders(
     reported by the CALLER as truncated rather than presented as "that's all
     your orders" — an order missing from a list the user cancels from is worse
     than a slow list."""
+    if _routes_to_paper(pin_env):
+        return await _paper().list_orders(status=status, ticker=ticker)
     out: list[dict] = []
     cursor: Optional[str] = None
     pages = 0
@@ -533,10 +604,7 @@ async def fetch_candlesticks(
     return None
 
 
-_WEB_HOSTS = {
-    "production": "kalshi.com",
-    "demo": "demo.kalshi.co",
-}
+_WEB_HOST = "kalshi.com"
 
 
 def web_exchange_indexes_url(env: str = "production") -> str:
@@ -544,9 +612,9 @@ def web_exchange_indexes_url(env: str = "production") -> str:
 
     Worth a named helper rather than a string inlined at each call site: every
     message about an unfunded shard has to end with somewhere to GO, and
-    "move funds to that exchange on Kalshi" is not that. Verified on both
-    hosts 2026-08-25."""
-    return f"https://{_WEB_HOSTS.get(env, 'kalshi.com')}/account/exchange-indexes"
+    "move funds to that exchange on Kalshi" is not that. `env` is accepted
+    for older callers; there is one Kalshi web host."""
+    return f"https://{_WEB_HOST}/account/exchange-indexes"
 
 def _slugify(text: str) -> str:
     s = (text or "").strip().lower()
@@ -571,7 +639,7 @@ async def web_market_url(
     if not base:
         return ""
     series_l = base.split("-")[0].lower()
-    host = _WEB_HOSTS.get(env, "kalshi.com")
+    host = _WEB_HOST
 
     slug = ""
     try:
@@ -623,6 +691,11 @@ async def _signed_request(
     method = method.upper()
     last_exc: Optional[Exception] = None
     env0: Optional[str] = pin_env
+    # Paper never signs. A function that should have routed to paper_exchange
+    # and did not ends here as a refusal, not as a request to the real account
+    # (the current scope is checked again on every attempt, below).
+    if env0 == PAPER:
+        raise _paper_mode_error()
 
     for attempt in range(1, MAX_RETRIES + 1):
         cur_env = get_env()
@@ -633,6 +706,8 @@ async def _signed_request(
                 409, {"error": {"code": "env_changed",
                                 "message": "environment switched mid-request; aborted"}},
             )
+        if cur_env == PAPER:
+            raise _paper_mode_error()
         headers = sign_headers(method, signed_path)
         client = await _get_signed_client()
         signed_host = _host_of(_TRADE_BASES[env0])
@@ -764,8 +839,7 @@ async def fetch_exchange_status(refresh: bool = False) -> dict | None:
             idx = int(row.get("exchange_index"))
         except (TypeError, ValueError):
             continue
-        # Kalshi's own description when it has one, our name otherwise: demo
-        # labels these "Demo shard 2" while production says "Crypto".
+        # Kalshi's own description when it has one, our name otherwise.
         desc = (row.get("description") or "").strip()
         shards[idx] = {
             "exchangeActive": bool(row.get("exchange_active")),
@@ -990,6 +1064,8 @@ async def get_balance(pin_env: str | None = None) -> dict:
     `balance` is left untouched so nothing that reads it changes meaning
     silently; the new key is the one to prefer.
     """
+    if _routes_to_paper(pin_env):
+        return await _paper().balance()
     data = await _signed_request("GET", "/portfolio/balance", pin_env=pin_env)
     if not isinstance(data, dict):
         return data
@@ -1007,6 +1083,89 @@ async def get_balance(pin_env: str | None = None) -> dict:
         "shard_balances": shards,
         "sharded": bool(shards),
     }
+
+
+async def verify_saved_key() -> dict:
+    """One signed balance read with the SAVED production key, sent to the
+    hardcoded production host. Returns get_balance's shape or raises
+    KalshiAPIError / a transport error.
+
+    Only for the key test the user clicks (setup wizard, API Keys page). It
+    deliberately bypasses _signed_request: that path signs with the GLOBAL
+    env, which is "paper" while the user is still practising — and the test
+    has to work then, because checking the key is the step before going live.
+    Flipping the global env to production for the length of the test (what
+    this used to do) would let every engine's ledger writes see "production"
+    mid-flip. No retries: it is a yes/no question asked once, on a click.
+    """
+    from kalshi_auth import load_env_credentials, sign_headers_with
+    api_key, key = load_env_credentials("production")
+    base = _TRADE_BASES["production"]
+    path = f"{PATH_PREFIX}/portfolio/balance"
+    headers = sign_headers_with(api_key, key, "GET", path)
+    t0 = time.monotonic()
+    try:
+        async with httpx.AsyncClient(base_url=base, timeout=8.0) as c:
+            resp = await c.get(path, headers=headers)
+    except (httpx.TimeoutException, httpx.NetworkError) as e:
+        note_call(_host_of(base), ok=False, ms=(time.monotonic() - t0) * 1000,
+                  error=type(e).__name__)
+        raise
+    note_call(_host_of(base), ok=resp.status_code < 400,
+              ms=(time.monotonic() - t0) * 1000,
+              error="" if resp.status_code < 400 else f"HTTP {resp.status_code}")
+    try:
+        body = resp.json()
+    except Exception:
+        body = resp.text
+    if resp.status_code >= 400:
+        raise KalshiAPIError(resp.status_code, body)
+    if not isinstance(body, dict):
+        raise KalshiAPIError(resp.status_code, {"error": "malformed balance"})
+    shards = _balance_breakdown(body)
+    if shards:
+        total_cents = int(round(sum(shards.values()) * 100))
+    else:
+        try:
+            total_cents = int(body.get("balance") or 0)
+        except (TypeError, ValueError):
+            total_cents = 0
+    return {**body, "total_balance_cents": total_cents,
+            "shard_balances": shards, "sharded": bool(shards)}
+
+
+LOCATION_ATTESTATION_HELP = (
+    "Kalshi needs you to confirm your location before it accepts orders from "
+    "the API. Open the Kalshi app or kalshi.com, verify your location there, "
+    "then send the order again. Nothing was placed.")
+
+
+def rejection_text(err: Exception) -> str:
+    """Kalshi's own words for a rejected request, not the HTTP dump around them.
+
+    A KalshiAPIError stringifies as `HTTP 403: {'error': {'code': ..., 'message':
+    ...}}` — a Python dict repr, which is what the real-key smoke test of 6.4.0
+    put in front of the user. Kalshi's `message` is written for people; use it.
+    Location attestation gets its own sentence: it is an account step on
+    Kalshi's side that no setting in this app can satisfy, and a user who
+    reads "403" goes looking for a broken key instead.
+    """
+    if not isinstance(err, KalshiAPIError):
+        return str(err)
+    body = err.body
+    inner = body.get("error") if isinstance(body, dict) else None
+    code = msg = ""
+    if isinstance(inner, dict):
+        code = str(inner.get("code") or "")
+        msg = str(inner.get("message") or "")
+    elif isinstance(inner, str):
+        msg = inner
+    if "location" in f"{code} {msg}".lower() and "attest" in f"{code} {msg}".lower():
+        return LOCATION_ATTESTATION_HELP
+    msg = msg.strip()
+    if msg:
+        return msg if msg.endswith((".", "!", "?")) else msg + "."
+    return f"HTTP {err.status}" + (f" ({code})" if code else "")
 
 
 def is_user_not_found(err: Exception) -> bool:
@@ -1036,8 +1195,7 @@ async def explain_order_rejection(err: Exception, *, ticker: str = "",
         and an account whose cash all sits on shard 0 cannot open a position
         on shard 2.
       * balance fails the same way -> the credential itself no longer matches
-        any account: a key deleted or rotated on Kalshi, or a key created in
-        the other environment (demo keys do not exist in production).
+        any account: a key deleted or rotated on Kalshi.
 
     Always returns a string; never raises. A diagnosis that can itself throw
     inside an error handler is worse than no diagnosis.
@@ -1068,10 +1226,8 @@ async def explain_order_rejection(err: Exception, *, ticker: str = "",
             return (
                 f"{base} — Kalshi does not recognise this API key's account "
                 f"at all (the balance read fails the same way). The key was "
-                f"most likely deleted or rotated on Kalshi, or it was created "
-                f"in the other environment: demo keys do not exist in "
-                f"production and vice versa. Re-add your keys under API Keys "
-                f"and check the environment switch."
+                f"most likely deleted or rotated on Kalshi. Make a new one on "
+                f"kalshi.com and re-add it under API Keys."
             )
         return (
             f"{base} — could not tell whether the account or the exchange "
@@ -1126,8 +1282,11 @@ _POSITIONS_MAX_PAGES = 25
 
 async def get_positions(
     limit: int = 200, *, settlement_status: str | None = None,
-    paginate: bool = True,
+    paginate: bool = True, pin_env: str | None = None,
 ) -> list[dict]:
+    _check_scope(pin_env)
+    if _routes_to_paper():
+        return await _paper().positions(settlement_status=settlement_status)
     out: list[dict] = []
     cursor: Optional[str] = None
     pages = 0
@@ -1163,6 +1322,8 @@ async def get_positions(
 
 
 async def get_settled_positions(limit: int = 200) -> list[dict]:
+    if _routes_to_paper():
+        return await _paper().positions(settlement_status="settled")
     try:
         data = await _signed_request(
             "GET",
@@ -1181,6 +1342,8 @@ async def get_order(order_id: str, *, pin_env: str | None = None) -> dict:
     needed when managing a position that belongs to the non-active env (the
     cross-env settlement sweep), where signing with the active env 404s the
     other env's order forever."""
+    if _routes_to_paper(pin_env):
+        return await _paper().get_order(order_id)
     return await _signed_request(
         "GET", f"/portfolio/orders/{order_id}", timeout=HOT_TIMEOUT,
         pin_env=pin_env,
@@ -1200,6 +1363,8 @@ async def find_order_by_client_id(
     Pass pin_env=<env the order was placed under> so an env switch mid-lookup
     aborts (env_changed) instead of silently querying the OTHER account —
     a miss there says nothing about whether this order is live."""
+    if _routes_to_paper(pin_env):
+        return await _paper().find_by_client_id(client_order_id)
     params: dict = {"limit": int(limit)}
     if ticker:
         params["ticker"] = ticker
@@ -1211,7 +1376,11 @@ async def find_order_by_client_id(
     return None
 
 
-async def get_fills_for_order(order_id: str, limit: int = 200) -> list[dict]:
+async def get_fills_for_order(order_id: str, limit: int = 200, *,
+                              pin_env: str | None = None) -> list[dict]:
+    _check_scope(pin_env)
+    if _routes_to_paper():
+        return await _paper().fills(order_id=order_id)
     out: list[dict] = []
     cursor: Optional[str] = None
     pages = 0
@@ -1220,7 +1389,8 @@ async def get_fills_for_order(order_id: str, limit: int = 200) -> list[dict]:
         if cursor:
             params["cursor"] = cursor
         try:
-            data = await _signed_request("GET", "/portfolio/fills", params=params)
+            data = await _signed_request("GET", "/portfolio/fills", params=params,
+                                         pin_env=pin_env)
         except KalshiAPIError as e:
             if e.status == 404:
                 return []
@@ -1235,6 +1405,8 @@ async def get_fills_for_order(order_id: str, limit: int = 200) -> list[dict]:
 
 
 async def get_fills_since(after_ts_unix: int, limit: int = 200) -> list[dict]:
+    if _routes_to_paper():
+        return await _paper().fills(min_ts=int(after_ts_unix))
     out: list[dict] = []
     cursor: Optional[str] = None
     pages = 0
@@ -1282,7 +1454,15 @@ def _normalize_orderbook(raw: Any) -> dict:
     return out
 
 
-async def get_orderbook(ticker: str) -> dict:
+async def read_orderbook(ticker: str) -> Optional[dict]:
+    """The order book, or None when NO book could be read at all.
+
+    get_orderbook() answers an unreadable book as an empty one, which its
+    callers (signals, exits) treat as "nothing to trade against" — harmless
+    there. The paper exchange cannot: it compares each read with the depth it
+    last saw, so one failed read standing in as an empty book reset that
+    memory, and the next good read "refilled" the same offer and filled the
+    order twice."""
     # Prefer the real-time WebSocket book when it's live + validated for this
     # market — it's effectively current vs the ~seconds-stale REST snapshot, and
     # is what the 15m stop-loss/TP chase reads. Returns None (→ REST) when the
@@ -1290,15 +1470,25 @@ async def get_orderbook(ticker: str) -> dict:
     wb = kalshi_ws.orderbook(ticker)
     if wb is not None and (wb["yes"] or wb["no"]):
         return wb
-    try:
-        book = _normalize_orderbook(await _signed_request(
-            "GET", f"/markets/{ticker}/orderbook", timeout=HOT_TIMEOUT,
-        ))
-        if book["yes"] or book["no"]:
-            return book
-    except Exception:
-        pass
-    return _normalize_orderbook(await _pub_get(f"{PUBLIC_BASE}/markets/{ticker}/orderbook"))
+    if not _routes_to_paper():
+        try:
+            book = _normalize_orderbook(await _signed_request(
+                "GET", f"/markets/{ticker}/orderbook", timeout=HOT_TIMEOUT,
+            ))
+            if book["yes"] or book["no"]:
+                return book
+        except Exception:
+            pass
+    # The order book is public: a paper session reads it unsigned.
+    raw = await _pub_get(f"{PUBLIC_BASE}/markets/{ticker}/orderbook")
+    if not isinstance(raw, dict):
+        return None
+    return _normalize_orderbook(raw)
+
+
+async def get_orderbook(ticker: str) -> dict:
+    book = await read_orderbook(ticker)
+    return book if book is not None else {"yes": [], "no": []}
 
 
 ORDERS_V2_PATH = "/portfolio/events/orders"
@@ -1322,7 +1512,11 @@ async def place_limit_order(
     count: int,
     price_cents: int,
     client_order_id: Optional[str] = None,
+    pin_env: Optional[str] = None,
 ) -> dict:
+    """`pin_env`: the scope (paper | production) the caller decided and booked
+    this order under. If the app has switched since, the order is refused
+    before it is routed or signed (409 scope_changed — not delivered)."""
     side = side.lower()
     action = action.lower()
     if side not in ("yes", "no"):
@@ -1367,15 +1561,65 @@ async def place_limit_order(
     # lock (the old design held it across the whole call, worst case ~80s).
     async with ENV_LOCK:
         env0 = get_env()
-    return await _signed_request(
-        "POST", ORDERS_V2_PATH, json=body, timeout=HOT_TIMEOUT, pin_env=env0,
-    )
+    if pin_env is not None and pin_env != env0:
+        raise _scope_changed_error(pin_env, env0)
+    if env0 == PAPER:
+        return await _paper().place_order(
+            ticker=ticker, side=side, action=action, count=int(count),
+            price_cents=price_cents, client_order_id=body["client_order_id"],
+        )
+    # Collateral lives per exchange shard: before a live BUY, the rail moves
+    # the shortfall onto this market's shard (shard_rail.py). Here, the one
+    # live order path, so the auto-trader, 15m, scripts, rules, the ticket,
+    # phone orders and agents all get it. Buys only — a sell here closes a
+    # position, and nothing may stand in front of an exit. Never raises.
+    shard_note = None
+    if action != "buy":
+        res = await _signed_request(
+            "POST", ORDERS_V2_PATH, json=body, timeout=HOT_TIMEOUT, pin_env=env0,
+        )
+        return res
+    import shard_rail  # deferred: shard_rail imports this module
+    coid = body["client_order_id"]
+    try:
+        shard_note = await shard_rail.ensure_collateral(
+            ticker=ticker, count=int(count), price_cents=price_cents, env=env0, hold_key=coid)
+        # The rail can take seconds (balance reads, a transfer, waiting for it
+        # to land). A Paper switch in that gap used to reach _signed_request
+        # and come back as env_changed — which callers read as "may have been
+        # delivered", booking an unconfirmed LIVE order that was never signed.
+        # Nothing has been sent yet, so it is a plain scope_changed refusal.
+        async with ENV_LOCK:
+            env1 = get_env()
+        if env1 != env0:
+            raise _scope_changed_error(env0, env1)
+        res = await _signed_request(
+            "POST", ORDERS_V2_PATH, json=body, timeout=HOT_TIMEOUT, pin_env=env0,
+        )
+    finally:
+        shard_rail.mark_sent(coid)
+    if shard_note and isinstance(res, dict):
+        res["krypt_shard_note"] = shard_note
+    return res
 
 
-async def cancel_order(order_id: str, *, pin_env: str | None = None) -> dict:
+async def cancel_order(order_id: str, *, ticker: str | None = None,
+                       pin_env: str | None = None) -> dict:
+    """Cancel a resting order. Pass its `ticker` whenever you have it.
+
+    The v2 cancel is routed per exchange shard and DEFAULTS TO SHARD 0: an
+    order on the crypto shard, cancelled by id alone, comes back 404
+    "not found" while it keeps resting. Orders are placed with
+    exchange_index -1 (auto-route by ticker), so the cancel says the same —
+    -1 plus the market ticker. Found by the real-key test of the shard rail."""
     if pin_env is None:
         async with ENV_LOCK:
             pin_env = get_env()  # wait out any env flip, pin; see place_limit_order
+    if pin_env == PAPER:
+        return await _paper().cancel_order(order_id)
+    tk = (ticker or "").strip().upper()
+    params = {"exchange_index": -1, "market_ticker": tk} if tk else None
     return await _signed_request(
-        "DELETE", f"{ORDERS_V2_PATH}/{order_id}", timeout=HOT_TIMEOUT, pin_env=pin_env,
+        "DELETE", f"{ORDERS_V2_PATH}/{order_id}", params=params,
+        timeout=HOT_TIMEOUT, pin_env=pin_env,
     )

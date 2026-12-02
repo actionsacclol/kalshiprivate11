@@ -163,8 +163,8 @@ def bootstrap_credentials(p: Params):
     # our isolated dir so we never read/write the app's real credential store.
     os.environ["KRYPT_TRADER_USERDATA"] = str(Path(p.userdata).resolve())
     import kalshi_auth  # noqa: E402
-    if p.kalshi_env not in ("production", "demo"):
-        log.error(f"KALSHI_ENV must be production|demo, got {p.kalshi_env}")
+    if p.kalshi_env != "production":
+        log.error(f"KALSHI_ENV must be production, got {p.kalshi_env}")
         sys.exit(2)
     if not p.key_id:
         log.error("KALSHI_KEY_ID is empty")
@@ -382,7 +382,9 @@ class Runner:
         if self.p.cancel_remainder and oid and str(status).lower() in ("resting", "open", "canceled_partially"):
             await asyncio.sleep(0.4)
             try:
-                await kalshi_api.cancel_order(oid)
+                # By id alone the v2 cancel goes to shard 0 and 404s a
+                # remainder resting on another exchange.
+                await kalshi_api.cancel_order(oid, ticker=tk)
                 log.info(f"  cancelled resting remainder {tk} {oid}")
             except Exception as e:
                 log.debug(f"remainder cancel {tk}: {e}")

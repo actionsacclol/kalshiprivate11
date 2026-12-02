@@ -11,8 +11,7 @@ export function AboutPage() {
   const open = (url: string) => () => void window.krypt.app.openExternal(url);
 
   const showFolder = async (): Promise<void> => {
-    const p = await window.krypt.app.getUserDataPath();
-    await window.krypt.app.showItemInFolder(p);
+    await window.krypt.app.openUserDataFolder();
   };
 
   return (
@@ -29,7 +28,7 @@ export function AboutPage() {
                 Free Kalshi auto-trading bot · v{appVersion}
               </div>
               <div className="mt-1 text-xs text-krypt-dim">
-                Backend: {backend.status} · {config?.kalshiEnv?.toUpperCase()} · pid {backend.pid ?? '—'}
+                Backend: {backend.status} · {config?.accountMode === 'live' ? 'LIVE' : 'PAPER'} · pid {backend.pid ?? '—'}
               </div>
               <div className="mt-3 flex flex-wrap gap-2">
                 <button onClick={open(KRYPT_TRADER_PAGE)} className="krypt-btn-default">
@@ -64,14 +63,13 @@ export function AboutPage() {
           <div className="text-sm text-white">Quick links</div>
           <div className="mt-3 flex flex-col gap-1.5 text-sm">
             <LinkRow label="Kalshi public site" onClick={open('https://kalshi.com')} />
-            <LinkRow label="Kalshi demo dashboard" onClick={open('https://demo.kalshi.co')} />
             <LinkRow label="Kalshi API docs" onClick={open('https://trading-api.readme.io')} />
             <LinkRow label="Krypt Tools homepage" onClick={open(KRYPT_TOOLS)} />
           </div>
         </Card>
       </div>
 
-      <Section title="Sign up to Kalshi · $25 free">
+      <Section title="Sign up to Kalshi · $55 free">
         <Card>
           <div className="flex flex-col items-start gap-4 md:flex-row md:items-center">
             <div className="grid h-12 w-12 shrink-0 place-items-center rounded-xl bg-krypt-glow shadow-krypt-soft">
@@ -82,13 +80,13 @@ export function AboutPage() {
                 Don&apos;t have a Kalshi account yet?
               </div>
               <p className="mt-0.5 text-xs text-krypt-muted">
-                Use our referral and Kalshi gives you <span className="text-white">$25 free</span> after
+                Use our referral and Kalshi gives you <span className="text-white">$55 free</span> after
                 your first deposit. It costs you nothing extra — the referral credit goes
-                to the authors or to a community member who donated their referral link.
+                to the authors.
               </p>
             </div>
             <button onClick={() => void openKalshiReferral()} className="krypt-btn-primary">
-              <Gift className="h-4 w-4" /> Claim $25 on Kalshi <ExternalLink className="h-3 w-3" />
+              <Gift className="h-4 w-4" /> Claim $55 on Kalshi <ExternalLink className="h-3 w-3" />
             </button>
           </div>
         </Card>
@@ -135,8 +133,8 @@ export function AboutPage() {
               and API rules (including whether automated/algorithmic trading is
               permitted on your account), for all applicable laws, eligibility, age,
               and taxes in your jurisdiction, and for the security of your API keys and
-              machine. Test on the <span className="text-white">demo</span> environment
-              until you trust your config.
+              machine. Test in <span className="text-white">Paper</span> mode (real prices,
+              imaginary money) until you trust your config.
             </p>
             <p>
               <span className="text-white">Privacy.</span> There is no Krypt server.
@@ -151,8 +149,7 @@ export function AboutPage() {
             <p>
               <span className="text-white">Affiliate &amp; affiliation.</span> Kalshi
               links here are referral links — if you sign up through one, Kalshi may
-              credit both you and the link&apos;s owner: the authors, or a community
-              member whose donated link this install randomly selected. Krypt Trader is
+              credit both you and the link&apos;s owner, the authors. Krypt Trader is
               independent and is{' '}
               <span className="text-white">not affiliated with, endorsed by, or
               sponsored by</span> Kalshi or Discord.

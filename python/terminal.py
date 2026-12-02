@@ -35,6 +35,7 @@ import asyncio
 import logging
 import math
 import re
+import secrets
 import time
 import uuid
 from collections import deque
@@ -346,8 +347,8 @@ def market_row(m: dict, source: str = "kalshi-rest",
 
     Kalshi quotes DOLLAR strings (``yes_bid_dollars: "0.9400"``) and fixed-point
     counts (``volume_fp: "345.67"``). The legacy cent integers (``yes_bid: 94``)
-    are GONE from both production and demo — re-probed 2026-08-25, neither
-    returns them any more — so the legacy reads below are a fallback for old
+    are GONE — re-probed 2026-08-25, production no longer returns them —
+    so the legacy reads below are a fallback for old
     recorded data, not a live path. Reading only the legacy names produced a
     universe of markets with no prices and no volume that still rendered without
     error, which is why every count and price here is read both ways.
@@ -1840,9 +1841,10 @@ async def portfolio(authed: bool) -> dict:
             "totalUnrealizedUsd": None, "totalRealizedUsd": None,
             "cashUsd": None, "env": env, "fetchedAt": _now_iso(),
             "note": (
-                f"No verified Kalshi credentials for the {env} environment. Add "
-                f"a key in API Keys and the terminal will read your real "
-                f"positions — it shows nothing rather than showing zeros."
+                "No verified Kalshi credentials. Add a key in API Keys and the "
+                "terminal will read your real positions — it shows nothing "
+                "rather than showing zeros. Or switch to Paper, which needs no "
+                "key."
             ),
         }
 
@@ -1936,8 +1938,7 @@ async def portfolio(authed: bool) -> dict:
         # say that is why.
         "shardCash": shard_cash,
         # Where the user goes to fix a starved shard. Sent with the data
-        # rather than hardcoded in the renderer so it follows the ACTIVE
-        # environment — pointing a demo user at kalshi.com is a dead end.
+        # rather than hardcoded in the renderer: the renderer names no hosts.
         "shardTransferUrl": kalshi_api.web_exchange_indexes_url(env),
         "env": env,
         "fetchedAt": _now_iso(),
@@ -2022,6 +2023,25 @@ def _fee_usd(price_c: float, contracts: int) -> float:
     return round(_bt.kalshi_fee_per_contract(p, contracts=max(1, contracts)) * contracts, 2)
 
 
+def mode_mismatch(req: dict, scope: str) -> Optional[str]:
+    """Why a ticket must not go out in `scope`, or None.
+
+    The ticket names the account mode it was filled in (`expectMode`:
+    'paper' | 'live'). Paper and Live trade the same tickers at the same
+    prices, so a ticket priced while the app said PAPER and sent after a
+    switch to Live would look identical — and spend real money. Absent means
+    the caller did not say (an older renderer, a rule, a phone order), and
+    the scope in force decides, as before."""
+    want = str((req or {}).get("expectMode") or "").strip().lower()
+    if want not in ("paper", "live"):
+        return None
+    have = "paper" if scope == kalshi_auth.PAPER else "live"
+    if want == have:
+        return None
+    return (f"Not sent: this ticket was filled in on {want.upper()}, but the app "
+            f"is now on {have.upper()}. Check the ticket and send it again.")
+
+
 def preview(
     req: dict, *, cfg: dict, authed: bool, market: Optional[dict],
     book_snapshot: Optional[dict], position: Optional[dict],
@@ -2040,10 +2060,13 @@ def preview(
     blockers: list[str] = []
 
     env = kalshi_auth.get_env()
+    mismatch = mode_mismatch(req, env)
+    if mismatch:
+        blockers.append(mismatch)
     if not authed:
         blockers.append(
-            f"No verified Kalshi credentials for the {env} environment. "
-            f"Add a key in API Keys before trading."
+            "No verified Kalshi credentials. Add a key in API Keys before "
+            "trading live, or switch to Paper, which needs no key."
         )
     if side not in ("yes", "no"):
         blockers.append("Side must be YES or NO.")
@@ -2243,7 +2266,10 @@ def preview(
             logger.debug("terminal: bot-ownership check failed for %s: %s", ticker, e)
 
     if env == "production" and not blockers:
-        warnings.append("PRODUCTION — this spends real money.")
+        warnings.append("LIVE — this spends real money.")
+    elif env == kalshi_auth.PAPER and not blockers:
+        warnings.append("PAPER — real prices, imaginary money. Nothing is sent "
+                        "to Kalshi.")
 
     return {
         "ticker": ticker, "side": side, "action": action,
@@ -2258,7 +2284,8 @@ def preview(
     }
 
 
-async def submit(req: dict, *, cfg: dict, authed: bool) -> dict:
+async def submit(req: dict, *, cfg: dict, authed: bool,
+                 scope: Optional[str] = None) -> dict:
     """Place a manual order, then RECONCILE it against Kalshi's own fills
     ledger before reporting what it cost.
 
@@ -2270,6 +2297,27 @@ async def submit(req: dict, *, cfg: dict, authed: bool) -> dict:
     action = (req.get("action") or "buy").lower()
     count = _count(req.get("count")) or 0
     px = price_cents(req.get("priceCents"))
+    # The scope this order is previewed, capped and booked in. The send is
+    # pinned to it (see place_limit_order) so a Paper<->Live switch during
+    # the reads below cannot carry a paper decision into real money.
+    # A caller that decided this order earlier (a standing rule) passes the
+    # scope it decided in; a hand ticket uses the scope in force now.
+    scope = scope or kalshi_auth.get_env()
+    if scope != kalshi_auth.get_env():
+        return {
+            "ok": False, "orderId": None, "clientOrderId": "", "status": None,
+            "filledContracts": None, "avgFillCents": None, "feesUsd": None,
+            "reconciled": False,
+            "message": ("Not sent: the app switched between Paper and Live after "
+                        "this order was decided."),
+        }
+    mismatch = mode_mismatch(req, scope)
+    if mismatch:
+        return {
+            "ok": False, "orderId": None, "clientOrderId": "", "status": None,
+            "filledContracts": None, "avgFillCents": None, "feesUsd": None,
+            "reconciled": False, "message": mismatch,
+        }
 
     market = None
     book_snapshot = None
@@ -2312,8 +2360,20 @@ async def submit(req: dict, *, cfg: dict, authed: bool) -> dict:
         resp = await kalshi_api.place_limit_order(
             ticker=ticker, side=side, action=action, count=count,
             price_cents=px, client_order_id=client_order_id,
+            # Previewed, capped and warned ("PAPER" / "LIVE") in this scope;
+            # a switch since then refuses rather than spending.
+            pin_env=scope,
         )
     except Exception as e:
+        if kalshi_api.is_scope_changed(e):
+            # Refused before it was routed or signed: not delivered, and the
+            # one case where looking it up would mean looking in the wrong book.
+            return {
+                "ok": False, "message": f"Not sent: {e.body.get('error', {}).get('message')}",
+                "orderId": None, "clientOrderId": client_order_id, "status": None,
+                "filledContracts": None, "avgFillCents": None, "feesUsd": None,
+                "reconciled": False,
+            }
         # The POST may have landed even though the response was lost. Booking
         # this as a plain failure would leave an untracked real-money order.
         #
@@ -2325,7 +2385,8 @@ async def submit(req: dict, *, cfg: dict, authed: bool) -> dict:
         found = None
         lookup_ok = False
         try:
-            found = await kalshi_api.find_order_by_client_id(client_order_id, ticker=ticker)
+            found = await kalshi_api.find_order_by_client_id(
+                client_order_id, ticker=ticker, pin_env=scope)
             lookup_ok = True
         except Exception as le:
             logger.warning(
@@ -2342,7 +2403,7 @@ async def submit(req: dict, *, cfg: dict, authed: bool) -> dict:
                     ticker=ticker, side=side, count=count, price_cents=px,
                     client_order_id=client_order_id, order_id=None,
                     status="unconfirmed", filled=None, avg_cents=None,
-                    fees_usd=None,
+                    fees_usd=None, env=scope,
                     title=(market or {}).get("title") or "",
                     event_ticker=(market or {}).get("eventTicker") or "",
                     category=(market or {}).get("category") or "",
@@ -2370,7 +2431,7 @@ async def submit(req: dict, *, cfg: dict, authed: bool) -> dict:
             # information on their own — `user_not_found: <uuid>` names a
             # member id and nothing the user can act on — so those are
             # explained before being handed back.
-            why = str(e)
+            why = kalshi_api.rejection_text(e)
             if kalshi_api.is_user_not_found(e):
                 try:
                     why = await kalshi_api.explain_order_rejection(
@@ -2398,7 +2459,9 @@ async def submit(req: dict, *, cfg: dict, authed: bool) -> dict:
         # worse price. A number that cannot be reconciled stays None.
         await asyncio.sleep(0.4)
         try:
-            fills = await kalshi_api.get_fills_for_order(order_id)
+            # Read in the scope the order went out in: a switch during the
+            # 0.4s above must not read the other book's fills for this id.
+            fills = await kalshi_api.get_fills_for_order(order_id, pin_env=scope)
             mine = [f for f in fills if str(f.get("order_id") or "") == str(order_id)]
             import trader as _trader   # deferred: trader imports us back
             total_n = 0
@@ -2425,10 +2488,13 @@ async def submit(req: dict, *, cfg: dict, authed: bool) -> dict:
     # adopting the position as an anonymous 'external' one — see the module
     # comment on the manual ledger.
     if action == "buy":
+        # Booked in the scope the order went out in, never the one in force
+        # after the awaits above: a paper fill written as a live row would
+        # count as a real position (and the reverse would hide one).
         record_manual_buy(
             ticker=ticker, side=side, count=count, price_cents=px,
             client_order_id=client_order_id, order_id=order_id, status=status,
-            filled=filled, avg_cents=avg, fees_usd=fees,
+            filled=filled, avg_cents=avg, fees_usd=fees, env=scope,
             title=(market or {}).get("title") or "",
             event_ticker=(market or {}).get("eventTicker") or "",
             category=(market or {}).get("category") or "",
@@ -2436,19 +2502,27 @@ async def submit(req: dict, *, cfg: dict, authed: bool) -> dict:
     else:
         await record_manual_sell(
             ticker=ticker, side=side, count=count, price_cents=px,
-            order_id=order_id, status=status, filled=filled,
+            order_id=order_id, status=status, filled=filled, env=scope,
         )
 
+    paper = scope == kalshi_auth.PAPER
     if reconciled and filled:
-        msg = f"Filled {filled} at {avg:g}c average (Kalshi's ledger, fees ${fees:.2f})."
+        msg = (f"PAPER: filled {filled} at {avg:g}c average against the real book "
+               f"(paper ledger, fees ${fees:.2f})." if paper else
+               f"Filled {filled} at {avg:g}c average (Kalshi's ledger, fees ${fees:.2f}).")
     elif reconciled:
-        msg = f"Order resting at {px:g}c — no fills yet."
+        msg = (f"PAPER: order resting at {px:g}c — it fills only if the real book "
+               f"crosses it." if paper else f"Order resting at {px:g}c — no fills yet.")
     else:
         msg = (
             f"Order accepted ({status or 'unknown status'}), but Kalshi's fills "
             f"ledger could not be read. It is recorded as unreconciled and "
             f"excluded from portfolio figures until it can be."
         )
+    # The shard rail moved collateral for this order (or tried): say so.
+    shard_note = resp.get("krypt_shard_note") if isinstance(resp, dict) else None
+    if shard_note:
+        msg = f"{msg} The app {shard_note}." if shard_note.startswith("moved") else f"{msg} Note: {shard_note}."
 
     _cache.drop(f"book:{ticker}")
     return {
@@ -2459,7 +2533,36 @@ async def submit(req: dict, *, cfg: dict, authed: bool) -> dict:
     }
 
 
-async def cancel(order_id: str, *, authed: bool) -> dict:
+_CANCEL_TICKER_RE = re.compile(r"^[A-Z0-9][A-Z0-9.\-]{1,47}$")
+
+
+async def _order_ticker(oid: str, authed: bool) -> Optional[str]:
+    """The market an order rests on, for routing its cancel to its shard."""
+    # The resting list spans every shard and has both id and ticker.
+    try:
+        for o in (await resting_orders(authed)).get("orders") or []:
+            if str(o.get("orderId") or "") == oid:
+                tk = str(o.get("ticker") or "").strip().upper()
+                if tk:
+                    return tk
+    except Exception as e:
+        logger.info("terminal cancel: could not walk resting orders for %s: %s", oid, e)
+    # The walk fails (a network blip) or misses (past its 1000-order cap):
+    # ask for the one order. A failure here is fine — it is a fallback.
+    try:
+        got = await kalshi_api.get_order(oid)
+        order = (got or {}).get("order") if isinstance(got, dict) else None
+        tk = str((order or got or {}).get("ticker") or "").strip().upper()
+        if tk:
+            return tk
+    except Exception as e:
+        logger.info("terminal cancel: could not read order %s: %s", oid, e)
+    return None
+
+
+async def cancel(order_id: str, *, authed: bool, ticker: Optional[str] = None) -> dict:
+    """Cancel one resting order. `ticker`, when the caller already has it
+    (an agent's cancel-all walks the same list), skips the lookup."""
     oid = (order_id or "").strip()
     if not authed:
         return {
@@ -2474,11 +2577,29 @@ async def cancel(order_id: str, *, authed: bool) -> dict:
             "clientOrderId": "", "status": None, "filledContracts": None,
             "avgFillCents": None, "feesUsd": None, "reconciled": False,
         }
+    # The cancel is routed per exchange shard, so it needs the order's market
+    # (kalshi_api.cancel_order): by id alone it goes to shard 0 and 404s an
+    # order resting anywhere else. The ticket only has the id.
+    tk = str(ticker or "").strip().upper()
+    ticker = tk if _CANCEL_TICKER_RE.match(tk) else None
+    if ticker is None:
+        ticker = await _order_ticker(oid, authed)
+    # Still unknown: send it by id anyway rather than refuse. Shard 0 holds
+    # most markets, so the bare cancel works for most orders, and refusing
+    # would leave an order resting that the user is trying to pull. If it was
+    # on another shard Kalshi answers 404 and the message below says so.
     try:
-        await kalshi_api.cancel_order(oid)
+        await kalshi_api.cancel_order(oid, ticker=ticker)
     except Exception as e:
+        logger.warning("terminal cancel %s refused: %s", oid, e)
+        unrouted = ticker is None and getattr(e, "status", None) == 404
         return {
-            "ok": False, "message": f"Kalshi refused the cancel: {e}",
+            "ok": False,
+            "message": ("Kalshi could not find that order on its main exchange, and the app could "
+                        "not look up which exchange it rests on. It may still be resting — refresh "
+                        "and cancel again, or cancel it on kalshi.com."
+                        if unrouted else
+                        f"Kalshi refused the cancel: {kalshi_api.rejection_text(e)}"),
             "orderId": oid, "clientOrderId": "", "status": None,
             "filledContracts": None, "avgFillCents": None, "feesUsd": None,
             "reconciled": False,
@@ -2535,12 +2656,17 @@ async def cancel(order_id: str, *, authed: bool) -> dict:
 
 def _manual_signal_id(ticker: str, side: str) -> int:
     """bot_positions is UNIQUE(signal_source, signal_id, kalshi_env) — manual
-    rows have no upstream signal, so synthesise a collision-resistant id."""
-    return abs(hash((ticker, side, time.time_ns()))) % 2_000_000_000
+    rows have no upstream signal, so synthesise a collision-resistant id.
+
+    Random, not clock-derived: it used to hash time.time_ns(), which on Windows
+    under Python < 3.13 ticks every 15.6 ms — the Python the installers are
+    frozen with — so two manual buys of one ticker+side inside a tick got the
+    same id and the second hit the UNIQUE constraint."""
+    return secrets.randbelow(2_000_000_000)
 
 
 async def _reconcile_fills(
-    order_id: Optional[str], side: str,
+    order_id: Optional[str], side: str, pin_env: Optional[str] = None,
 ) -> tuple[Optional[int], Optional[float]]:
     """(contracts, average price in cents) for one order, from Kalshi's fills.
 
@@ -2553,7 +2679,9 @@ async def _reconcile_fills(
         return None, None
     try:
         import trader as _trader
-        fills = await kalshi_api.get_fills_for_order(order_id)
+        # pin_env: the scope the order lives in. A switch since then reads as
+        # "unknown" (kalshi_api refuses the read), never as the other book.
+        fills = await kalshi_api.get_fills_for_order(order_id, pin_env=pin_env)
         mine = [f for f in fills if str(f.get("order_id") or "") == str(order_id)]
         total_n = 0
         total_c = 0.0
@@ -2619,6 +2747,7 @@ def record_manual_buy(
     client_order_id: str, order_id: Optional[str], status: str,
     filled: Optional[int], avg_cents: Optional[float], fees_usd: Optional[float],
     title: str = "", event_ticker: str = "", category: str = "",
+    env: Optional[str] = None,
 ) -> Optional[int]:
     """Book a hand-placed BUY. Returns the position row id.
 
@@ -2629,7 +2758,9 @@ def record_manual_buy(
     and would double-count the exposure.
     """
     import db
-    env = kalshi_auth.get_env()
+    # `env`: the scope the order was sent in (terminal.submit passes it). The
+    # one in force NOW can differ after the submit's awaits.
+    env = env or kalshi_auth.get_env()
     try:
         with db.get_db() as conn:
             existing = db.find_open_manual_position(conn, ticker, side, env)
@@ -2737,6 +2868,7 @@ def record_manual_buy(
 async def record_manual_sell(
     *, ticker: str, side: str, count: int, price_cents: float,
     order_id: Optional[str], status: str, filled: Optional[int],
+    env: Optional[str] = None,
 ) -> None:
     """Book a hand-placed SELL against the position it reduces — including the
     money.
@@ -2762,7 +2894,7 @@ async def record_manual_sell(
     earned.
     """
     import db
-    env = kalshi_auth.get_env()
+    env = env or kalshi_auth.get_env()   # the scope the sell went out in
     try:
         with db.get_db() as conn:
             row = db.find_open_manual_position(conn, ticker, side, env)
@@ -2779,7 +2911,7 @@ async def record_manual_sell(
         entry_fees = _num(row["fees_usd"]) or 0.0
 
         # What the sale actually got, from the venue's ledger.
-        sold, avg_exit_cents = await _reconcile_fills(order_id, side)
+        sold, avg_exit_cents = await _reconcile_fills(order_id, side, pin_env=env)
         if sold is None:
             sold = _count(filled)
 
@@ -3450,7 +3582,7 @@ async def evaluate_rules(cfg: dict, *, authed: bool, on_event=None) -> list[dict
         res = await submit({
             "ticker": ticker, "side": side, "action": "sell",
             "count": want, "priceCents": limit,
-        }, cfg=cfg, authed=True)
+        }, cfg=cfg, authed=True, scope=env)   # the rule's own book, never the other
 
         with db.get_db() as conn:
             if res.get("ok"):
@@ -3700,18 +3832,12 @@ HOSTS: list[dict] = [
     {
         "host": "api.elections.kalshi.com",
         "purpose": "Kalshi's production API — market data, and your account "
-                   "when the production environment is selected.",
+                   "in Live mode. In Paper mode only the unauthenticated "
+                   "market reads are made.",
         "when": "constantly while the Terminal or the bot is open",
-        "sends": "your API key signature on account calls; market reads are "
+        "sends": "your API key signature on account calls (Live mode only, "
+                 "plus the key test you click); market reads are "
                  "unauthenticated",
-        "required": True,
-        "optional_off": None,
-    },
-    {
-        "host": "demo-api.kalshi.co",
-        "purpose": "Kalshi's demo (paper) API — the same thing for play money.",
-        "when": "while the demo environment is selected",
-        "sends": "your demo API key signature",
         "required": True,
         "optional_off": None,
     },
@@ -3720,16 +3846,9 @@ HOSTS: list[dict] = [
         "purpose": "Kalshi's production websocket — live quotes, order book "
                    "and fills. This is the feed the Terminal's own "
                    "microstructure view is built from.",
-        "when": "one persistent connection while the backend runs",
+        "when": "one persistent connection while the backend runs in Live "
+                "mode (never in Paper: its handshake is signed)",
         "sends": "your API key signature on the handshake",
-        "required": True,
-        "optional_off": "KRYPT_KALSHI_WS=0",
-    },
-    {
-        "host": "external-api-ws.demo.kalshi.co",
-        "purpose": "The same websocket for the demo environment.",
-        "when": "one persistent connection while the backend runs on demo",
-        "sends": "your demo API key signature on the handshake",
         "required": True,
         "optional_off": "KRYPT_KALSHI_WS=0",
     },
@@ -3739,14 +3858,6 @@ HOSTS: list[dict] = [
                    "volume farmer.",
         "when": "only while the perps farmer is switched on",
         "sends": "your API key signature on the handshake",
-        "required": False,
-        "optional_off": "turn off Perpetuals",
-    },
-    {
-        "host": "external-api-margin-ws.demo.kalshi.co",
-        "purpose": "The perpetual-futures websocket on demo.",
-        "when": "only while the perps farmer is switched on, on demo",
-        "sends": "your demo API key signature on the handshake",
         "required": False,
         "optional_off": "turn off Perpetuals",
     },
@@ -3864,14 +3975,83 @@ HOSTS: list[dict] = [
         "required": False,
         "optional_off": "stay off the Perpetuals page and leave the farmer off",
     },
+    # —— AI providers. Only the ONE selected in Settings → AI analysis is
+    # contacted, and only on a click (Analyse, Test connection) or by
+    # Autopilot when the user has switched it on. Each entry says what leaves
+    # the machine, because "AI" is otherwise a black box on a privacy page.
     {
-        "host": "external-api.demo.kalshi.co",
-        "purpose": "The perpetual-futures REST API on demo.",
-        "when": "while the Perpetuals page is open on demo, and while the "
-                "farmer runs",
-        "sends": "your demo API key signature",
+        "host": "api.anthropic.com",
+        "purpose": "Anthropic's API, when Claude is your AI provider: market "
+                   "analysis, Autopilot, and the free model listing behind "
+                   "Test connection.",
+        "when": "only when you press Analyse or Test connection, or while "
+                "Autopilot is on, with Anthropic selected",
+        "sends": "your Anthropic API key, and the market data shown on the "
+                 "page you analysed (prices, rules, your position in it). "
+                 "Autopilot also sends the results of the tools it calls.",
         "required": False,
-        "optional_off": "stay off the Perpetuals page and leave the farmer off",
+        "optional_off": "pick another AI provider, or do not use AI analysis",
+    },
+    {
+        "host": "api.openai.com",
+        "purpose": "OpenAI's API, when OpenAI is your AI provider: market "
+                   "analysis, Autopilot, and the free model listing behind "
+                   "Test connection.",
+        "when": "only when you press Analyse or Test connection, or while "
+                "Autopilot is on, with OpenAI selected",
+        "sends": "your OpenAI API key, and the market data shown on the page "
+                 "you analysed. Autopilot also sends its tool results.",
+        "required": False,
+        "optional_off": "pick another AI provider, or do not use AI analysis",
+    },
+    {
+        "host": "openrouter.ai",
+        "purpose": "OpenRouter, when it is your AI provider: one key routed to "
+                   "the model you picked, which OpenRouter forwards to that "
+                   "model's own company. Also the public model list.",
+        "when": "only when you press Analyse or Test connection, or while "
+                "Autopilot is on, with OpenRouter selected",
+        "sends": "your OpenRouter key, and the market data you analysed — "
+                 "which OpenRouter passes on to the model's provider. No app "
+                 "name or referrer header is sent.",
+        "required": False,
+        "optional_off": "pick another AI provider, or do not use AI analysis",
+    },
+    {
+        "host": "generativelanguage.googleapis.com",
+        "purpose": "Google's Gemini API, when Gemini is your AI provider: "
+                   "market analysis (optionally grounded with Google Search), "
+                   "Autopilot, and the free model listing.",
+        "when": "only when you press Analyse or Test connection, or while "
+                "Autopilot is on, with Gemini selected",
+        "sends": "your Gemini API key (in a header, never the URL), and the "
+                 "market data you analysed. On Google's free tier, Google may "
+                 "use what you send to improve its products.",
+        "required": False,
+        "optional_off": "pick another AI provider, or do not use AI analysis",
+    },
+    {
+        "host": "127.0.0.1:11434",
+        "purpose": "Ollama, on this machine, when it is your AI provider. The "
+                   "model runs locally; nothing goes over the internet.",
+        "when": "only when you press Analyse or Test connection, or while "
+                "Autopilot is on, with Ollama selected",
+        "sends": "the market data you analysed — to a program on this "
+                 "machine, not to anyone else. No key.",
+        "required": False,
+        "optional_off": "pick another AI provider, or do not use AI analysis",
+    },
+    {
+        "host": "127.0.0.1:1234",
+        "purpose": "LM Studio's local server, on this machine, when it is your "
+                   "AI provider. The model runs locally; nothing goes over the "
+                   "internet.",
+        "when": "only when you press Analyse or Test connection, or while "
+                "Autopilot is on, with LM Studio selected",
+        "sends": "the market data you analysed — to a program on this "
+                 "machine, not to anyone else. No key.",
+        "required": False,
+        "optional_off": "pick another AI provider, or do not use AI analysis",
     },
 ]
 
@@ -3961,11 +4141,30 @@ async def market_detail(ticker: str, *, authed: bool) -> dict:
             errors.append({"panel": panel, "message": str(e)})
             return None
 
-    raw_market, book_snapshot = await asyncio.gather(
-        _safe("market", _public_gate.run(kalshi_api.fetch_market, ticker)),
+    async def _market_checked(t: str):
+        # None (a failure, for the gate's park logic) only when we could not
+        # ask; a market Kalshi says is missing is an answer, not a failure.
+        m, status = await kalshi_api.fetch_market_checked(t)
+        if status == "unreachable":
+            return None
+        if m:
+            kalshi_api._note_shard(m)
+        return (m, status)
+
+    checked, book_snapshot = await asyncio.gather(
+        _safe("market", _public_gate.run(_market_checked, ticker)),
         _safe("book", book(ticker)),
     )
-    if not raw_market:
+    if checked is None:
+        # The real-key smoke test hit this right after a burst of searches:
+        # the gate was parked, and the page said a live market did not exist.
+        why = next((e["message"] for e in errors if e["panel"] == "market"), None)
+        raise RuntimeError(why or (
+            f"Could not reach Kalshi to load {ticker} just now (network, or "
+            f"Kalshi's rate limit). The ticker may be fine — try again in a "
+            f"moment."))
+    raw_market, found = checked
+    if found != "found" or not raw_market:
         raise RuntimeError(
             f"Kalshi has no market called {ticker}. Check the ticker — the "
             f"terminal will not invent a page for a market that does not exist."

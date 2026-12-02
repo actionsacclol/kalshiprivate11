@@ -526,12 +526,12 @@ def test_second_leg_never_placed_against_unfilled_first_leg(fresh_db, env_prod, 
     _seed_hist(a["ticker"], yes=[33.0] * 24, no=[50.0] * 24)  # up "dipped" 4c
     _stub_snapshot(monkeypatch, [a])
 
-    async def _order(_kid):  # entry poll: still resting, zero fills
+    async def _order(_kid, **_kw):  # entry poll: still resting, zero fills
         return {"order": {"fill_count_fp": "0", "remaining_count_fp": "5",
                           "status": "resting"}}
     monkeypatch.setattr(kalshi_api, "get_order", _order)
 
-    async def _cancel(_kid):
+    async def _cancel(_kid, **_kw):
         return {"ok": True}
     monkeypatch.setattr(kalshi_api, "cancel_order", _cancel)
     calls = _capture_orders(monkeypatch)
@@ -560,14 +560,14 @@ def test_pair_entry_ttl_cancels_stale_marketable_order(fresh_db, env_prod, cfg, 
 
     canceled = []
 
-    async def _cancel(kid):
+    async def _cancel(kid, **_kw):
         canceled.append(kid)
     monkeypatch.setattr(kalshi_api, "cancel_order", _cancel)
 
     # The cancel landed, so Kalshi reports the order canceled. A read still
     # saying "resting" would mean it did NOT land, and booking that as canceled
     # is how a live order rides into settlement with no row behind it.
-    async def _order(_kid):
+    async def _order(_kid, **_kw):
         return {"order": {"fill_count_fp": "0", "remaining_count_fp": "5",
                           "status": "canceled"}}
     monkeypatch.setattr(kalshi_api, "get_order", _order)

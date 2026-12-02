@@ -21,7 +21,7 @@ import terminal
 def conn(tmp_path, monkeypatch):
     path = tmp_path / "t.sqlite"
     monkeypatch.setattr(db, "db_path", lambda: path)
-    monkeypatch.setattr(kalshi_auth, "get_env", lambda: "demo")
+    monkeypatch.setattr(kalshi_auth, "get_env", lambda: "paper")
     c = sqlite3.connect(path)
     c.row_factory = sqlite3.Row
     c.executescript(db.SCHEMA)
@@ -205,7 +205,7 @@ def test_a_triggered_stop_sells_through_the_bid_so_it_actually_fills(conn, monke
 
     seen: list = []
 
-    async def fake_submit(req, *, cfg, authed):
+    async def fake_submit(req, *, cfg, authed, scope=None):
         seen.append(req)
         return {"ok": True, "message": "Filled 12 at 35c", "orderId": "ord-1"}
     monkeypatch.setattr(terminal, "submit", fake_submit)
@@ -237,7 +237,7 @@ def test_a_stop_never_sells_more_than_is_actually_held(conn, monkeypatch):
 
     seen: list = []
 
-    async def fake_submit(req, *, cfg, authed):
+    async def fake_submit(req, *, cfg, authed, scope=None):
         seen.append(req)
         return {"ok": True, "message": "ok", "orderId": "o"}
     monkeypatch.setattr(terminal, "submit", fake_submit)
@@ -294,7 +294,7 @@ def test_a_refused_exit_stays_armed_because_nothing_was_sent(conn, monkeypatch):
         return {"positions": [{"ticker": "KXA-1", "side": "yes", "contracts": 3}]}
     monkeypatch.setattr(terminal, "portfolio", fake_portfolio)
 
-    async def fake_submit(req, *, cfg, authed):
+    async def fake_submit(req, *, cfg, authed, scope=None):
         return {"ok": False, "message": "Kalshi rejected the order: closed"}
     monkeypatch.setattr(terminal, "submit", fake_submit)
 
@@ -324,7 +324,7 @@ def test_an_unconfirmed_exit_stops_and_asks_for_a_human(conn, monkeypatch):
         return {"positions": [{"ticker": "KXA-1", "side": "yes", "contracts": 3}]}
     monkeypatch.setattr(terminal, "portfolio", fake_portfolio)
 
-    async def fake_submit(req, *, cfg, authed):
+    async def fake_submit(req, *, cfg, authed, scope=None):
         return {"ok": False, "status": "unconfirmed",
                 "message": "sent but Kalshi's reply was lost"}
     monkeypatch.setattr(terminal, "submit", fake_submit)

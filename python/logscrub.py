@@ -11,8 +11,9 @@ Two independent passes, because each catches what the other misses:
   * **By value.** The literal secrets currently loaded are redacted wherever
     they appear, whatever the surrounding text. This is exact and catches a
     token logged by a library we do not control.
-  * **By shape.** Discord and Telegram token patterns, PEM private-key blocks
-    and bearer headers are redacted even when the value is one we have never
+  * **By shape.** Discord and Telegram token patterns, AI provider keys with a
+    known prefix (sk-..., AIza...), PEM private-key blocks and bearer headers
+    are redacted even when the value is one we have never
     seen — a token the user pasted into the wrong box, or a second account's.
 
 Deliberately NOT scrubbed: bare UUIDs. Kalshi order ids are UUIDs and they are
@@ -56,9 +57,17 @@ _TG_URL = re.compile(r"(api\.telegram\.org/bot)[^/\s]+")
 _DISCORD_WEBHOOK_URL = re.compile(
     r"(discord(?:app)?\.com/api/webhooks/\d+/)[A-Za-z0-9_\-]+")
 
+# AI provider keys that have a recognisable prefix. The stored keys are also
+# redacted by VALUE; these catch the ones never stored -- a key pasted into the
+# wrong box, a second account's, or one echoed back inside a provider's error
+# text. `sk-` covers OpenRouter (sk-or-v1-...), Anthropic (sk-ant-...) and
+# OpenAI (sk-proj-... / sk-...); Google API keys are AIza + 35 characters.
+_SK_KEY = re.compile(r"\bsk-[A-Za-z0-9][A-Za-z0-9_\-]{19,}")
+_GOOGLE_KEY = re.compile(r"\bAIza[0-9A-Za-z_\-]{35}(?![0-9A-Za-z_\-])")
+
 # Order matters: the header rule consumes the rest of the line, so the
 # specific token shapes get their chance at a longer match first.
-_SHAPES = (_PEM, _DISCORD, _TELEGRAM, _SCHEME_TOKEN, _AUTH_HEADER)
+_SHAPES = (_PEM, _DISCORD, _TELEGRAM, _SK_KEY, _GOOGLE_KEY, _SCHEME_TOKEN, _AUTH_HEADER)
 
 # Literal values to redact. Refreshed when a secret is saved or cleared.
 _values: list[str] = []
@@ -81,16 +90,32 @@ def refresh_known_secrets() -> None:
         # The AI provider keys belong here for the same reason the bot tokens
         # do: shape rules alone would not catch them, and an API key that
         # reaches backend.log is one the user has to go and rotate.
-        for name in ("discord_bot_token", "telegram_bot_token",
-                     "ai_anthropic_key", "ai_openai_key"):
+        # mcp_token is the bearer an AI agent presents to the loopback MCP
+        # server; whoever holds it can trade within the agent's rails.
+        names = ["discord_bot_token", "telegram_bot_token",
+                 "ai_anthropic_key", "ai_openai_key",
+                 "ai_openrouter_key", "ai_gemini_key", "mcp_token"]
+        # Every named agent has its own token (mcp_token_<id>). Listed from
+        # the store rather than from config: the scrubber must cover a token
+        # whatever config says, including one whose agent was just deleted
+        # and whose file is still on disk for a moment.
+        try:
+            names += [n for n in kalshi_auth.list_secret_names("mcp_token_")
+                      if n not in names]
+        except Exception:
+            pass
+        for name in names:
             v = kalshi_auth.read_secret(name)
             if v:
                 found.append(v)
         # The Kalshi API key for whichever env is loaded. Read through the
         # module's own loader so the DPAPI/plaintext handling stays in one
         # place; a failure here is not fatal, the shape rules still apply.
+        # Not _load_api_key: that refuses in Paper (nothing is signed there),
+        # and an unregistered key id would then reach the log unredacted
+        # exactly when the first key test runs — which is now in Paper.
         try:
-            key = kalshi_auth._load_api_key()
+            key = kalshi_auth.saved_api_key_id()
             if key:
                 found.append(key)
         except Exception:
@@ -99,6 +124,31 @@ def refresh_known_secrets() -> None:
     except Exception:
         # Never let scrubber maintenance break logging itself.
         pass
+
+
+def looks_secret(text: str) -> bool:
+    """True when `text` carries any part of a known secret, in ANY case, or a
+    secret's shape.
+
+    scrub() matches known values literally, which is right for a log line we
+    wrote ourselves. It is not enough for a string an AI agent chose: the MCP
+    tool-call stream shows a ticker it passed, and the tool upper-cases
+    tickers — so an agent that echoed its own bearer token as a "ticker" would
+    hand scrub() `KT_ABC…`, which matches nothing. This folds case, and also
+    catches a FRAGMENT (12+ chars) of a known value, because a display field
+    gets clipped and a clipped token is still most of a token."""
+    if not text:
+        return False
+    if scrub(text) != text:
+        return True
+    low = text.lower()
+    for v in _values:
+        vl = v.lower()
+        if vl in low:
+            return True
+        if len(low) >= 12 and low in vl:
+            return True
+    return False
 
 
 def scrub(text: str) -> str:

@@ -1,7 +1,17 @@
 
 import type { TerminalApi } from './market';
+import type { McpAgent } from './agents';
 
-export type KalshiEnv = 'demo' | 'production';
+/** The app-wide account mode, and the master switch over every engine.
+ *  'paper' = Kalshi production's real prices, imaginary money: no engine,
+ *  agent, rule or phone order can send a real order. 'live' = the user's real
+ *  Kalshi account; each engine's own live switch can only narrow it. */
+export type AccountMode = 'paper' | 'live';
+
+/** The ledger scope a stored row belongs to (`kalshi_env` in the database).
+ *  'paper' and 'production' (Live) never mix in any view, cap or ownership
+ *  rule. 'demo' is Kalshi's retired demo exchange: history only. */
+export type BookEnv = 'paper' | 'production' | 'demo';
 
 export type OrderStyle = 'limit_cross' | 'limit_mid' | 'market';
 
@@ -24,7 +34,17 @@ export interface RuleCondition {
 
 
 export interface TraderConfig {
-  kalshiEnv: KalshiEnv;
+  /** Paper | Live. A personal key: never exported in, or applied from, a
+   *  profile, and no AI agent can write it. */
+  accountMode: AccountMode;
+  /** The paper account's starting balance; Reset puts the book back on it. */
+  paperBankrollUsd: number;
+  /** Live: before a buy, move the shortfall onto the exchange shard the market
+   *  trades on (python/shard_rail.py). On unless switched off. Personal, and
+   *  no AI agent can write it or its cap. */
+  shardAutoMove?: boolean;
+  /** Daily cap on automatic + agent shard moves, USD. */
+  shardAutoMoveMaxUsdDay?: number;
   enableTrading: boolean;
   autoUpgradeApiLevel?: boolean;   // auto-request Kalshi's Advanced API usage level (3x order throughput) once eligible
 
@@ -48,10 +68,6 @@ export interface TraderConfig {
   allowedWhaleCategories: string[] | null;
   allowedMomentumCategories: string[] | null;
   contrarianOnly: boolean;
-
-  /** "Secret Strategy" gambling mode: ignore all gates, trade each fresh signal at gamblingTradeProbability. */
-  gamblingMode: boolean;
-  gamblingTradeProbability: number;
 
   sizingMode: 'percent' | 'fixed';
   fixedTradeUsd: number;
@@ -154,6 +170,7 @@ export interface TraderConfig {
   perpsFarmMaxInventoryContracts?: number;
   perpsFarmDailyLossUsd?: number;
   perpsFarmDailyVolumeUsd?: number;        // 0 = no daily volume target
+  perpsFarmLifetimeVolumeUsd?: number;     // stop for good at this ALL-TIME volume (the one-time reward); 0 = off
   perpsFarmMaxCostBps?: number;
   perpsFarmMaxFeeBps?: number;             // pre-trade gate: only farm while the charged maker fee ≤ this (0 = off)
   crypto15mIndicatorDetect?: boolean;            // compute underlying MACD/RSI (rule fields, detection-only)
@@ -198,12 +215,55 @@ export interface TraderConfig {
    *  it lives in the backend's encrypted credential store, because this
    *  object is written to settings.json, which profile export and the
    *  version-change backup both copy in the clear. */
-  aiProvider?: 'anthropic' | 'openai';
+  aiProvider?: 'anthropic' | 'openai' | 'openrouter' | 'gemini' | 'ollama' | 'lmstudio';
   aiModel?: string;
   /** Off by default. It costs more per analysis and it sends the market
    *  question to the provider's search — a decision the user makes, not
    *  one they discover on a bill. */
   aiWebSearch?: boolean;
+
+  /** AI agents over MCP. Off until switched on; once on the trade mode starts
+   *  at PAPER (real books, imaginary money). Live is a separate deliberate
+   *  choice. The bearer token is in the backend's encrypted store, not here.
+   *  The caps below are the agent's own and stack on the terminal caps. */
+  mcpEnabled?: boolean;
+  mcpPort?: number;
+  mcpTradeMode?: 'off' | 'paper' | 'live';
+  mcpMaxOrderUsd?: number;
+  mcpDailySpendUsd?: number;
+  mcpMaxPositions?: number;
+  /** Net of Kalshi's fee, per contract. */
+  mcpMinEdgeCents?: number;
+  /** Realised today + open losses at which agent buys stop for the UTC day. */
+  mcpDailyLossUsd?: number;
+  /** Live agent orders wait for the user's approval. On by default. */
+  mcpLiveApproval?: boolean;
+  /** The plain HTTP API (/api/v1) on the same loopback listener and token.
+   *  Off by default; every call runs through the MCP dispatcher's rails. */
+  mcpHttpEnabled?: boolean;
+  /** Autopilot: an agent run on a timer with the AI analysis key. Off by
+   *  default; the only AI call that happens without a click. */
+  autopilotEnabled?: boolean;
+  autopilotIntervalMin?: number;
+  autopilotMaxRunsPerDay?: number;
+  autopilotDailyTokenBudget?: number;
+  autopilotMaxSteps?: number;
+  autopilotMission?: string;
+  /** Which named agent Autopilot runs as (its guide and rules apply). */
+  autopilotAgentId?: string;
+  /** The user's own AI traders (shared/agents.ts): a guide, rules that only
+   *  narrow the caps above, a paper/live mode under mcpTradeMode, and a
+   *  token of their own in the backend's encrypted store — never here. The
+   *  built-in Default agent holds the original token. Personal: never in a
+   *  profile; protected: no agent can write it. */
+  mcpAgents?: McpAgent[];
+  /** What else an agent may do — each the user's switch, each off by
+   *  default. No agent can change these (mcp_* keys are protected). */
+  mcpAllowResearch?: boolean;
+  mcpAllowScripts?: boolean;
+  mcpAllowScriptRun?: boolean;
+  mcpAllowConfig?: boolean;
+  mcpAllowLiveSwitches?: boolean;
 
   terminalMaxContracts?: number;
   terminalMaxNotionalUsd?: number;
@@ -215,23 +275,51 @@ export interface TraderConfig {
 }
 
 export interface CredentialsState {
-  env?: 'demo' | 'production';
+  env?: 'production';
   hasApiKey: boolean;
   hasRsaKey: boolean;
   apiKeyPreview: string;
   fingerprint: string;
+  /** Which kind of private key is saved. Kalshi creates Ed25519 by default. */
+  keyType?: 'rsa' | 'ed25519' | null;
 }
 
+/** Why a credential test failed, as something to act on (python/kalshi_key_check.py). */
+export interface CredentialDiagnosis {
+  code:
+    | 'key_not_found' | 'bad_key_id' | 'bad_signature' | 'clock_skew'
+    | 'forbidden' | 'rate_limited' | 'kalshi_down' | 'bad_key_file' | 'network'
+    | 'no_credentials' | 'unknown';
+  title: string;
+  fix: string;
+}
+
+export interface CredentialsTestResult extends ActionResult<{ env: 'production'; balanceUsd: number }> {
+  diagnosis?: CredentialDiagnosis;
+}
+
+/** The one Kalshi key slot (production). `current` is the ledger scope the
+ *  backend is trading in right now. */
 export interface CredentialsStatusAll {
-  current: 'demo' | 'production';
-  demo: CredentialsState;
+  current: 'paper' | 'production';
   production: CredentialsState;
 }
 
 export interface CredentialsInput {
   apiKey: string;
   rsaPem: string;
-  env?: 'demo' | 'production';
+}
+
+/** The paper account at a glance (backend `paperStatus`, local only). */
+export interface PaperStatus {
+  accountMode: AccountMode;
+  /** The starting balance in effect for the current paper book. */
+  bankrollUsd: number;
+  /** The setting: what the next Reset starts from. */
+  nextBankrollUsd?: number;
+  cashUsd: number;
+  restingOrders: number;
+  hasKalshiKey: boolean;
 }
 
 
@@ -264,6 +352,13 @@ export interface AppState {
    *  than TraderConfig because it is a workspace, not a strategy — a profile
    *  must never carry (or overwrite) someone's watchlist. */
   terminalWatchlist: string[];
+  /** The "still running in the tray" notice has been shown once. Closing the
+   *  window only hides it, and the first time that happens the user is told
+   *  so — after that, never again. */
+  trayHintShown?: boolean;
+  /** The onboarding revision this user has been through (shared/onboarding.ts).
+   *  Lower than ONBOARDING_REVISION → it opens once more on launch. */
+  onboardingSeen?: number;
 }
 
 
@@ -289,8 +384,15 @@ export interface AccountSnapshot {
   totalUsd: number;
   apiTier?: string | null;   // Kalshi API usage tier (basic|advanced|expert|…); advanced = 3x order throughput
   balanceSyncing?: boolean;  // an order just filled or settled — ledgers catching up; totals may transiently dip
+  /** false = no successful balance read behind these numbers (no key in
+   *  Live, auth failed, still starting). The renderer shows a dash and
+   *  computes no P&L from them. Absent on older backends: the renderer then
+   *  decides from auth state. */
+  balanceKnown?: boolean;
   startBankrollUsd: number;
-  bankrollSource?: 'user' | 'auto' | 'live';
+  bankrollSource?: 'user' | 'auto' | 'live' | 'paper';
+  /** Which book these numbers are. */
+  accountMode?: AccountMode;
   roiPct: number;
   realizedPnlUsd: number;
   todayPnlUsd?: number;
@@ -309,7 +411,8 @@ export interface AccountSnapshot {
   openCount: number;
   resolvedCount: number;
   totalOpened: number;
-  byEnv: { demo: AccountByEnv; production: AccountByEnv };
+  /** Per ledger scope. `demo` is Kalshi's retired demo exchange (history). */
+  byEnv: { paper: AccountByEnv; production: AccountByEnv; demo?: AccountByEnv };
   sessionPnlUsd?: number;
   sessionRoiPct?: number;
   sessionBaselineUsd?: number;
@@ -324,13 +427,14 @@ export interface AccountSnapshot {
    *  never `{}` standing in for "every shard is empty", so a consumer must
    *  render nothing rather than $0.00 on a null. */
   shardCash?: Record<string, { name: string; cashUsd: number }> | null;
-  /** Kalshi's own move-collateral page, following the ACTIVE environment. */
+  /** Kalshi's own move-collateral page (sent by the backend: the renderer
+   *  names no hosts). */
   shardTransferUrl?: string;
 }
 
 export interface BotRun {
   id: number;
-  kalshiEnv: KalshiEnv;
+  kalshiEnv: BookEnv;
   startedAt: string;
   endedAt: string | null;
   startCashUsd: number;
@@ -395,7 +499,8 @@ export interface BotPosition {
     | 'error'
     | 'dry_run';
   confidence: number;
-  edgePts: number;
+  /** null for rows no signal produced (manual, imported): no edge was claimed. */
+  edgePts: number | null;
   signalPriceCents: number;
   resolved: boolean;
   outcomeCorrect: number | null;
@@ -406,7 +511,7 @@ export interface BotPosition {
   /** Unrealized mark-to-market P&L for an open filled position; null when resolved/unmarked. */
   livePnlUsd: number | null;
   balanceBeforeUsd: number | null;
-  kalshiEnv: KalshiEnv;
+  kalshiEnv: BookEnv;
   createdAt: string;
   lastUpdated: string;
   resolvedAt: string | null;
@@ -453,26 +558,6 @@ export interface ActionResult<T = void> {
   ok: boolean;
   message?: string;
   data?: T;
-}
-
-
-export interface StrategyPreset {
-  id: string;
-  name: string;
-  tagline: string;
-  description: string;
-  riskLabel: 'safe' | 'balanced' | 'aggressive' | 'experimental';
-  badge?: 'recommended' | 'new' | 'soon' | null;
-  comingSoon?: boolean;
-  /** Hidden "Secret Strategy" — shown via the rainbow button, not the ranked grid. */
-  secret?: boolean;
-  backtest?: {
-    netCents: number;
-    t: number;
-    n: number;
-    approx?: boolean;
-  } | null;
-  config: TraderConfig;
 }
 
 
@@ -577,7 +662,7 @@ export interface Crypto15mPosition {
   resolved: boolean;
   dryRun: boolean;
   closeTime: string;
-  kalshiEnv: KalshiEnv;
+  kalshiEnv: BookEnv;
   createdAt: string;
   resolvedAt: string | null;
   error: string | null;
@@ -674,6 +759,10 @@ export interface Crypto15mRunnerStatus {
   mode: Crypto15mRunnerMode;
   enabled: boolean;
   coins: string[];
+  /** Its next entry would be a REAL order: enabled, mode live, AND the 15m
+   *  master "Real orders (LIVE)" switch armed on a connected production
+   *  account. A live runner with the master off is waiting, not live. */
+  realOrders?: boolean;
   n: number;
   wins: number;
   losses: number;
@@ -804,6 +893,11 @@ export interface PerpsFarmerStatus {
   halted: boolean;
   haltReason: string;
   lastError: string;
+  /** All-time farm volume in this account scope; null when it couldn't be read (a dash, never $0). */
+  lifetimeVolumeUsd?: number | null;
+  /** Stop-for-good target (the one-time reward); 0 = off. */
+  lifetimeTargetUsd?: number;
+  rewardReached?: boolean;
   symbol: string;
   makerFeeBps: number | null;      // measured from real fills; null = not yet measured (assumes Tier-0)
   maxFeeBps: number;               // user's fee cap; 0 = gate off
@@ -816,6 +910,83 @@ export interface PerpsFarmerStatus {
   };
   maintenanceWindow: boolean;
 }
+
+/** One row of the Perps market browser (kalshi_perps_api.shape_market).
+ *  Prices are dollars PER CONTRACT; every one is null unless Kalshi quoted it
+ *  (Kalshi sends 0.0000 for "no price" — invariant 1). */
+export interface PerpsMarketRow {
+  ticker: string;
+  title: string;
+  assetClass: string;                 // Crypto | Equities | Metals | Indices | Energy | FX
+  status: string | null;
+  active: boolean;                    // listed active and not halted
+  sessionOpen: boolean | null;        // trading-hours markets; null = no schedule given
+  last: number | null;
+  bid: number | null;
+  ask: number | null;
+  mid: number | null;
+  indexPrice: number | null;          // reference (index) price, per contract
+  indexAtMs: number | null;
+  indexPerUnit: number | null;        // index / contract size ("BTC $59,612")
+  markPrice: number | null;           // settlement mark
+  markAtMs: number | null;
+  liquidationMark: number | null;
+  basisBps: number | null;            // (mid - index) / index, computed from Kalshi's own quotes
+  contractSize: number | null;
+  tickSize: number | null;
+  minQty: number | null;
+  volume24hUsd: number | null;
+  openInterestUsd: number | null;
+  takerLongShare: number | null;      // share of 24h taker volume that bought
+  leverageLong: number | null;        // Kalshi's estimate at the smallest size bucket
+  leverageShort: number | null;
+  fundingRateBps: number | null;      // last FINALIZED rate (0 is real: deadband)
+  fundingTime: string | null;
+  fundingCapPct: number | null;
+}
+
+export interface PerpsMarketsView {
+  asOf: number | null;                // ms, when Kalshi answered
+  stale: boolean;                     // a refresh failed; this is the last good list
+  source?: string;
+  fundingAsOf: number | null;
+  rows: PerpsMarketRow[];
+  error?: string;
+}
+
+export interface PerpsPositionRow {
+  ticker: string;
+  subaccount: number;
+  side: 'long' | 'short';
+  contracts: number;
+  entryPrice: number | null;
+  markPrice: number | null;
+  unrealizedPnlUsd: number | null;    // Kalshi's own mark-to-market
+  feesUsd: number | null;
+  isPortfolio: boolean;               // margined jointly: Kalshi reports no liq price / leverage
+  marginUsedUsd: number | null;
+  roePct: number | null;
+  notionalUsd: number | null;
+  maintenanceMarginUsd: number | null;
+  leverage: number | null;
+  liquidationPrice: number | null;    // Kalshi's estimate
+  liqDistancePct: number | null;
+  liqDistanceUsd: number | null;
+  nearLiquidation: boolean;
+  funding30dUsd: number | null;       // + received / - paid; null = read failed
+}
+
+export type PerpsRiskView =
+  | { available: false; reason: string }
+  | {
+    available: true;
+    asOf: number;
+    positions: PerpsPositionRow[] | null;   // null = the positions read failed
+    account: { accountLeverage: number | null; totalNotionalUsd: number | null; totalMaintenanceUsd: number | null } | null;
+    fundingDays: number;
+    liqWarnPct: number;
+    errors: { positions: string | null; risk: string | null; funding: string | null };
+  };
 
 // Edge Health: rolling forward measurement of every strategy class the
 // account has actually traded (built after the 2026-07 replay showed edges
@@ -873,7 +1044,10 @@ export interface Crypto15mStatus {
   runners?: Crypto15mRunnerStatus[];
   modelCalibration?: { ok: boolean; n: number; rate: number | null; lb: number | null };
   enabled: boolean;
+  /** Some runner would place a REAL order right now (not merely armed). */
   live: boolean;
+  /** How many runners would (the implicit default runner counts as one). */
+  liveRunners?: number;
   liveArmed: boolean;
   liveSupported: boolean;
   authed: boolean;
@@ -903,7 +1077,9 @@ export interface Crypto15mStatus {
     shards: { index: number; name: string; cashUsd: number }[];
     transferUrl: string;
   };
-  env: KalshiEnv;
+  env: BookEnv;
+  /** The app is in Paper mode: every runner trades the paper simulation. */
+  paperAccount?: boolean;
   stats: Crypto15mStats;
   open: Crypto15mPosition[];
   recent: Crypto15mPosition[];
@@ -914,11 +1090,17 @@ export interface KryptApi {
   app: {
     version: () => Promise<string>;
     openExternal: (url: string) => Promise<void>;
-    showItemInFolder: (filePath: string) => Promise<void>;
+    /** Opens the app's own data folder. Takes no path, on purpose. */
+    openUserDataFolder: () => Promise<void>;
     getUserDataPath: () => Promise<string>;
+    /** Really quits (closing the window only hides it to the tray). */
+    quit: () => Promise<ActionResult>;
     getReferralUrl: () => Promise<string>;
     factoryReset: () => Promise<ActionResult<{ deleted: Record<string, number> }>>;
     onDataReset: (cb: (payload: unknown) => void) => () => void;
+    /** Main asks the window to show a page (the tray's Live "Resume" opens
+     *  the Dashboard rather than arming real-money trading unasked). */
+    onNavigate?: (cb: (page: string) => void) => () => void;
   };
   state: {
     get: () => Promise<AppState>;
@@ -927,14 +1109,13 @@ export interface KryptApi {
     setStartWithWindows: (v: boolean) => Promise<ActionResult>;
     setEnableDiscordRpc: (v: boolean) => Promise<ActionResult>;
     acceptDisclaimer: () => Promise<ActionResult>;
+    /** Records the current ONBOARDING_REVISION as seen (main picks the value). */
+    markOnboardingSeen: () => Promise<ActionResult>;
   };
   config: {
     get: () => Promise<TraderConfig>;
     update: (patch: Partial<TraderConfig>) => Promise<TraderConfig>;
-    replace: (config: TraderConfig) => Promise<TraderConfig>;
     reset: () => Promise<TraderConfig>;
-    listStrategies: () => Promise<StrategyPreset[]>;
-    applyStrategy: (id: string) => Promise<TraderConfig>;
   };
   profiles: {
     list: () => Promise<Profile[]>;
@@ -951,9 +1132,15 @@ export interface KryptApi {
     status: () => Promise<CredentialsState>;
     statusAll: () => Promise<CredentialsStatusAll>;
     save: (input: CredentialsInput) => Promise<ActionResult>;
-    test: (env?: KalshiEnv) => Promise<ActionResult<{ env: KalshiEnv; balanceUsd: number }>>;
-    clear: (env?: KalshiEnv) => Promise<ActionResult>;
+    test: () => Promise<CredentialsTestResult>;
+    clear: () => Promise<ActionResult>;
     onChanged: (cb: (payload: unknown) => void) => () => void;
+  };
+  /** The paper account: real prices, imaginary money. */
+  paper: {
+    status: () => Promise<PaperStatus | null>;
+    /** Start the paper book over at the bankroll. Confirm in-app first. */
+    reset: () => Promise<ActionResult>;
   };
   backend: {
     info: () => Promise<BackendInfo>;
@@ -974,6 +1161,8 @@ export interface KryptApi {
   };
   trading: {
     setEnabled: (enabled: boolean) => Promise<ActionResult>;
+    /** Every engine off (shared/stopAll.ts); not ok when the backend never confirmed it. */
+    stopAll: () => Promise<ActionResult>;
     cancelAllOpen: () => Promise<ActionResult<{ canceled: number }>>;
     status: () => Promise<TradingStatus | null>;
     collection: () => Promise<CollectionStats | null>;
@@ -981,12 +1170,13 @@ export interface KryptApi {
     flatten: () => Promise<ActionResult<{ closed: number }>>;
   };
   data: {
-    account: () => Promise<AccountSnapshot>;
+    /** null = unknown (the backend is not running). Never a snapshot of zeros. */
+    account: () => Promise<AccountSnapshot | null>;
     pnlSeries: (sinceHours?: number) => Promise<PnlPoint[]>;
     positions: (filter?: PositionFilter) => Promise<BotPosition[]>;
     signals: (filter?: SignalFilter) => Promise<SignalRow[]>;
     scannerStats: () => Promise<ScannerStats>;
-    botRuns: (env?: KalshiEnv | null, limit?: number) => Promise<BotRunsResponse>;
+    botRuns: (env?: BookEnv | null, limit?: number) => Promise<BotRunsResponse>;
     onAccount: (cb: (snap: AccountSnapshot) => void) => () => void;
     onPosition: (cb: (pos: BotPosition) => void) => () => void;
     onSignal: (cb: (sig: SignalRow) => void) => () => void;
@@ -1026,6 +1216,10 @@ export interface KryptApi {
   perps: {
     status: () => Promise<PerpsStatus | null>;
     farmFlatten: () => Promise<{ inventoryCc: number } | null>;
+    /** Every margin market, public data (works in Paper). null = backend down. */
+    markets?: () => Promise<PerpsMarketsView | null>;
+    /** Live-only positions & risk; in Paper `{ available: false, reason }`. */
+    risk?: () => Promise<PerpsRiskView | null>;
   };
   kalshi: {
     marketUrl: (args: { eventTicker?: string; ticker?: string; env?: string }) =>
@@ -1052,6 +1246,10 @@ export interface KryptApi {
     close: () => void;
     isMaximized: () => Promise<boolean>;
     onMaximizeChange: (cb: (max: boolean) => void) => () => void;
+    /** Shown and not minimized. backgroundThrottling is off, so the page's
+     *  own visibilityState never changes: main is the only one who knows. */
+    isVisible: () => Promise<boolean>;
+    onVisibility: (cb: (visible: boolean) => void) => () => void;
   };
 }
 
@@ -1060,6 +1258,9 @@ export interface PositionFilter {
   resolved?: boolean | null;
   signalSource?: SignalSource | null;
   limit?: number;
+  /** Which book: one of them, or 'all'. Absent = the book in force now (the
+   *  backend's default). Rows carry `kalshiEnv`, so callers filter again. */
+  env?: BookEnv | 'all' | null;
 }
 
 export interface SignalFilter {

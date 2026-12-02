@@ -150,7 +150,10 @@ async def _resolve(now_epoch: float) -> int:
 
 
 async def record_tick(cfg: dict) -> dict:
-    env = kalshi_auth.get_env()
+    # Market data is production's in either account mode; filing it under the
+    # paper scope would hide it from every research reader (they read
+    # 'production').
+    env = kalshi_auth.PRODUCTION
     now_epoch = datetime.now(timezone.utc).timestamp()
     captured = 0
     resolved = 0

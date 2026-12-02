@@ -21,8 +21,9 @@ KALSHI_CATEGORY_MAP = {
     "World": "world",
     "Crypto": "crypto",
     # Kalshi's literal series category for novelty markets. Kept as its own
-    # canonical id (not folded into a keyword bucket) because the Edge Stack
-    # preset explicitly allow-lists 'exotics' in allowed_whale_categories.
+    # canonical id (not folded into a keyword bucket) so a category filter —
+    # the Settings picker, or an agent's per-source list — can name novelty
+    # markets on their own instead of dragging a whole keyword bucket along.
     "Exotics": "exotics",
 }
 

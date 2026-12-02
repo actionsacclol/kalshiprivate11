@@ -4,13 +4,14 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { join } from 'node:path';
 import { REFERRAL_POOL_ENC } from './referral-pool.gen';
 
-// Referral rotation: the app ships an encrypted pool of user-donated Kalshi
-// referral links (see scripts/referrals.mjs). On first launch this install
-// picks ONE at random, persists only that link (OS-encrypted where available),
-// and never reads the pool again — the losing links exist only in memory for
-// the duration of the pick. The choice survives updates and factory reset:
-// referral.dat sits in userData root, which version maintenance preserves and
-// factoryReset (a DB-row wipe) never touches.
+// Referral link: the app ships an encrypted pool of Kalshi referral links
+// (see scripts/referrals.mjs) — today a single link. On first launch this
+// install picks ONE at random and persists only that link (OS-encrypted where
+// available). The choice survives updates and factory reset: referral.dat sits
+// in userData root, which version maintenance preserves and factoryReset (a
+// DB-row wipe) never touches. A saved choice is honoured only while it is
+// still in the shipped pool: when the pool changes, an install locked to a
+// link that was removed re-picks from the new pool on its next launch.
 
 // Must match POOL_KEY_HEX in scripts/referrals.mjs. Tamper-deterrence, not
 // secrecy — the app has to decrypt at runtime.
@@ -18,10 +19,11 @@ const POOL_KEY_HEX =
   'c1b7e69a4d20f3585b8e17d2a94c6e0f7d31a8c25e94b06fd8427c1a90e5b3f6';
 
 const FALLBACK_URL =
-  'https://kalshi.com/sign-up/?referral=b1483a75-2984-48c0-87d4-42a1d4714e78';
+  'https://kalshi.com/sign-up?referral=wallst&utm_source=predictions_web_int&utm_medium=referral&utm_content=wallst';
 
-// Accepts both link shapes users send: full sign-up links and /r/ short links.
-const VALID_RE = /^https:\/\/kalshi\.com\/(r\/[\w-]+|sign-up\/?\?referral=[\w-]+)$/i;
+// Accepts every Kalshi referral shape: full sign-up links (with optional utm_*
+// tracking params), /r/ and /t/ short links.
+const VALID_RE = /^https:\/\/kalshi\.com\/(r\/[\w-]+|t\/[\w-]+|sign-up\/?\?referral=[\w-]+(&utm_\w+=[\w.-]+)*)$/i;
 
 const chosenFile = (): string => join(app.getPath('userData'), 'referral.dat');
 
@@ -90,9 +92,13 @@ function writeChosen(url: string): void {
   renameSync(tmp, f);
 }
 
-function pickFromPool(): string {
-  const pool = (JSON.parse(aesDecrypt(REFERRAL_POOL_ENC)) as string[])
+function currentPool(): string[] {
+  return (JSON.parse(aesDecrypt(REFERRAL_POOL_ENC)) as string[])
     .filter((u) => VALID_RE.test(u));
+}
+
+function pickFromPool(): string {
+  const pool = currentPool();
   if (pool.length === 0) return FALLBACK_URL;
   return pool[pool.length === 1 ? 0 : randomInt(pool.length)];
 }
@@ -105,7 +111,11 @@ export function getReferralUrl(): string {
   if (memo) return memo;
   try {
     const existing = readChosen();
-    if (existing) {
+    // Kept only while the shipped pool still holds it. If the pool cannot be
+    // read, the saved choice stands rather than being re-rolled on a fluke.
+    let pool: string[] | null = null;
+    try { pool = currentPool(); } catch {   }
+    if (existing && (pool === null || pool.length === 0 || pool.includes(existing))) {
       memo = existing;
       return memo;
     }

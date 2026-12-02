@@ -54,4 +54,4 @@ PROS_AND_CONS.md
 simulation/
 
 # Referral pool plaintext (encrypted into electron/system/referral-pool.gen.ts)
-referral-links.txt
+referral-links*.txt

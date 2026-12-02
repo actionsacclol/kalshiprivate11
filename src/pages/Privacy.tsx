@@ -6,6 +6,7 @@ import { useApp } from '../state/AppStateProvider';
 import { usePoll } from '../state/TerminalProvider';
 import { useToast } from '../state/ToastProvider';
 import { cls } from '../utils/format';
+import { userMessage } from '../utils/errors';
 
 /**
  * Privacy: the claim, made checkable.
@@ -42,7 +43,7 @@ export function PrivacyPage() {
       await window.krypt.backend.stop();
       toast.success('Backend stopped. Nothing in this app is contacting anything now.');
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : String(e));
+      toast.error(userMessage(e));
     }
   };
 
@@ -255,6 +256,20 @@ export function PrivacyPage() {
                   trading is running. Your Discord friends can see you have it
                   open; that is the whole of it. Quit Discord, or set its
                   activity privacy to off, and it stops.
+                </p>
+                <p className="mt-2 text-[11px] leading-relaxed text-krypt-muted">
+                  <span className="text-white">AI agents (MCP)</span> are the other
+                  path worth naming, and they are off until you switch them on under
+                  AI Agents. The app itself still contacts no AI service for them:
+                  it opens a server on this machine only (127.0.0.1, token
+                  required), and the AI client <em>you</em> connect — Cursor, Claude,
+                  Codex — sends what it reads to its own provider (Cursor,
+                  Anthropic, OpenAI). That is market data; with live trading on it
+                  includes your positions and balance; with the research permission
+                  on, your collected data and trade history. Autopilot is the one
+                  case where the app calls an AI provider on a timer, with your own
+                  key, only while you have it switched on. Everything an agent did
+                  is listed on the AI Agents page.
                 </p>
               </div>
             </div>

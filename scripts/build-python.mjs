@@ -44,6 +44,10 @@ run(VENV_PY, [
   '--hidden-import', 'cf_ws',
   '--hidden-import', 'indicators',
   '--hidden-import', 'replay',
+  // replay imports it at module level today; pinned because replay itself
+  // is lazy-imported, and the day that import moves into a function the
+  // backtest RPCs would fail in the bundle with no build error.
+  '--hidden-import', 'capturetrail',
   '--hidden-import', 'rules',
   // Lazy-imported inside the turbineLibrary RPC handler (+ crypto15m_backfill
   // is a standalone CLI, pinned so a packaged app can run/serve the library).
@@ -78,6 +82,26 @@ run(VENV_PY, [
   '--hidden-import', 'remote',
   '--hidden-import', 'remote_discord',
   '--hidden-import', 'remote_telegram',
+  // AI agents over MCP. mcp_bridge is reached ONLY through the `--mcp-stdio`
+  // early dispatch at the top of service.py — if it is missing, Claude
+  // Desktop and Codex launch the exe and get an ImportError on stdout instead
+  // of a protocol reply, which they report as "server failed to start".
+  '--hidden-import', 'mcp_server',
+  '--hidden-import', 'mcp_bridge',
+  '--hidden-import', 'mcp_workbench',
+  // The user's named agents. config.py imports it inside _validate_config, so
+  // a bundle without it fails every config load — pinned rather than left to
+  // static analysis finding a function-level import.
+  '--hidden-import', 'mcp_agents',
+  '--hidden-import', 'autopilot',
+  // Connection health panel (healthCheck RPC).
+  '--hidden-import', 'health',
+  // First-run key check: maps a failed signed read to a fix (verifyCredentials).
+  '--hidden-import', 'kalshi_key_check',
+  '--hidden-import', 'forecast_ledger',
+  '--hidden-import', 'paper_book',
+  '--hidden-import', 'paper_exchange',
+  '--hidden-import', 'shard_rail',
   // Log credential scrubbing. Same lazy-import reasoning as above, but the
   // failure mode is worse: every `import logscrub` in service.py sits in a
   // try/except that falls back to NO redaction, so a bundle missing this
@@ -97,14 +121,43 @@ run(VENV_PY, [
   // AI market analysis. Both SDKs are lazy-imported inside ai_analyst's
   // provider calls so the backend does not pay for them on every start, which
   // is exactly the pattern PyInstaller's static analysis can miss. Both are
-  // pydantic-based and resolve model classes at import time, so --collect-all
-  // (data + binaries + submodules) rather than --collect-submodules alone.
+  // pydantic-based and resolve model classes at import time, so EVERY
+  // submodule is collected.
+  //
+  // --collect-submodules, not --collect-all: --collect-all also copied the
+  // SDKs' .py SOURCES next to the PYZ that already holds them -- 1,379 files
+  // for anthropic alone, relative paths up to 118 chars, which on a deep
+  // custom install dir pushes past Windows' 260-char MAX_PATH. Neither SDK
+  // reads a data file at runtime (no importlib.resources / metadata lookups;
+  // what ships beside the code is .md, LICENSE and py.typed), and their one
+  // binary dependency, jiter, is a static import PyInstaller follows.
+  // `--selftest` below builds both real clients and sends a mocked request
+  // through each, so a module this drops fails the build, not the user.
   '--hidden-import', 'ai_analyst',
-  '--collect-all', 'anthropic',
-  '--collect-all', 'openai',
+  // OpenRouter, Gemini, Ollama and LM Studio. Plain httpx (already collected
+  // below), no SDK. Imported at the top of ai_analyst today, pinned anyway:
+  // without it every provider but two fails on the user's machine only.
+  '--hidden-import', 'ai_providers',
+  '--collect-submodules', 'anthropic',
+  '--collect-submodules', 'openai',
+  // The SDKs' HTTP stack. ai_providers.counted_client builds an
+  // httpx2.Client itself (anthropic rejects a plain httpx one), and httpx2
+  // imports httpcore2 and truststore INSIDE functions -- at client
+  // construction -- so they are pinned rather than left to static analysis.
+  // truststore's per-OS backends (_windows/_macos/_openssl) are submodules.
+  '--collect-submodules', 'httpx2',
+  '--collect-submodules', 'httpcore2',
+  '--collect-submodules', 'truststore',
   '--hidden-import', 'ws_ssl',
   '--hidden-import', 'certifi',
   '--collect-data', 'certifi',
+  // The perps farmer's Thursday maintenance window is Eastern time (it moves
+  // with daylight saving). Windows has no IANA zone database, so zoneinfo
+  // reads the tzdata PACKAGE's data files — collected as data, like certifi's
+  // bundle. Missing, the farmer fails closed (stands down 06:50-10:10 UTC
+  // every Thursday) and --selftest refuses the build.
+  '--hidden-import', 'tzdata',
+  '--collect-data', 'tzdata',
   '--collect-submodules', 'cryptography',
   '--collect-submodules', 'httpx',
   '--collect-submodules', 'websockets',

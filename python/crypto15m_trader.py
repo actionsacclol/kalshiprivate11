@@ -17,6 +17,7 @@ import kalshi_api
 import kalshi_auth
 import kalshi_ws
 import rules as rules_engine
+import shard_rail
 import trader
 
 logger = logging.getLogger("crypto15m")
@@ -733,7 +734,11 @@ async def _bankroll_usd(cfg: dict, authed: bool) -> float:
             cents, _port = await trader.refresh_balance(cfg, force=False)
             if cents > 0:
                 usd = cents / 100.0
-                here = _crypto_shard_cash_usd()
+                # With the shard rail on (Live, the default), an order's
+                # shortfall is moved onto the crypto shard before it is sent,
+                # so the whole account can back it; the clamp is for a user
+                # who switched the rail off.
+                here = None if shard_rail.enabled(cfg) else _crypto_shard_cash_usd()
                 return min(usd, here) if here is not None else usd
         except Exception:
             pass
@@ -781,7 +786,7 @@ def _pos_to_js(r: dict) -> dict:
         "closeTime": _iso(r.get("close_time")) or "",
         "strategy": r.get("strategy") or "",
         "runnerId": r.get("runner_id") or "",
-        "kalshiEnv": r.get("kalshi_env") or "demo",
+        "kalshiEnv": r.get("kalshi_env") or db.RETIRED_ENV,
         "createdAt": _iso(r.get("created_at")) or "",
         "resolvedAt": _iso(r.get("resolved_at")),
         "error": r.get("error"),
@@ -990,7 +995,9 @@ async def _open_entry(
     # it is rejected with an opaque `user_not_found`, so refuse it here where
     # we can say why. Cached balance + cached shard map: no network call in a
     # path that runs seconds before the market closes.
-    starved = _unfunded_shard(ticker or "")
+    # ...unless the shard rail is on: then place_limit_order moves the
+    # shortfall onto that shard first (shard_rail.py).
+    starved = None if shard_rail.enabled(cfg) else _unfunded_shard(ticker or "")
     if starved and not paper:
         logger.error(
             f"[crypto15m] skip {a.get('asset')}: Kalshi holds $0.00 of your "
@@ -1011,6 +1018,7 @@ async def _open_entry(
         resp = await kalshi_api.place_limit_order(
             ticker=ticker, side=direction, action="buy",
             count=order_size, price_cents=limit_cents, client_order_id=coid,
+            pin_env=env,
         )
     except Exception as e:
         # The POST may have reached Kalshi with the response lost (timeout, or a
@@ -1018,7 +1026,10 @@ async def _open_entry(
         # our coid before booking 'error' — an unacknowledged LIVE order would
         # otherwise trade real money with no stop-loss, no take-profit and no
         # settlement booking.
-        recovered, lookup_ok = await _lookup_lost_order(coid, ticker or "")
+        if kalshi_api.is_scope_changed(e):
+            recovered, lookup_ok = None, True   # refused before sending
+        else:
+            recovered, lookup_ok = await _lookup_lost_order(coid, ticker or "", pin_env=env)
         # An opaque rejection strands the user: Kalshi's `user_not_found:
         # <uuid>` names nothing they can act on, and a beta report on
         # 2026-08-25 was exactly this on a BTC entry. Explained once here,
@@ -1079,7 +1090,8 @@ async def _poll_entry(pos: dict, cfg: dict) -> Optional[dict]:
         coid = pos.get("client_order_id")
         if not coid:
             return None
-        found, confirmed = await _lookup_lost_order(coid, pos.get("ticker") or "")
+        found, confirmed = await _lookup_lost_order(coid, pos.get("ticker") or "",
+                                                    pin_env=pos.get("kalshi_env") or None)
         with db.get_db() as conn:
             if found and found.get("order_id"):
                 db.update_crypto15m_position(
@@ -1093,7 +1105,7 @@ async def _poll_entry(pos: dict, cfg: dict) -> Optional[dict]:
             return db.fetch_crypto15m_by_id(conn, pid)
     parsed = None
     try:
-        resp = await kalshi_api.get_order(kid)
+        resp = await kalshi_api.get_order(kid, pin_env=pos.get("kalshi_env") or None)
         order = (resp.get("order") if isinstance(resp, dict) else resp) or {}
         parsed = trader._parse_kalshi_order(order)
     except Exception as e:
@@ -1140,8 +1152,11 @@ async def _cancel_entry_and_finalize(pos: dict, kid: str, filled: int) -> Option
     settlement, −$6.56 off the books). Never book canceled without a CONFIRMED
     zero-fill read (a second cancel next tick just 404s)."""
     pid = pos["id"]
+    # Cancel and re-read pinned to the ROW's scope: a Paper<->Live switch
+    # between ticks otherwise asks the other book about this id, and its 404
+    # reads as "gone" here.
     try:
-        await kalshi_api.cancel_order(kid)
+        await kalshi_api.cancel_order(kid, ticker=pos.get("ticker"), pin_env=pos.get("kalshi_env") or None)
     except Exception:
         pass
     final_filled, final_cost, final_avg, final_fees = filled, None, None, None
@@ -1171,7 +1186,7 @@ async def _cancel_entry_and_finalize(pos: dict, kid: str, filled: int) -> Option
                      and time.time() > _close_epoch + _CLOSED_ORDER_GRACE_SEC)
     for attempt in range(3):
         try:
-            resp2 = await kalshi_api.get_order(kid)
+            resp2 = await kalshi_api.get_order(kid, pin_env=pos.get("kalshi_env") or None)
             order2 = (resp2.get("order") if isinstance(resp2, dict) else resp2) or {}
             p2 = trader._parse_kalshi_order(order2)
             read_ok = True
@@ -1333,6 +1348,7 @@ async def _place_exit(
         resp = await kalshi_api.place_limit_order(
             ticker=ticker, side=direction, action="sell",
             count=filled, price_cents=exit_cents, client_order_id=coid,
+            pin_env=pos.get("kalshi_env") or None,
         )
     except Exception as e:
         # The POST may have been DELIVERED despite the exception (timeout after
@@ -1341,7 +1357,8 @@ async def _place_exit(
         # tick re-fires the stop with a NEW coid alongside the live sell —
         # selling more than held on Kalshi's single book BUYS the opposite
         # side with real cash. Adopt-or-confirm before giving up.
-        found, confirmed = await _lookup_lost_order(coid, ticker)
+        found, confirmed = await _lookup_lost_order(coid, ticker,
+                                                    pin_env=pos.get("kalshi_env") or None)
         with db.get_db() as conn:
             if found:
                 db.update_crypto15m_position(
@@ -1379,13 +1396,18 @@ async def _place_exit(
         return db.fetch_crypto15m_by_id(conn, pid)
 
 
-async def _lookup_lost_order(coid: str, ticker: str) -> tuple[Optional[dict], bool]:
+async def _lookup_lost_order(coid: str, ticker: str,
+                             pin_env: Optional[str] = None) -> tuple[Optional[dict], bool]:
     """After a place-order exception, find out whether the POST actually
     landed. Returns (order_or_None, confirmed): confirmed=True means the
     lookup itself succeeded, so a None order is a REAL absence — only then is
-    it safe to re-place without risking a double order."""
+    it safe to re-place without risking a double order.
+
+    `pin_env`: the scope the order was sent under. Looked up anywhere else (a
+    live order looked for in the paper book after a switch) a miss proves
+    nothing, so a pinned lookup across a switch fails instead of confirming."""
     try:
-        found = await kalshi_api.find_order_by_client_id(coid, ticker=ticker)
+        found = await kalshi_api.find_order_by_client_id(coid, ticker=ticker, pin_env=pin_env)
         return found, True
     except Exception:
         return None, False
@@ -1400,7 +1422,8 @@ async def _poll_exit(pos: dict) -> Optional[dict]:
         coid = pos.get("exit_client_order_id")
         if not coid:
             return None
-        found, confirmed = await _lookup_lost_order(coid, pos.get("ticker") or "")
+        found, confirmed = await _lookup_lost_order(coid, pos.get("ticker") or "",
+                                                    pin_env=pos.get("kalshi_env") or None)
         with db.get_db() as conn:
             if found:
                 db.update_crypto15m_position(
@@ -1412,7 +1435,7 @@ async def _poll_exit(pos: dict) -> Optional[dict]:
                 db.update_crypto15m_position(conn, pid, status="filled")
         return None
     try:
-        resp = await kalshi_api.get_order(kid)
+        resp = await kalshi_api.get_order(kid, pin_env=pos.get("kalshi_env") or None)
         order = (resp.get("order") if isinstance(resp, dict) else resp) or {}
         parsed = trader._parse_kalshi_order(order)
     except Exception:
@@ -1479,7 +1502,7 @@ async def _settle_if_closed(pos: dict, *, pin_env: Optional[str] = None) -> Opti
         return None
     if kid:
         try:
-            await kalshi_api.cancel_order(kid, pin_env=pin_env)
+            await kalshi_api.cancel_order(kid, ticker=pos.get("ticker"), pin_env=pin_env)
         except Exception:
             pass
         # The exit may have (partially) filled between the last poll and this
@@ -1582,7 +1605,7 @@ async def _chase_exit(pos: dict, cfg: dict) -> Optional[dict]:
         return None
     if kid:
         try:
-            await kalshi_api.cancel_order(kid)
+            await kalshi_api.cancel_order(kid, ticker=pos.get("ticker"), pin_env=pos.get("kalshi_env") or None)
         except Exception:
             pass
         # CONFIRM the old order is dead before placing a replacement. If its
@@ -1591,7 +1614,7 @@ async def _chase_exit(pos: dict, cfg: dict) -> Optional[dict]:
         # next one — placing a second full-size sell alongside a live one can
         # OVERSELL and flip the account into an unintended opposite position.
         try:
-            resp = await kalshi_api.get_order(kid)
+            resp = await kalshi_api.get_order(kid, pin_env=pos.get("kalshi_env") or None)
             parsed = trader._parse_kalshi_order(
                 (resp.get("order") if isinstance(resp, dict) else resp) or {}
             )
@@ -1636,12 +1659,14 @@ async def _chase_exit(pos: dict, cfg: dict) -> Optional[dict]:
         resp = await kalshi_api.place_limit_order(
             ticker=pos["ticker"], side=direction, action="sell",
             count=filled, price_cents=new_cents, client_order_id=coid,
+            pin_env=pos.get("kalshi_env") or None,
         )
     except Exception as e:
         # Same lost-response hazard as _place_exit: the old order is confirmed
         # dead, but this POST may have landed. Adopt-or-confirm; never leave a
         # state where the next tick re-places blind.
-        found, confirmed = await _lookup_lost_order(coid, pos["ticker"])
+        found, confirmed = await _lookup_lost_order(coid, pos["ticker"],
+                                                    pin_env=pos.get("kalshi_env") or None)
         with db.get_db() as conn:
             if found:
                 db.update_crypto15m_position(
@@ -2043,6 +2068,7 @@ async def _open_pair_leg(
         resp = await kalshi_api.place_limit_order(
             ticker=ticker, side=direction, action="buy",
             count=count, price_cents=limit_cents, client_order_id=coid,
+            pin_env=env,
         )
     except Exception as e:
         # Same unacked-order recovery as directional entries: the POST may have
@@ -2056,7 +2082,7 @@ async def _open_pair_leg(
         # untracked clip is naked-directional instead of paired.
         # _lookup_lost_order draws that distinction; the directional path has
         # always used it and this leg was the sole exception.
-        recovered, lookup_ok = await _lookup_lost_order(coid, ticker or "")
+        recovered, lookup_ok = await _lookup_lost_order(coid, ticker or "", pin_env=env)
         if isinstance(recovered, dict) and recovered.get("order_id"):
             row.update({"status": "submitted",
                         "kalshi_order_id": recovered.get("order_id"),
@@ -2379,17 +2405,31 @@ def _runner_cfg_for(pos: dict, runners: list[dict], base_cfg: dict) -> dict:
 async def _run_runner_entries(
     r: dict, env: str, assets: dict, open_positions: list[dict],
     updated: list[dict], held: set[str], errored: set[str], stopped: set[str],
-    live_ok: bool, balance_usd: float,
+    live_ok: bool, balance_usd: float, live_why: str = "",
+    force_paper: bool = False,
 ) -> list[dict]:
-    """One runner's entry pass over its own coins with its own config/mode."""
+    """One runner's entry pass over its own coins with its own config/mode.
+
+    `live_ok` is decided ONCE from the BASE config (run_tick), never from the
+    runner's merged cfg: a runner's config overrides may carry any crypto15m_*
+    key, and a runner must not be able to arm itself.
+
+    `force_paper`: the app is in Paper mode. Every runner — live-set ones
+    included — trades the paper simulation, because in Paper the whole app is
+    paper; a live runner sitting idle there would make Paper a worse rehearsal
+    of Live than it has to be. It can only narrow: force_paper never makes a
+    runner live, and live_ok is False in Paper regardless."""
     rcfg = r["cfg"]
-    paper = r["mode"] == "paper"
-    rlive = (r["mode"] == "live") and live_ok
+    paper = r["mode"] == "paper" or force_paper
+    rlive = (r["mode"] == "live") and live_ok and not force_paper
     if not (paper or rlive):
-        # A live runner that can't arm (demo account / not authenticated):
-        # surface the reason per coin for the "why isn't it trading" panel.
+        # A live runner that can't arm: surface the reason per coin for the
+        # "why isn't it trading" panel. It does NOT fall back to paper — a
+        # runner the user set to live quietly booking paper P&L would be its
+        # own kind of lie on the stats card.
+        why = live_why or "live runner not armed (needs production + auth)"
         for sym in r["coins"]:
-            _block_reasons.setdefault(sym, "live runner not armed (needs production + auth)")
+            _block_reasons.setdefault(sym, why)
         return []
     out: list[dict] = []
     # max_concurrent is per-runner: each runner counts only ITS own directional
@@ -2473,7 +2513,7 @@ async def _sweep_other_envs_and_reap(active_env: str) -> list[dict]:
     in any env, stuck long past close that settlement still can't resolve."""
     out: list[dict] = []
     now = kalshi_auth.server_now()
-    for env in ("production", "demo"):
+    for env in (db.LIVE_ENV, db.PAPER_ENV):
         with db.get_db() as conn:
             rows = db.get_open_crypto15m(conn, env)
         for pos in rows:
@@ -2560,7 +2600,23 @@ async def run_tick(
         logger.info(f"[crypto15m] skip entries: {tp_why}")
         return updated
 
-    live_ok = bool(authed) and env == "production"
+    # A runner's "live" can only NARROW the 15m master switch, never widen it.
+    # This used to be authed + production alone, so a Multi-Run runner set to
+    # live placed real orders with "Real orders (LIVE)" off — and every 15m
+    # live indicator, the banner and both of its stop buttons read that switch,
+    # so none of them saw it or could stop it. Now the master switch governs
+    # every runner, and turning it off stops them all.
+    #
+    # And the account mode is the master over that switch: in Paper (env
+    # "paper") live_ok is False whatever the 15m switch says, and every runner
+    # is forced onto the paper simulation.
+    paper_account = env == db.PAPER_ENV
+    live_ok = (bool(authed) and env == db.LIVE_ENV and not paper_account
+               and bool(cfg.get("crypto15m_live")))
+    live_why = ("" if live_ok else
+                "live runner waiting for the 15m 'Real orders (LIVE)' switch"
+                if not cfg.get("crypto15m_live") else
+                "live runner not armed (needs Live mode + a verified key)")
     need_balance = any(_runner_needs_balance(r["cfg"]) for r in enabled)
     balance_usd = await _bankroll_usd(cfg, bool(authed)) if need_balance else 0.0
 
@@ -2571,6 +2627,7 @@ async def run_tick(
             updated.extend(await _run_runner_entries(
                 r, env, assets, open_positions, updated, held,
                 errored_tickers, stopped_tickers, live_ok, balance_usd,
+                live_why=live_why, force_paper=paper_account,
             ))
         except Exception as e:
             logger.warning(f"[crypto15m] runner {r.get('id') or 'default'} failed: {e}")
@@ -2684,24 +2741,37 @@ async def status(
         b["losses"] += s["losses"]
         b["pnlUsd"] += s["pnl_usd"] or 0.0
         b["openN"] += s["open_n"]
+    live_armed = bool(cfg.get("crypto15m_live"))
+    live_supported = env == db.LIVE_ENV
+    # The same gate run_tick applies, so what the page says is live is what
+    # places real orders: feature on, master armed, production, connected.
+    engine_live = (bool(cfg.get("crypto15m_enabled")) and live_armed
+                   and bool(authed) and live_supported)
     runners_out = []
     for r in _resolve_runners(cfg):
         st = agg.get(r["id"], {})
+        live_mode = r["mode"] == "live"
         runners_out.append({
             "id": r["id"], "name": r["name"], "mode": r["mode"],
             "enabled": r["enabled"], "coins": r["coins"],
+            # Would this runner's next entry be a REAL order? A runner set to
+            # live with the master switch off is waiting, not live.
+            "realOrders": bool(r["enabled"] and live_mode and engine_live),
             "n": st.get("n", 0), "wins": st.get("wins", 0), "losses": st.get("losses", 0),
             "pnlUsd": round(st.get("pnlUsd", 0.0), 4), "openN": st.get("openN", 0),
         })
-    live_armed = bool(cfg.get("crypto15m_live"))
-    live_supported = env == "production"
+    live_runners = sum(1 for r in runners_out if r["realOrders"])
     tp_target = session_take_profit_target(cfg)
     session_pnl = session_realized_pnl(env, session_start)
     return {
         "enabled": bool(cfg.get("crypto15m_enabled")),
         "blockReasons": dict(_block_reasons),
         "modelCalibration": dict(_CAL_CACHE),
-        "live": bool(cfg.get("crypto15m_enabled")) and live_armed and bool(authed) and live_supported,
+        # True only when some runner would place a REAL order. Armed with a
+        # roster of paper runners is not live; neither is a live runner with
+        # the master switch off (it places nothing).
+        "live": engine_live and live_runners > 0,
+        "liveRunners": live_runners,
         "liveArmed": live_armed,
         "liveSupported": live_supported,
         "authed": bool(authed),
@@ -2714,6 +2784,8 @@ async def status(
         "sizing": await _sizing_preview(cfg, authed),
         "shardFunding": _shard_funding(cfg),
         "env": env,
+        # Paper mode: every runner trades the paper simulation (see run_tick).
+        "paperAccount": env == db.PAPER_ENV,
         "stats": stats,
         "byStrategy": by_strategy,
         "runners": runners_out,

@@ -46,10 +46,10 @@ def _stub_signing(monkeypatch, envs: list[str]):
 
 def test_signed_request_aborts_when_env_flips_mid_retry(monkeypatch):
     # Attempt 1 (production) times out; by the retry the env has been flipped
-    # to demo by a credential test. The request must ABORT — with the ENV_LOCK
+    # to paper (the user switched modes). The request must ABORT — with the ENV_LOCK
     # no longer held across the HTTP call, re-signing silently would route a
     # real-money retry to the other account.
-    _stub_signing(monkeypatch, ["production", "demo"])
+    _stub_signing(monkeypatch, ["production", "paper"])
 
     import httpx
 
@@ -76,7 +76,7 @@ def test_signed_request_aborts_when_env_flips_mid_retry(monkeypatch):
 def test_signed_request_pin_env_rejects_preflipped_env(monkeypatch):
     # pin_env came from an ENV_LOCK-guarded read; if the live env already
     # differs on attempt 1, nothing must be sent.
-    _stub_signing(monkeypatch, ["demo"])
+    _stub_signing(monkeypatch, ["paper"])
     sent = {"n": 0}
 
     class _Client:

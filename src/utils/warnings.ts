@@ -23,7 +23,7 @@ const isEmptyArr = (a: unknown): boolean => Array.isArray(a) && a.length === 0;
 const ALL_CATEGORIES = ['sports', 'politics', 'economics', 'crypto', 'climate', 'entertainment', 'world', 'exotics'];
 
 /**
- * Categories the global toggles allow but a per-source preset list still blocks.
+ * Categories the global toggles allow but a per-source category list still blocks.
  * The trader ANDs allowedWhaleCategories/allowedMomentumCategories with the
  * global allowedCategories, so a non-null per-source list silently filters
  * signals even when Settings shows every category enabled.
@@ -70,14 +70,16 @@ export function computeTradeWarnings(
       message: 'Momentum is on but no signal types are allowed — momentum can never trade.' });
   }
 
-  // Hidden per-source category lists installed by strategy presets: they AND
-  // with the global toggles, so signals drop even when Settings shows every
-  // category on. Surface them or the state is undiagnosable from the UI.
+  // Hidden per-source category lists — set by an AI agent with "Change
+  // strategy settings" on, or left in settings.json by a since-removed
+  // built-in preset. They AND with the global toggles, so signals drop even
+  // when Settings shows every category on, and no settings form shows them.
+  // Surface them or the state is undiagnosable from the UI.
   const whaleShadow = config.tradeWhales
     ? shadowBlocked(config.allowedWhaleCategories, config.allowedCategories) : [];
   if (whaleShadow.length > 0) {
     out.push({ id: 'whale-cats-shadow', severity: 'warn', ...toSettings,
-      message: `A strategy preset limits whale trades to ${(config.allowedWhaleCategories ?? []).join(', ')} — `
+      message: `A hidden per-source filter limits whale trades to ${(config.allowedWhaleCategories ?? []).join(', ')} — `
         + `${whaleShadow.join(', ')} whale signals are blocked even with their category toggles on. `
         + 'Re-pick categories in Settings to clear it.' });
   }
@@ -85,7 +87,7 @@ export function computeTradeWarnings(
     ? shadowBlocked(config.allowedMomentumCategories, config.allowedCategories) : [];
   if (momShadow.length > 0) {
     out.push({ id: 'mom-cats-shadow', severity: 'warn', ...toSettings,
-      message: `A strategy preset limits momentum trades to ${(config.allowedMomentumCategories ?? []).join(', ')} — `
+      message: `A hidden per-source filter limits momentum trades to ${(config.allowedMomentumCategories ?? []).join(', ')} — `
         + `${momShadow.join(', ')} momentum signals are blocked even with their category toggles on. `
         + 'Re-pick categories in Settings to clear it.' });
   }

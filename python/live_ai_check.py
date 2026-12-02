@@ -73,7 +73,7 @@ async def main() -> int:
         print(f"using {ticker} -- {rows[0].get('title')}")
 
     rule("fetching the market detail")
-    detail = await terminal.market_detail(ticker)
+    detail = await terminal.market_detail(ticker, authed=False)
     market = detail.get("market") or {}
     print(f"{market.get('ticker')}  yes bid={market.get('yesBid')} ask={market.get('yesAsk')}")
     print(f"siblings   : {len((detail.get('event') or {}).get('siblings') or [])}")

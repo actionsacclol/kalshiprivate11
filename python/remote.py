@@ -62,8 +62,10 @@ RATE_WINDOW = 60.0
 RATE_MAX = 30
 
 READ_COMMANDS = ("help", "status", "balance", "positions", "orders", "quote",
-                 "rules", "history")
-TRADE_COMMANDS = ("buy", "sell", "cancel", "confirm")
+                 "rules", "history", "agents")
+# approve/reject answer an AI agent's queued live order. Approving spends
+# money, so it sits behind the same trading switch as buy/sell.
+TRADE_COMMANDS = ("buy", "sell", "cancel", "confirm", "approve", "reject")
 
 
 @dataclass
@@ -73,6 +75,10 @@ class Pending:
     req: dict
     summary: str
     created: float = field(default_factory=time.monotonic)
+    # The account scope (paper | production) the quote was made in. A quote
+    # that said "PAPER — nothing is sent to Kalshi" must never be confirmed
+    # into a real order after a Go live, nor a live quote into paper.
+    env: str = ""
 
     def expired(self) -> bool:
         return time.monotonic() - self.created > CONFIRM_TTL
@@ -162,12 +168,15 @@ Reading:
   quote TICKER    live bid/ask and the resolution-risk score
   rules           armed stop losses, take profits and alerts
   history         your last hand-placed trades
+  agents          AI agent orders waiting for your approval
 
 Trading (only if you switched it on in the app):
   buy TICKER yes|no COUNT PRICE
   sell TICKER yes|no COUNT PRICE
   cancel ORDER_ID
   confirm CODE    the second step every order needs
+  approve N       send AI agent order #N (re-checked first)
+  reject N        refuse AI agent order #N
 
 Prices are in cents, 1-99. Nothing trades without a confirm."""
 
@@ -218,6 +227,10 @@ async def handle(text: str, sender: str, *, cfg: dict, authed: bool,
             return await _confirm(args, sender, cfg=cfg, authed=authed)
         if cmd == "cancel":
             return await _cancel(args, authed)
+        if cmd == "agents":
+            return _agents()
+        if cmd in ("approve", "reject"):
+            return await _agent_decide(cmd, args)
     except Exception as e:
         logger.warning("remote command %r failed: %s", cmd, e)
         return f"That failed: {e}"
@@ -231,11 +244,11 @@ async def _status(authed: bool, trading_enabled: bool) -> str:
     import kalshi_auth
     import kalshi_ws
     import terminal
-    env = kalshi_auth.get_env()
+    paper = kalshi_auth.is_paper()
     ws = kalshi_ws.stats()
     lines = [
-        f"Environment: {env}",
-        f"Credentials: {'verified' if authed else 'MISSING'}",
+        f"Account: {'PAPER (imaginary money)' if paper else 'LIVE (real money)'}",
+        f"Credentials: {'not needed on paper' if paper else ('verified' if authed else 'MISSING')}",
         f"Remote trading: {'ON' if trading_enabled else 'off'}",
         f"Websocket: {'connected' if ws.get('connected') else 'off'}",
         f"Watching: {len(terminal.subscribed_tickers())} market(s)",
@@ -436,7 +449,9 @@ async def _stage_order(action: str, args: list[str], sender: str, *,
         summary_lines.append(f"! {w}")
     summary = "\n".join(summary_lines)
 
-    STATE.pending[sender] = Pending(code=code, req=req, summary=summary)
+    import kalshi_auth
+    STATE.pending[sender] = Pending(code=code, req=req, summary=summary,
+                                    env=kalshi_auth.get_env())
     return (summary + f"\n\nReply:  confirm {code}\n"
             f"(expires in {int(CONFIRM_TTL // 60)} minutes; nothing has been sent)")
 
@@ -458,6 +473,11 @@ async def _confirm(args: list[str], sender: str, *, cfg: dict, authed: bool) -> 
         return "That code does not match the order waiting. Check and resend."
 
     STATE.pending.pop(sender, None)
+    import kalshi_auth
+    now = kalshi_auth.get_env()
+    if pending.env and pending.env != now:
+        return (f"Not sent: that order was quoted on {_mode_label(pending.env)} and the "
+                f"app is now {_mode_label(now)}. Quote it again if you still want it.")
     res = await terminal.submit(pending.req, cfg=cfg, authed=authed)
     logger.info("[remote] %s -> %s", pending.req, res.get("message"))
     return ("Sent.\n" + res["message"]) if res["ok"] else ("Rejected.\n" + res["message"])
@@ -471,6 +491,38 @@ async def _cancel(args: list[str], authed: bool) -> str:
     # Cancelling reduces risk, so unlike placing an order it needs no second
     # step — the dangerous direction is the one that spends money.
     res = await terminal.cancel(oid, authed=authed)
+    return res["message"]
+
+
+# ── AI agent approvals ──────────────────────────────────────────────────────
+
+def _mode_label(env) -> str:
+    return {"paper": "PAPER", "production": "LIVE"}.get(str(env or ""), "?")
+
+
+def _agents() -> str:
+    import mcp_server
+    rows = mcp_server.pending()
+    if not rows:
+        return "No agent orders waiting."
+    # The account mode leads each line: paper trades production's tickers,
+    # so without it a practice order and a real-money one read identically.
+    # And the agent: approving is a judgement about THAT agent's record.
+    out = [f"#{r['id']} [{_mode_label(r.get('env'))}] "
+           f"{(r.get('agentName') or 'agent')}: {r['action']} {r['count']} "
+           f"{r['side'].upper()} {r['ticker']} "
+           f"@ {_cents(r['priceCents'])}  ({_usd(r['committedUsd'])})" for r in rows[:10]]
+    out.append("Reply: approve N  or  reject N")
+    return "\n".join(out)
+
+
+async def _agent_decide(cmd: str, args: list[str]) -> str:
+    import mcp_server
+    try:
+        rid = int((args or [""])[0].lstrip("#"))
+    except ValueError:
+        return f"Usage: {cmd} N   (see: agents)"
+    res = await mcp_server.decide(rid, cmd == "approve", via="phone")
     return res["message"]
 
 

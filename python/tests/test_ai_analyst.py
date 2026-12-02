@@ -140,6 +140,77 @@ def test_fair_value_outside_the_tradable_band_is_none():
     assert ai._cents_or_none("41.4") == 41
 
 
+def test_a_value_that_only_rounds_into_the_band_is_none():
+    """Checked before rounding. 0.62 used to round to 1 -- inside the band --
+    and survived as a confident 1c fair value; True is an int to Python;
+    and Infinity (which json.loads accepts) crashed the whole analysis with
+    an OverflowError."""
+    for bad in (0.62, 0.99, 0.5, 99.6, True, False, float("inf"), float("-inf"),
+                "NaN", "Infinity", "62%"):
+        assert ai._cents_or_none(bad) is None, bad
+    assert ai._cents_or_none(1) == 1 and ai._cents_or_none(99) == 99
+    assert ai._cents_or_none(98.6) == 99
+
+
+def test_a_fair_value_given_as_a_probability_is_none_and_unclear():
+    """Invariant 8: the model answered 0.62 for 62%. Not converted -- which
+    unit it meant is a guess -- so no number, no verdict, nothing recorded."""
+    shaped = ai._shape({"fairValueCents": 0.62, "fairValueLowCents": 0.55,
+                        "fairValueHighCents": 0.7, "verdict": "cheap"}, "")
+    assert shaped["fairValueCents"] is None
+    assert shaped["fairValueLowCents"] is None and shaped["fairValueHighCents"] is None
+    assert shaped["verdict"] == "unclear"
+    # A 1.0 beside a probability is 100%, not 1c.
+    shaped = ai._shape({"fairValueCents": 1.0, "fairValueLowCents": 0.9,
+                        "fairValueHighCents": 1, "verdict": "rich"}, "")
+    assert shaped["fairValueCents"] is None and shaped["verdict"] == "unclear"
+
+
+def test_infinity_in_the_reply_is_an_absent_number_not_a_crash():
+    parsed = ai._extract_json('{"fairValueCents": Infinity, "verdict": "cheap"}')
+    shaped = ai._shape(parsed, "")
+    assert shaped["fairValueCents"] is None and shaped["verdict"] == "unclear"
+
+
+def test_a_fair_value_outside_its_own_range_is_none():
+    shaped = ai._shape({"fairValueCents": 41, "fairValueLowCents": 50,
+                        "fairValueHighCents": 60, "verdict": "cheap"}, "")
+    assert shaped["fairValueCents"] is None and shaped["verdict"] == "unclear"
+
+
+def test_a_probability_shaped_answer_never_reaches_the_forecast_ledger(monkeypatch):
+    """The panel's handler records fairValueCents in the scoreboard. A 0.62
+    used to land there as prob_yes 0.01 and score the model on a number it
+    never meant."""
+    import asyncio
+    import forecast_ledger
+    import service
+    recorded = []
+    monkeypatch.setattr(forecast_ledger, "record", lambda **kw: recorded.append(kw) or 1)
+    monkeypatch.setattr(ai, "has_key", lambda p: True)
+    monkeypatch.setattr(ai, "_read_key", lambda p: "sk-test")
+    monkeypatch.setattr(ai, "_call_anthropic", lambda *a, **k: {
+        "text": '{"summary": "s", "fairValueCents": 0.62, "verdict": "cheap"}',
+        "citations": [], "inputTokens": 1, "outputTokens": 1, "costUsd": None})
+    import terminal
+
+    async def _detail(ticker, **kw):
+        return {"market": {"ticker": ticker, "midCents": 50}}
+    monkeypatch.setattr(terminal, "market_detail", _detail)
+    monkeypatch.setattr(service.STATE, "cfg", {"ai_provider": "anthropic"})
+    res = asyncio.run(service._h_ai_analyze({"ticker": "KX-1"}))
+    assert res["ok"], res
+    assert res["analysis"]["fairValueCents"] is None
+    assert res["analysis"]["verdict"] == "unclear"
+    assert recorded == []
+    # The control: a real cents answer IS recorded, so the test above can fail.
+    monkeypatch.setattr(ai, "_call_anthropic", lambda *a, **k: {
+        "text": '{"summary": "s", "fairValueCents": 62, "verdict": "cheap"}',
+        "citations": [], "inputTokens": 1, "outputTokens": 1, "costUsd": None})
+    asyncio.run(service._h_ai_analyze({"ticker": "KX-1"}))
+    assert len(recorded) == 1 and abs(recorded[0]["prob_yes"] - 0.62) < 1e-9
+
+
 def test_a_verdict_without_a_number_behind_it_is_forced_to_unclear():
     """The verdict chip renders next to real prices. 'Looks cheap' with no
     fair value is a naked opinion wearing an analysis's clothes."""
@@ -199,7 +270,10 @@ def test_unknown_model_falls_back_rather_than_travelling_to_the_api():
 
 def test_every_offered_model_is_a_real_option_for_its_provider():
     for provider, models in ai.MODELS.items():
-        assert ai.DEFAULT_MODEL[provider] in models
+        # LM Studio's default is "" -- "whichever model you have loaded" --
+        # because no model id is universal there.
+        if ai.DEFAULT_MODEL[provider] or provider in ai.CURATED:
+            assert ai.DEFAULT_MODEL[provider] in models, provider
         for m in models:
             assert ai.normalize_model(provider, m) == m
 

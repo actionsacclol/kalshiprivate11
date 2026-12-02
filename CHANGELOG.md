@@ -1,5 +1,802 @@
 # Changelog
 
+## 6.5.0 — 2026-12-02
+
+Perps get a real page, every AI app connects in one click, and Stop all
+stops all — including the paths that could quietly turn things back on.
+
+### Perps
+- **Market browser** on the Perps page: every Kalshi perps market (stocks,
+  crypto, metals, indices, energy — about 143 today) with last, bid/ask,
+  index, basis, last funding, 24h volume, open interest and leverage. Public
+  data, so it works in **Paper**. A market with no price shows a dash, never
+  $0. No trade buttons.
+- **Positions & risk** (Live): Kalshi's own estimated liquidation price,
+  how far you are from it, margin, leverage, unrealized P&L and 30 days of
+  funding. Positions within 5% of liquidation are flagged.
+- **The volume farmer stops in time.** It stops for good after $60 of total
+  volume (the signup reward is one-time; every trade past it costs fees), and
+  halts for the day if Kalshi liquidates any perps position.
+- **Maintenance window fixed for winter.** It follows New York time now; the
+  old window ended 50 minutes early from November to March.
+- **Switching to Paper pulls the farmer's live quotes first.** They used to
+  stay on Kalshi's book with nothing managing them.
+
+### AI agents
+- **One-click connect for 9 apps:** Claude Code, Cursor, Claude Desktop,
+  Codex, ChatGPT desktop, Windsurf, Gemini CLI, VS Code (Copilot) and
+  OpenCode. The app writes the entry into that app's config with a dated
+  backup, keeps everything else, and leaves a file it can't read alone.
+- **New tools that save turns:** record several forecasts at once, close a
+  position, cancel all of an agent's own orders, cross-venue comparison and
+  price history — each through the same checks as the one-at-a-time tools.
+- **An agent can still withdraw its own live orders after Stop all** (in a
+  Live account). Nothing else unlocks: no buys, no sells.
+- Unsure Polymarket matches are no longer priced for agents; a batch of
+  wrong tickers no longer slows the whole app's market data; a failed read
+  says why.
+
+### Stop all, and the money between Kalshi's exchanges
+- **Stop all** says so when the engine didn't confirm it, instead of
+  "Stopped" over a backend still trading, and it also takes away an agent's
+  permission to switch engines back on.
+- **Moving collateral between Kalshi's exchanges:** a second order no longer
+  counts money the first already spent; a transfer that timed out counts
+  against the daily cap and isn't repeated; a slow Kalshi can't hold every
+  order up; agents get at most half the daily cap. A switch to Paper while
+  money is moving refuses the order cleanly (nothing was sent).
+- **Cancels reach the right exchange** even when the order's market has to
+  be looked up.
+- Manual trades get a random signal id, not one derived from the clock.
+
+### Other
+- The Kalshi sign-up link is a single link, and it now gives **$55** after
+  your first deposit (was $25).
+
+## 6.4.0 — 2026-10-07
+
+The AI agents release. Your own AI (MCP, HTTP API or in-app Autopilot) is the
+front door: it researches, forecasts and trades, and a scoreboard says whether
+it beats the price before it touches real money. **Paper** replaces Kalshi demo:
+production's real books, imaginary money, no Kalshi account needed. Build your
+own named agents and watch them in the Agent Hub. 6.0.0 was never published as
+a build, so this is the first v6 release and the 6.0.0 notes below ship in it.
+
+### Paper replaces Kalshi's demo exchange
+- **Kalshi demo is gone from the app.** Its markets weren't production's, its
+  books were thin, and new demo accounts barely worked. No demo host, key slot,
+  link or wording remains; keys come from kalshi.com only.
+- **One app-wide account mode: Paper | Live.** Paper (the default) trades
+  Kalshi production's real markets and order books with an imaginary bankroll
+  you choose, and it is the master switch: the bot, 15-minute crypto (every
+  Multi-Run runner), scripts, the Terminal ticket, phone orders, standing
+  rules, AI agents and Autopilot all trade the paper book, and nothing can send
+  a real order. Each engine's own live switch still applies — it can only
+  narrow Live, never widen Paper. A decision is pinned to the mode it was made
+  in, so a Paper ↔ Live switch mid-flight is refused before anything is routed
+  or signed.
+- **No Kalshi account needed for Paper.** Market data comes from Kalshi's
+  public endpoints, unsigned; in Paper the app signs nothing (not even the
+  websocket — prices fall back to REST, labelled as such). Onboarding offers
+  **Start on paper**; adding a key is the step before going live.
+- **Paper fills are honest.** An order fills at once against the real book,
+  level by level, with Kalshi's fee; the rest rests and fills only if the real
+  book later crosses the limit — at the limit, never on a print at its price
+  (queue position is unknowable), and never twice from the same visible
+  depth. Sells beyond what you hold and buys beyond your free paper cash are
+  refused. Positions settle on the real outcome. (An AI agent's order in its
+  own paper trade mode is immediate-or-cancel: it takes what is offered up to
+  its limit and the rest is dropped.)
+- **One paper balance** with a starting amount (it applies at the next Reset,
+  never to a book already running) and **Reset** (Settings → Account,
+  confirmed in-app). Dashboard, My Book, Positions and History show the paper
+  book in Paper, under a **PAPER** pill. Paper and live rows never mix in any
+  view, cap or ownership rule.
+- **Go live** (Settings → Account) verifies your key on a click, names every
+  engine that would start spending, and needs an explicit tick. **Paper** is
+  one click back; its confirm says that Paper also pauses the exits managing
+  any real positions, which stay open on Kalshi. Agents cannot switch the mode
+  or refill the paper bankroll, and the mode never travels in a profile.
+- **Upgrading:** a profile that was on demo opens in Paper. A profile that was
+  on production opens **Live**, with every engine switch exactly as it was —
+  an existing live trader's app does not change behaviour. Old demo keys stay
+  on disk but are never used; old demo history stays in the database, shown
+  under History → Book → "Kalshi demo (retired)" and counted nowhere.
+
+### AI agents over MCP and HTTP
+- **Connect Cursor, Claude Code, Claude Desktop or Codex** to a loopback MCP
+  server inside the app (AI Agents page). One click copies a ready config for
+  each client; the token goes backend → main → clipboard and is never shown on
+  screen. Claude Code configs use `--scope user` (the default scope only loads
+  in the folder the command was run from); Codex connects over HTTP directly
+  (`http_headers`); Claude Desktop goes through the stdio bridge.
+- **A plain HTTP API** (`/api/v1`: list tools, call a tool, an OpenAPI spec)
+  for scripts, n8n, LangChain or anything else that doesn't speak MCP. It is a
+  second door on the same listener with the same Host/Origin/token checks, and
+  every call goes through the same dispatcher as MCP, so it has no rail of its
+  own to drift. Refusals are JSON in the MCP's own words. Off until its own
+  switch; the copy button gives curl and Python examples.
+- **Trade mode: off, paper or live.** Paper fills against the REAL order book
+  with imaginary money and settles on the real outcome — a synthetic book would
+  teach an agent to trade the simulator. Live is its own confirmed switch, runs
+  through the desktop ticket's submit path, and only means real money while
+  the app is Live; in Paper it narrows to paper.
+- **No buy without a forecast, no forecast without an edge.** An agent must
+  record its fair value first, and the order is refused unless it beats the
+  price by your minimum edge after Kalshi's fee. Agent caps (per order, per
+  day, open positions) stack on the terminal's; an agent can only sell or
+  cancel what its own buys filled; every attempt, refused or not, is logged.
+- **Ask me first** (on by default): a live agent order waits for your approval
+  in the app or by phone (`agents`, `approve N`, `reject N`). It is re-checked
+  against the market at the moment you approve, counts against the daily spend
+  cap while it waits, and expires after 10 minutes.
+- **Daily loss stop**: realised losses today plus open losses at the bid. At
+  the limit, agent buys stop for the UTC day; selling to exit never does.
+- **Workbench, each behind its own toggle, all off by default.** *Research:*
+  collected 15m signals/ticks, whale trades, momentum alerts and trade
+  history; bucketed win rates (gross edge vs price paid, said as gross); the
+  Backtest page's own backtesters with a hypothetical config change.
+  *Strategy scripts:* the script guide, validate, backtest, save — always
+  sandboxed and always saved disabled; a separate toggle lets an agent switch
+  on the scripts it wrote, and the Scripts page still decides paper vs live.
+  *Settings:* strategy settings, and — a separate, confirmed toggle — engine
+  on/off, live switches and risk limits. Every config key is classified; the
+  account mode and paper bankroll, credentials, trusted scripts and the
+  agent's own permissions and caps are never changeable by an agent.
+
+### AI agents are the front door
+- **New installs open on AI Agents**, and the sidebar leads with an AGENTS
+  group (AI Agents, Agent Hub) above Manual and Automation. A returning user
+  opens where they left off.
+- **Onboarding: "Connect your AI agent".** Pick Claude Code, Cursor, Claude
+  Desktop or Codex, copy its config, and a live line turns green the moment
+  that client connects or calls. From off, copying switches the agent server
+  on with trading set to **paper** — onboarding can never turn on live. If
+  your agents are already LIVE it says so and leaves the mode alone, and with
+  the agent server off it asks before switching it back on, because under live
+  that is what lets an agent place real orders. "In-app Autopilot" opens the
+  Autopilot quickstart as its own step. Then **Paper or Live**: "Start on paper
+  (no Kalshi account needed)" or add a key. The agent and key steps are
+  skippable.
+- **The AI Agents page leads with the loop**: connect → watch it research (its
+  real tool calls, live) → it trades on paper → the scoreboard says whether it
+  beats the market, per agent.
+- **Connections panel** (AI Agents): one row per connection — Kalshi, AI keys,
+  MCP, HTTP API, Autopilot, Discord/Telegram, the price feed — each with a fix
+  and a link or copy action. Opening it checks local state only; network checks (a
+  signed Kalshi read, your AI provider's key check, a loopback HTTP call) run
+  only on **Run checks**.
+
+### Build your own AI traders
+- **Named agents on the AI Agents page ("Your agents").** Each is your own
+  trader: a name, emoji and colour, a **guide** in your words (how it should
+  think and decide), **decision rules** (categories it may / may never trade,
+  an entry-price band, time to close, YES/NO/both, max contracts per market,
+  max open positions, a minimum edge) and **its own money caps** (per order,
+  per day), plus a paper/live mode. Up to 12. Start from five honest
+  templates (Careful Researcher, Sports Value, Crypto 15m Forecaster,
+  Contrarian, Closing-Soon Grinder) or blank; duplicate, export / import
+  (no token, no id, no mode: an import arrives on paper), switch off, delete.
+- **Every agent has its own token.** The token a request carries decides
+  which agent it is, on MCP, the stdio bridge and the HTTP API. The original
+  token is the built-in **Default** agent's, so every client config copied
+  before this keeps working, unchanged. Connect copies that agent's config
+  (backend → main → clipboard) under its own server name, so two agents can
+  sit side by side in one client. Rotate per agent; deleting or switching off
+  an agent refuses its token at once.
+- **Rules only narrow.** Every rule is enforced in the backend on every buy,
+  with refusals that name the agent ("Sports Sam's rules: only Sports
+  markets"; "…entry at 85¢ is above Sports Sam's 80¢ max"; "…closes in 6.0
+  days; Sports Sam trades ≤48h to close"). An agent's minimum edge below the
+  global one, or caps above the global ones, change nothing; the global caps
+  still bind all agents together. The guide is text for the model and
+  unlocks nothing. Exits are never blocked by a rule.
+- **Ownership is per agent.** An agent may sell or cancel only what IT
+  opened (live by fills, per account mode; paper positions are kept per
+  agent), and a buy must cite a forecast that agent recorded. Legacy orders,
+  paper fills and forecasts belong to Default (idempotent migration).
+  Strategy scripts an agent writes are tagged with that agent: another agent
+  can neither edit nor switch them, and a forecast-only agent (max positions
+  or contracts 0) writes no scripts and changes no engine settings.
+- **Tokens survive restarts and resets of the wrong kind.** A token file is
+  deleted only when an agent present in the previous config main sent is
+  gone from the next one — never because the backend started on defaults or
+  main fell back to defaults on an unreadable settings.json. An unreadable
+  token is never "replaced" by a new one on Connect.
+- **The global trade mode stays the master:** off ⇒ nobody trades, paper ⇒
+  everybody paper, live ⇒ only agents set to live; the rest keep trading
+  paper. And all of it is paper while the app is in Paper.
+- **Personality is delivered:** MCP `initialize` instructions carry "You are
+  <name>", the guide and a plain summary of the hard rules (Default, unchanged,
+  keeps the instructions it always had), and a `get_my_agent` tool returns the
+  same. **Autopilot** has "Run as agent" (panel and quickstart): its prompt
+  carries that agent's guide and rules, every order is held to them, and it
+  refuses to run as a deleted or switched-off agent.
+- **Records per agent:** the scoreboard has a per-agent breakdown
+  (forecasts, settled, skill, verdict), paper P&L per agent, live orders per
+  agent; the activity table, approvals (in the app and the phone's
+  "approve N" text) and the tool-call stream name the agent (its name cleaned
+  and capped like every other stream field). The live status counts agents as
+  live only when the global mode is live AND an enabled agent is set to live,
+  and lists them.
+
+### Go live for agents: one checklist
+- **Go live** on the AI Agents page puts everything that decides whether an
+  agent can spend real money on one screen, each item with its real state and
+  fixable there: the Kalshi key (saved, and verified only when you click
+  Verify), your agents' record, **which agents go live** (a tick per enabled
+  agent with its own record; never every agent by default), caps (with a "Use
+  starter caps" preset of $5/order, $20/day, 3 positions, $10 daily loss),
+  approvals (on by default; turning them off needs its own red confirm), and
+  the account mode — if the app is still in Paper, the same list of armed
+  engines the account's Go live confirms with.
+- **The record is information, not a gate**, and it is never softened. "Not
+  enough settled forecasts yet", "So far it does NOT beat the market price" and
+  "So far it beats the market (n=…)" come from the scoreboard's own thresholds
+  (30 settled markets; two standard errors), read from the agents' rows and not
+  the Analyse button's. Anything short of a real win, or a losing paper book,
+  needs an explicit tick-box before Go live unlocks.
+- **One write.** The final button sends a single `config.update` holding the
+  account mode (only if it must change), `mcpTradeMode: 'live'`, the caps that
+  changed, the approval switch, and each agent's mode — ticked ones live,
+  every other one paper, so the agents that can spend afterwards are exactly
+  the ones the summary named. It never writes the MCP server, Autopilot,
+  permissions, any agent's rules or any other engine. **Back to paper**
+  changes agent trade mode only and leaves the account mode alone.
+- **A red "LIVE: agents can spend real money" bar** sits at the top of AI
+  Agents while the app is Live and an enabled agent is set to live. It reads
+  the same arm as the sidebar status and has a one-click Back to paper.
+- Pure logic in `src/utils/goLive.ts`, pinned by `test/goLive.test.ts`.
+
+### Kalshi keys a beginner can add
+- **Ed25519 Kalshi keys work.** Kalshi's key page now creates Ed25519 by
+  default; the app accepted RSA only, so a beginner who kept the default got
+  "not an RSA private key" for a good key. Both sign exactly as Kalshi
+  documents (Ed25519 over the message; RSA-PSS/SHA-256). The API Keys page
+  shows which type is saved.
+- **Kalshi key wizard** (onboarding's "add my key", API Keys, and Go live):
+  open Kalshi's API key page on kalshi.com, paste the Key ID, then
+  drop, pick or paste the key file. Read in the window as text — no file path
+  ever crosses to the backend. Every screen has Back and "I'll do this later".
+  Saving a key never switches the app to Live; in Paper the result says so.
+- **Paste mistakes are named before saving**, by a shared checker
+  (`shared/kalshiKeys.ts`) that main runs AGAIN on `credentials:save`: Key ID
+  not UUID-shaped, a public key, a password-protected key, missing BEGIN/END
+  lines (repaired when the body alone is a valid key), mangled line breaks,
+  CRLF and `\n` escapes (repaired), quotes and stray whitespace (repaired),
+  the Key ID and key swapped, an EC/OpenSSH key, a truncated or altered
+  body, two keys in one paste, an AI key in the Key ID box.
+- **Saving tests at once, and a failure says what to do**
+  (`verifyCredentials`, `python/kalshi_key_check.py`): unknown Key ID,
+  malformed Key ID, mismatched key pair, computer clock off, key refused,
+  rate limited, Kalshi down, network down — each from what Kalshi actually
+  sends. The plain Test button gets the same sentences. Success reads
+  "Connected to Kalshi · balance $X", with a warning to fund at least $25
+  before trading Live (below that most orders fall under Kalshi's $1 minimum).
+  The signed read runs on your click, and works in Paper without switching
+  the app.
+- The Kalshi key id is registered with the log scrubber as soon as it is
+  saved, not at the next trader-loop restart.
+
+### Autopilot
+- The app can run an agent on a schedule with your own AI key or local model —
+  the same tools and rails as a connected client, nothing more. Off by
+  default, with three budgets checked before every call: runs per day, tokens
+  per day, tool calls per run. Every run is logged with its tokens, cost (where
+  the provider publishes prices), each tool it called and its own report. A
+  model that can't call tools is refused before a run is recorded, and a turn
+  with no usage block (local servers) is counted as an estimate, never as zero.
+- **Quickstart** (Autopilot panel, AI Agents' "In-app Autopilot", and
+  onboarding): provider (with official "get a key" / download links) → key or
+  local server, tested → mission → budget → on, in paper → Run now. Four
+  mission templates written to the rails (forecast first, edge after fees).
+  Light / Standard / Heavy budgets with "at most about $X a day" where a price
+  is published, "free" for local, and no guessed number otherwise. Nothing is
+  written until the last screen, in one `config.update` that can only say
+  paper — it switches agent trading from off OR live to paper, and says so
+  first.
+
+### AI analysis, on your own key or your own machine
+- **Analyse** on any market page gives a fair value and an argument. It runs
+  only on a click (every call is billed to you), has no trade button, renders
+  absent fields to the model as `--` with "not zero" said in words, and turns
+  a fair value outside 1–99 into no number and an `unclear` verdict.
+- **Six providers:** Anthropic and OpenAI, OpenRouter and Google Gemini (your
+  own key), or Ollama and LM Studio on your own machine (no key, no bill).
+  Each is written to its provider — where the system prompt goes, how web
+  search is declared, what a citation looks like, and which failure means
+  "your key is wrong" vs "start the server" — while every reply goes through
+  the same parser. Ollama's context window is set and an overflow refused,
+  because Ollama silently drops the FRONT of an overflowing prompt, system
+  prompt included. Hosts are fixed in the app, local ones on `127.0.0.1`.
+- **Test connection** uses free endpoints (model listings) only, never a
+  billed completion. Keys live in the encrypted credential store, never in
+  `settings.json`, and are registered with the log scrubber; the Gemini key
+  travels in a header, never a URL.
+
+### Forecast scoreboard
+- Every AI fair value — from the Analyse button and from agents — is scored
+  against the market price at the moment it was made, once the market settles.
+  Brier score, paired; one forecast per market; no verdict under 30 settled
+  markets or inside two standard errors.
+- Each forecaster is scored on its own calls: the agent's client is kept
+  apart from its model, and two named agents on the same client and model are
+  two records, here and on the AI Agents page.
+
+### Agent Hub (was Live Visualizer)
+- **Three live scenes**, switchable from the page: *Spaceship* (a crew carries
+  each signal, order and win from room to room), *The Council* (trading
+  personas argue every signal; the gavel delivers what the bot actually did)
+  and *Orbital* (signals arrive as comets, trades orbit on their price lane,
+  settlements go nova or fall into the losses well). Fullscreen and Tour /
+  Cinematic camera. three.js loads only when the page opens, in its own
+  chunks, so startup is unchanged.
+- **Walk it in first person.** *Walk* (Spaceship and Council) drops you into
+  the scene at eye height: WASD to move, the mouse (or ← / →, for a steady
+  pan) to look, Shift to run, the wheel to zoom the lens. Walk out
+  through an **EXIT door** — the stern door on the ship slides open as you
+  come, the Council's vault door spins its wheel — or press Esc, and the
+  camera goes back to the overview. On foot the ship is a ship: full-height
+  walls with big windows (you still see the crew next door, and space through
+  the hull), headers over the doorways and a lit roof — none of which the
+  isometric view draws, so it is unchanged. The crew keep working around you,
+  whoever is speaking at the Council turns to look at you, and the bunker
+  gets its fourth wall. Works in Fullscreen, for recording.
+- **Talk to the crew.** Everyone aboard the Spaceship is somebody now — Ada
+  Vantablack who keeps the noise in a jar, Bo the Unquenched and his ember
+  Gerald, Tess who writes each order a goodbye note, Rex who makes you sign a
+  verbal waiver, Captain Mossy (magnificent) and the rest, thirteen crew and a
+  captain. Walk up to one, press **E**, and talk: they stop what they're
+  doing and turn to you, the answers type out, you pick what to say (1–9, the
+  arrows, or click). They mutter as you pass, too. They talk about their jobs
+  and themselves and never about your money: no crew line carries a number.
+- **Read-only, and it costs nothing.** No scene can place an order, change a
+  setting or start a job. The extra reads are the saved backtest results
+  (never a re-run), Autopilot's status for the Spaceship's bridge (local only,
+  every 20 s while the page is open) and the scoreboard for the Council.
+- **Your agents, as themselves.** Every agent tool call is pushed to the app
+  (`mcp:toolCall`) from the one dispatcher every caller uses — MCP clients, the
+  stdio bridge, the HTTP API and Autopilot — carrying only whitelisted fields
+  (client, agent, tool, ok/refused, a ticker or forecast number, duration);
+  nothing an agent typed is forwarded raw, everything credential-shaped is
+  dropped (case-folded, fragments included), and a looping agent is throttled
+  (the next event says how many calls it skipped). On the Spaceship an agent
+  comes aboard on its first real call as its own crew member — a named agent
+  with its name and emoji on the tag and its colour on the suit — and walks to
+  the room of what that call did: research for market reads, the bridge for
+  forecasts, the backtest chamber, the forge for scripts and settings, the
+  desk for paper/live orders (always labelled); it runs to Risk when a rail
+  refuses, quoting the reason. One agent driven from two clients is one crew
+  member, and an agent that never called never boards.
+- **The Council of real forecasters.** With two or more (agents that called
+  `record_forecast`, and the Analyse button), the seats are theirs: each
+  quotes only its own fair value on the market and the mid it argued against,
+  a seat with no call shows "—", a named agent sits in its own name and colour
+  with a few words of its guide (never a phrase with a digit in it), and WHO
+  CALLED IT? shows each one's real Brier and skill vs the market. The personas
+  remain under two forecasters and behind a "Personas | Your agents" toggle,
+  and score each persona's own rule against real settlements.
+- **Every room shows something that really happened, and idles when nothing
+  did.** An in-app activity feed (memory only, sends nothing anywhere) carries
+  what you and your agents just did into the Spaceship:
+  - *Research Lab*: bot signals and AI analyses ("Claude: Fed cut · fair 58¢ ·
+    cheap"). A traded signal goes to the desk; any other is "skipped".
+  - *Strategy Forge*: script saves, validations, enables and engine
+    auto-disables, applied strategies and profiles, agent script and settings
+    edits.
+  - *Backtest Chamber*: a backtest finishing anywhere in the app plays back its
+    real equity curve with its real numbers ("15m · Sniper · 30d · 412 trades ·
+    +1.6¢/ct ✓"). Between runs it shows the last saved results as a still.
+  - *Optimizer*: a Coin Optimizer run's result, and a scheduled runner
+    switching strategy at the top of the UTC hour ("14:00 UTC BTC → Sniper").
+  - *Trading Desk*: bot, script, manual and AI-agent orders, each labelled;
+    paper agent orders never fly to Kalshi.
+  - *Vault / Risk*: settlements, standing rules firing, the daily stop.
+  - *Bridge*: agent approval requests and answers, Autopilot runs.
+  - *The Council*: the Quant quotes a real AI read on the very market being
+    debated; *Orbital* logs manual and agent orders.
+  Open the hub after running a backtest elsewhere and it replays the last
+  three minutes as quick beats. With nothing happening the crew wander and
+  work their stations and say nothing — no timer re-"runs" saved backtests,
+  cycles saved schedules, forges a fake strategy chip or makes the captain
+  chat.
+- **Only real numbers.** A win rate with no settled trades, a session P&L with
+  no baseline, a backtest nobody ran: all shown as a dash, never a zero or a
+  made-up verdict. With no keys and no signals the scenes idle.
+- **PAYDAY is earned.** The celebration fires on a real settlement of at least
+  $25 (or 2% of your balance, if that's more), or when the session P&L reaches
+  a new +$100 step — with the real amount, at most once a minute. The Wins /
+  Losses pots count this session's settlements only, once each.
+
+### App tour and Replay onboarding
+- **A spotlight tour of the app.** It dims the window, rings each sidebar
+  tab in sidebar order (AI Agents through About), then the wallet card,
+  the armed-engine status, Start/Pause trading and the info button.
+  Each stop is a glass card with one or two plain sentences on what the tab
+  is for, a step count, Back / Next / Skip tour, and "Go there" for tabs.
+  Arrow keys and Enter move, Esc closes, focus stays in the card and goes
+  back where it was. The card flips side so it never leaves the screen and
+  stays clear of the title bar (a window drag region that would swallow its
+  clicks); a tab that isn't on screen (a folded group) is skipped. One
+  box-shadow does the dimming and the cutout, nothing runs per frame, and
+  reduced motion drops the transitions. No new dependency.
+- **An ⓘ button next to AUTH OK / AUTH NEEDED** starts the tour. After the
+  first onboarding only, a one-time "Take a 1-minute tour of the app?" prompt
+  (Start / Not now); the tour never starts by itself.
+- **Settings → App preferences → Getting started: Replay onboarding** (and
+  Take the tour). A replay is UI state: it resets nothing (disclaimer,
+  settings, keys, profiles, the page you were on), can be closed at any
+  step, shows the disclaimer as already accepted and read-only, and writes
+  only what you explicitly do in a step, as on first run.
+- **Onboarding opens once after this update** for everyone upgrading.
+  It used to open only while the disclaimer was unaccepted, so nobody coming
+  from 6.0 ever saw the new setup. It comes up as a replay marked "New in this
+  version": closable at any step, the disclaimer shown as already accepted,
+  nothing written unless you act in a step, and you stay on your page. Closing
+  or finishing it records it as seen, and then the one-time tour offer
+  follows. A future version can bring it back by raising
+  `ONBOARDING_REVISION` (`shared/onboarding.ts`).
+- **Onboarding's Continue button was cut off in a smaller window.** The panel's
+  layout class lost to the glass panel's inline `display`, so the middle never
+  scrolled. Fullscreen had room for everything; a normal window clipped the
+  footer.
+- Tests pin every tour stop to a target the Sidebar, TopBar and TitleBar
+  render (stable `data-tour` ids), derive the stop order from the Sidebar's
+  nav (a new tab without a stop fails), and cover the replay writing nothing
+  and the prompt showing once.
+- **A video guide to AI agents** (1:35, voiced, captions burned in). Mossy
+  walks through connecting an agent, naming agents and their rules, paper
+  first, the forecast-and-edge rule every buy has to pass, the scoreboard,
+  going live with approvals, and the Agent Hub, on real screens from the app.
+  It's on the onboarding welcome step and behind **Video guide** on the AI Agents
+  page. It ships inside the app (about 10 MB) and plays offline; nothing is
+  fetched.
+
+### Removed: built-in strategy presets and the Secret Strategy
+- **The preset cards are gone from Strategies** (Edge Stack, Sports Momentum,
+  Crypto Whale), along with their ranking and backtested-edge chips. Those
+  chips came from a small in-sample history; the later 13.7k-signal audit
+  measured the whale leg net-negative after fees and the momentum leg at zero,
+  and a ranked card with a green number is what a new user sizes money off.
+  The page now holds only strategies you or your AI made: save the current
+  settings, apply, rename, update, export, delete, and a new Import (which
+  adds without applying). An empty page explains the three ways to make one:
+  tune Settings and save, write a script on Scripts, or let an agent with
+  "Change strategy settings" on tune it. The machinery went with them:
+  `electron/system/strategies.ts`, the `config:listStrategies` /
+  `config:applyStrategy` IPC, the preset branch of `profiles:apply`,
+  `StrategyPreset`, and the unused Python mirror (`STRATEGY_PRESETS`,
+  `strategy_full_config`). The 15m crypto presets are a different feature and
+  stay.
+- **The Secret Strategy (gambling mode) is gone.** It skipped every trading
+  gate and traded each fresh signal on a 10% random roll. The engine path in
+  `trader.py`, the `gambling_mode` / `gambling_trade_probability` config keys
+  (and their agent classification), and the Agent Hub roulette wheel are
+  removed.
+- **Migration.** Old `settings.json` files and saved profiles load cleanly
+  (`electron/system/legacy-settings.ts`, pinned by `test/legacySettings.test.ts`):
+  - an `activeProfileId` naming a removed preset becomes "none";
+  - `gamblingMode` / `gamblingTradeProbability` are dropped on load, on
+    profile import, and from any patch or replace. Where `gamblingMode` was
+    on, the gates the Secret Strategy threw open (confidence 0, edge -1000,
+    entry 1..99c, contrarian off) are raised back to at least the defaults,
+    since dropping only the flag would have turned a 10% coin flip into
+    "trade every signal". A running config that had it on is also disarmed
+    (auto-trading off), so re-arming is your call. The backend drops both
+    keys too (`merge_with_defaults`), and a test pins that a cfg still saying
+    `gambling_mode: True` trades exactly like one without it.
+  - A config left by a removed preset otherwise keeps running as it was.
+    Edge Stack's hidden per-source category lists (`allowedWhaleCategories`,
+    `allowedMomentumCategories`) stay in force and stay named by the
+    Dashboard warning; re-picking categories in Settings or applying any
+    saved strategy or profile clears them. Those keys are still live because
+    an agent with "Change strategy settings" on can set them, so saved
+    strategies still neither capture nor restore them.
+
+### Liquid-glass interface
+- The whole app sits on a slow, living backdrop and its chrome is glass that
+  actually refracts it: title bar, sidebar (with a gliding selection lens), top
+  bar, stat tiles, dialogs, toasts and every tab strip. Tables keep a
+  near-solid backing so rows stay easy to scan.
+- Built for frame rate: lens maps are 64px (larger ones made Chromium
+  re-decode them every frame — 13–21 fps), colour dispersion is reserved for
+  the selection lenses, and repeated surfaces use a CSS frost instead of an
+  SVG filter. `localStorage['krypt.glass'] = 'frost'` turns live glass off.
+
+### README rewritten agents-first
+- It leads with connecting your own AI, the paper → scoreboard → Go live path,
+  the rails, and a "Get started in 5 minutes" that starts on Paper with no
+  Kalshi account. The terminal, bot, 15m crypto, scripts, Agent Hub and remote
+  control move to "Also included". Corrected claims: Discord Rich Presence was
+  called optional (it is always on while Discord runs), profiles were said to
+  carry Discord webhooks (they no longer do), the badges listed Windows only
+  (CI also ships macOS and Linux), and credential encryption is now stated per
+  OS (DPAPI on Windows, user-only files elsewhere).
+
+### Fixes
+- CI now runs the renderer (vitest) suite as well as typecheck and pytest.
+- **A shared profile could arm live trading or leak your setup.** Profiles
+  carried every main-engine key, so applying an imported "settings" file could
+  set agent trade mode to live with approvals off, open the HTTP API, enable
+  remote trading or live scripts, or raise the manual order caps — and an
+  exported profile carried your Discord webhook URLs (anyone with the file
+  could post to your channel), your Discord user id and Telegram chat id. The
+  account mode, paper bankroll, agent, Autopilot, remote, AI-provider,
+  webhook, live-switch, perps-farmer and terminal-cap settings are now never
+  applied from, imported with or exported in a profile, and new profile
+  snapshots store webhooks blank. Applying a profile patches only its own
+  engine's settings, so the rest of your setup is left as it was.
+- **History "P&L per run" could colour a losing run green.** The bars were
+  drawn oldest-first but their colours were mapped newest-first.
+- **Analyse always failed.** `_h_ai_analyze` called `terminal.market_detail`
+  without its keyword-only `authed`, so every click raised `TypeError` before
+  reaching the provider.
+- **Every Anthropic call failed, Analyse and Autopilot alike.** The client the
+  app hands the SDKs (so their calls are counted on the Privacy page) was an
+  `httpx.Client`; anthropic 1.x requires an `httpx2.Client` and raised
+  `TypeError` before sending anything. Both SDKs now get an `httpx2` client
+  that is closed after each call, `httpx2` is pinned, and the real SDK clients
+  are built and exercised offline by a test and by the build's `--selftest`.
+- **New Gemini keys failed on the default model.** Google now serves the 2.5
+  models only to keys that used them before; the default and suggestions are
+  current models (`gemini-3.8-flash`, `gemini-3.5-flash-lite`,
+  `gemini-3.1-pro-preview`), a saved 2.5 choice is kept, and a model error
+  carries Google's own reason.
+- **Test connection said OK for a model the key can't use.** It now fails, and
+  names the problem, when the selected model isn't in the provider's listing.
+- **Gemini Autopilot got a 400 on its first turn** with the research or
+  settings tools on: a config-patch argument (an object with no fixed keys) is
+  invalid in Gemini's schema. It is now declared as a JSON string and decoded
+  back before the tool sees it.
+- **A fair value given as a probability became a confident 1¢.** `0.62` rounded
+  into the 1–99 band, kept its "cheap" verdict and was scored in the forecast
+  ledger as 1%. Fractional, boolean, infinite and self-contradictory fair
+  values are now absent, the verdict is `unclear`, and nothing is recorded;
+  `Infinity` in a reply no longer crashes the analysis.
+- **Run checks tested the default AI model, not yours**, so an Ollama user
+  with a different model pulled got a red row and was told to paste a key.
+  It now tests your provider and model, and a local failure points at the
+  local server.
+- **Run checks sent every saved AI key to its provider**, though the Privacy
+  page says only the selected one is contacted. Now only the selected
+  provider is tested; the others say they were not.
+- **LM Studio's context guard trusted the wrong window.** It read the model's
+  architectural maximum when the model wasn't loaded, from a listing up to 10
+  minutes old. It now uses only the loaded context, re-reads a stale or
+  unloaded listing, and assumes 4k when LM Studio won't say.
+- **An OpenRouter error mid-run was recorded as a successful run.** An error
+  inside a 200 (or a reply cut off before saying anything) now ends the run
+  as an error, with its tokens still counted against the budget.
+- **The backend bundle no longer ships the AI SDKs' source files** (1,379 for
+  anthropic alone, paths that could exceed Windows' MAX_PATH in a deep
+  install folder); it collects their modules only.
+- **The Intel mac installer targeted a retired runner** (`macos-13`); it now
+  builds natively on `macos-15-intel`.
+- **Agent orders sent at once walked past the money caps.** Each HTTP
+  connection vetted on its own, so five simultaneous `place_order` calls all
+  read "$0 spent" and all went to Kalshi ($41.85 against a $10 daily cap); two
+  approvals clicked together did the same, and so could the position cap, the
+  loss stop and paper cash. Vet → send → record is now one critical section,
+  and an order being approved still counts toward today's spend.
+- **An agent could sell your own contracts.** Its sell allowance counted the
+  buys it *asked* for, so a 1¢ buy that rested unfilled — or was cancelled —
+  let it sell that many of the contracts you bought by hand. It now counts
+  what its buys actually filled (re-read from Kalshi's fills before a sell),
+  and a resting sell keeps counting in full until it is cancelled.
+- **Practice trades could count toward real ones.** Agent ownership, spend and
+  position checks ignored which account an order was placed on, so contracts
+  an agent bought in practice could authorise it to sell the same number of
+  your real ones after a switch — Paper trades production's own tickers, so
+  the rows look identical. All of them are now scoped to the account mode the
+  app is in, old demo rows count toward nothing, and a forecast recorded
+  against the retired demo exchange can't back any buy.
+- **An approval queued in one account mode could execute in the other.**
+  Approving now refuses an order queued in a different mode than the app is
+  in now (nothing is sent; it can only be rejected), and every waiting order
+  shows PAPER or LIVE — in the app and in the phone `agents` listing. A phone
+  order quoted in one mode is likewise refused in the other.
+- **An approval whose re-check errored stayed "deciding" forever.** It is now
+  closed as failed (nothing sent) or unknown (the send errored; still counted
+  against the caps until you check Kalshi), and a row left mid-decide by a
+  restart reads as failed.
+- **The "spend real money" dialog said orders go through without asking**,
+  even though each live agent order waits for approval by default. It now
+  says what will happen under your approval setting.
+- **Multi-Run live runners ignored the 15m "Real orders (LIVE)" switch.** A
+  runner set to live placed real orders with that switch off, and the live
+  banner, the mode pill and both Stop buttons read only the switch — so none
+  of them showed it, and Stop did not stop it. The switch is now the master:
+  a runner's live mode can only narrow it, and turning it off stops every
+  runner. The banner names the live runners, the 15m page shows LIVE / PAPER /
+  MONITOR by what is actually trading, and Multi-Run marks each live runner
+  as "Real orders" or "Waiting for 15m LIVE" and asks before a runner starts
+  spending.
+- **Switches could show ON for a setting that was OFF.** The glass switch
+  moved its thumb to the value a click asked for, so a cancelled "Go LIVE?"
+  confirm, a refused config write or a rolled-back edit left it on the wrong
+  side, and the next click asked to turn ON a switch that looked on already.
+  It now only ever shows the value it is given.
+- **A press longer than ~170 ms on a switch's thumb did nothing.** Any press
+  and release that isn't a drag now toggles, however long it is; Space, Enter
+  and the disabled state behave as before.
+- **Turning Scripts' Paper mode off while "Scripts live" was on went straight
+  to real orders** with no confirm (the master switch skips its confirm while
+  Paper mode is on). It now asks, naming the account.
+- **Switching to real money only mentioned the main bot.** The Go live confirm
+  (Settings → Account, and the agents' Go live while the app is in Paper) now
+  lists every arm that becomes real money: the main bot, 15m LIVE or live
+  runners, agents set to live (with the approval state and Autopilot), live
+  scripts, the perps farmer and remote trading.
+- **The Settings "Auto-trading enabled" switch skipped the live confirm** and
+  the check that the backend accepted the change. It now goes through the
+  same path as the top bar's Start/Pause.
+- **The sidebar said PAUSED while other engines traded.** It read only the main
+  bot. The wallet status now names every armed engine ("LIVE · 15m · agents ·
+  scripts"), and in Live the top bar carries a red LIVE pill listing the
+  real-money engines, with details in its tooltip. Both read config only, so
+  there's no new polling.
+- **One crashing page could white-screen the app on every launch.** There was
+  no error boundary, and the app reopens the last page. The page area now has
+  one ("This page crashed": go to Dashboard, try again, reload), and the top
+  bar and banners stay up. A page that crashes is never remembered as the page
+  to reopen, and an unknown stored page id opens AI Agents. Each 3D scene has
+  its own boundary and shows "3D view unavailable" when it fails (no WebGL, a
+  chunk that won't load).
+- **The Agent Hub and the background kept rendering while minimized or in the
+  tray.** Main now tells the renderer when the window is minimized or hidden,
+  and the 3D render loop and every CSS animation pause until it's back.
+  Background throttling stays off, so the app's state polls stay fresh in the
+  tray.
+- The `.krypt-hint` text style used under several inputs was never defined, so
+  those hints rendered at body size; it now matches the help text.
+- `src/hub/text.ts` held a raw NUL byte, which made git treat it as binary.
+
+### Pre-release audit: what four reviewers found, and the fixes
+Four independent reviews (paper money path, AI agent rails, first-run UX,
+packaging/upgrade) ran against the finished release. None found a way to send
+a real order from Paper; these are what they did find.
+
+**Money path**
+- **A network blip could fill a resting paper order twice from the same
+  offer.** A failed public book read came back as an *empty* book, which reset
+  the order's seen depth, so the next good read counted the same offer as new.
+  An unreadable book is now `None` (`kalshi_api.read_orderbook`) and is
+  skipped; resting orders on the same level share the depth already taken; an
+  older sweep read can't be applied after the entry fill. Fills are booked one
+  row per price level, so the ledger's cost matches paper cash.
+- **A live agent approval could fill on paper, then let that agent sell your
+  real contracts.** If you pressed Back to Paper while an approval was being
+  re-vetted, the send used whatever mode was current, but the row was recorded
+  as a live fill — counted later as contracts the agent "owned". Agent sends,
+  approvals, manual-ledger writes and every engine cancel/re-read after an
+  await now carry the scope they were decided in.
+- **The trade ticket names the mode it was filled in.** A ticket priced in
+  Paper and sent after a switch to Live (or the reverse) is refused: "The app
+  switched to Paper/Live — check the ticket again."
+- **Switching to Live no longer lets anything sign before the key checks
+  out.** `auth_ok` is false until the balance read succeeds, on a switch and at
+  boot.
+
+**AI agents**
+- **Expired approvals stopped using up the daily caps.** An ignored approval
+  expired on screen but kept counting all day, so one agent's ignored queue
+  could block every other agent.
+- **The daily loss stop fails closed.** A position with no bid, or whose read
+  failed, now counts at its full cost instead of as no loss; if the live
+  portfolio can't be read at all, buys are refused (exits never are).
+- **A deleted or switched-off agent's paper positions no longer block the
+  others,** and its card offers "Also close its N paper positions".
+- **Settings → Reset no longer deletes your agents.** It reset the whole
+  config, so every named agent, its guide and its token went with it (and the
+  client configs pointing at those tokens broke). Reset now covers the bot's
+  own settings only, the same slice a profile carries, and the dialog lists
+  what resets and what is kept. Token files are pruned only when you delete an
+  agent yourself.
+- Rate limits are per agent under a shared ceiling, so one looping agent can't
+  starve the others. Another agent's forecast id gets the same answer as a
+  missing one. Model labels are kept per agent, not per client. Deleting the
+  agent Autopilot runs as turns Autopilot off instead of quietly running it as
+  Default. An agent card no longer shows a red LIVE badge while the app is in
+  Paper.
+
+**What you see**
+- **Unknown is a dash, not $0.00.** With no key, a failed key or a stopped
+  engine, the balance read as $0.00 — and the Dashboard then reported an
+  all-time loss computed from that zero. No P&L is computed from an unknown
+  balance now. Same for win and hit rates over zero trades, open trades with
+  no P&L yet, and agent counts that haven't loaded.
+- **Paper and real money are kept visibly apart.** Positions has a book picker
+  and a PAPER/LIVE badge on every row ("open", not "live"); Dashboard's recent
+  resolutions show the current book; shared stats text and the stats card say
+  paper outside Live; the tray's Resume never arms Live trading — it opens the
+  Dashboard instead.
+- **Errors read as sentences.** No more "Error invoking remote method …:
+  ValueError: …" — the backend sends a plain message plus a code, and every
+  toast goes through one helper.
+- **Closing the window says the app is still running** in the tray (once), and
+  there is a real Quit in the title bar and in Settings.
+- **One-click "Add to Claude Desktop" / "Add to Codex".** The app writes its
+  entry into the client's config itself, after a timestamped backup, keeping
+  every other entry and refusing a file it can't parse. In-app Autopilot is
+  listed first for anyone without Claude Code or Cursor.
+- Onboarding shows the disclaimer before the agent step, so nothing switches
+  on before the risks are accepted; onboarding and the tour have their own
+  crash guards; a failed startup read can no longer skip onboarding.
+- The Guide gained "Paper vs Live" and "AI agents, in plain words", and lost
+  buttons and presets that no longer exist.
+- The Connections panel no longer flags an AI provider you never set up.
+
+**Hardening and packaging**
+- Renderer input to the backend is clamped on the remaining channels (filters,
+  backtest configs, scripts, the optimizer, market links); "show in folder"
+  takes no path any more, and the unused `config:replace` channel is gone.
+- The installer workflow refuses a tag that doesn't match package.json — the
+  release is named from package.json, so a stale version would have
+  overwritten the previous release's installers.
+- `capturetrail` is pinned in the frozen build; CI installs with `npm ci`.
+
+### Trading across Kalshi's exchanges
+Kalshi keeps your cash per exchange (general, crypto, combos, tennis &
+baseball) and does not move it between them for you, so cash on general could
+not back a crypto order — the 15-minute engine skipped every entry, and
+anything else trading outside the exchange the money sat on was refused.
+
+- **The app moves the shortfall before a live buy.** If the market's exchange
+  can't cover the order (price plus a fee allowance), just the difference is
+  moved from the exchange with the most cash, then the order goes. Every
+  engine gets it — the auto-trader, 15-minute crypto, scripts, standing rules,
+  the ticket, phone orders and AI agents — because it sits on the one live
+  order path. On by default in Live (Paper has one pool of money); switch it
+  off on the cash-by-exchange card, where the daily cap ($1,000 to start) is
+  set too. Sells never wait on it. A transfer is never retried, and every
+  move is logged and kept in the database.
+- **AI agents can move funds themselves** with a new `move_funds` tool — live
+  agents only, between your own exchanges, within the same daily cap.
+  `get_status` now shows a live agent how your cash is split.
+- The 15-minute engine sizes from the whole account when funds can be moved.
+- **Cancels reach orders on every exchange.** Kalshi's cancel defaults to the
+  general exchange, so a resting order on crypto, cancelled by id, came back
+  "not found" and kept resting — the 15-minute engine's stale-order and
+  exit-chase cancels included. Every cancel now names the order's market so
+  Kalshi routes it. Verified on a real account: an order on the crypto
+  exchange funded by the rail, cancelled, the money moved back.
+- Moved money is waited for: Kalshi accepts a transfer a moment before the
+  destination can spend it, so the order goes once the funds show (up to a
+  few seconds).
+
+### Real-key smoke test
+The installed build was then run against a real Kalshi account: paper trades,
+a signed balance read, a resting live order and its cancel, and a live 1-contract
+buy and sell. These fixes came out of it:
+
+- **A sold contract was booked at the other side's price.** Kalshi's fills now
+  report the outcome a fill leaves you holding (`outcome_side`: selling YES
+  produces "no"), and the deprecated `side` follows it. A YES sold at 1c was
+  read as a NO fill at 99c, and the trade history booked **+$0.96 of profit on
+  a trade that lost 2c**. Fills are now priced on the side of the order the app
+  placed. This affected every terminal sell — the ticket, stop/take rules,
+  phone orders and live agent exits; the 15m engine already handled it.
+- **"Kalshi has no market called …" for a market that exists.** Right after a
+  burst of searches, Kalshi's rate limit parked the public API, and the market
+  page reported every failure as a missing market. A rate limit (429) also
+  counted as "missing" in the check that refuses stop-losses on unknown
+  markets. Missing now means Kalshi said so; anything else says to try again.
+- **A live fill no longer shows as a gain for a few seconds.** The new
+  position was paired with the cash from before the fill until the next
+  balance poll (+$0.02 on a 2c buy); the balance is re-read right after a fill.
+
+- **No more "-$1.18 / -100%" for the first seconds on Live.** Until the first
+  balance read landed — at every launch and every switch to Live — the
+  snapshot carried a placeholder $0 cash against the stored session baseline.
+  The backend now says `balanceKnown: false` until it has read the balance,
+  and everything computed from it is a dash until then. The stats webhook
+  skips a post rather than send that zero.
+- **Kalshi's order rejections read as sentences.** A refused order showed
+  `HTTP 403: {'error': {'code': ...` in the toast; it now shows Kalshi's own
+  message. Kalshi now requires a **location check for API trading**: when it
+  is missing or expired, the app says to verify your location in the Kalshi
+  app or on kalshi.com and resend — nothing in the app's settings can do it.
+
 ## 6.0.0 — 2026-08-25
 
 The "trade it yourself" release. Everything up to 5.0 answered *should the bot act

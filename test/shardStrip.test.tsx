@@ -45,7 +45,7 @@ const mount = (props: Partial<Parameters<typeof ShardStrip>[0]> = {}) => render(
   <ToastProvider>
     <ShardStrip
       shards={shards}
-      transferUrl="https://demo.kalshi.co/account/exchange-indexes"
+      transferUrl="https://kalshi.com/account/exchange-indexes"
       {...props}
     />
   </ToastProvider>,

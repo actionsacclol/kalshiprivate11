@@ -1,6 +1,8 @@
 # Krypt Trader — State of the Program
 
-**Version:** 6.0.0 (beta) · **Snapshot date:** 2026-08-26 · **Branch:** `main`
+**Version:** 6.4.0 (beta), release prepared 2026-10-07 · **Branch:** `v6-ai-agents`
+(to be merged into `main` and tagged `v6.4.0`) · **Measurements:** the counts in §1,
+§8 and §10 are from the 2026-08-26 snapshot and have not been re-measured since
 **License:** MIT · **Platform:** Windows primary; Linux/macOS built but less tested
 
 This is the single place that describes what exists, how it is put together, how
@@ -18,7 +20,7 @@ below was measured, not remembered.
 | Renderer/Electron unit tests | `npm test` (vitest) | **31 passed**, 2 files |
 | Backend tests | `npm run py:test` (pytest) | **852 passed**, 46 files, ~22s |
 | Everything | `npm run test:all` | green |
-| Packaged installer | `npm run dist` | `release/Krypt Trader-Setup-6.0.0.exe` present |
+| Packaged installer | `npm run dist` | `release/Krypt Trader-Setup-6.4.0.exe` (CI builds it on the `v6.4.0` tag) |
 | `TODO`/`FIXME` markers in first-party source | grep | **0** |
 
 Scale of the thing:
@@ -36,14 +38,14 @@ Scale of the thing:
 | SQLite tables | 18 |
 | Catalogued outbound hosts | 18 |
 
-> ⚠️ **The entire v6.0.0 release is uncommitted.** `git log` still ends at
-> `8c1c4e0 v5.0.0`. Working tree: 42 modified files (+4,764 / −684) and 34
-> untracked paths totalling **~17,840 lines** — including whole subsystems
-> (`terminal.py` 4,056 lines, `remote*.py`, `crossvenue.py`, `logscrub.py`,
-> `sanitize.ts`, `shared/market.ts`, the entire `src/components/terminal/`
-> directory, `src/pages/Terminal*.tsx`, `Remote.tsx`, `Privacy.tsx`, and
-> `vitest.config.ts` + `test/`). This is the single largest risk in the project
-> and it is not a code risk — it is a "one bad `git clean`" risk. See §9.
+> **Where the code lives.** Everything since v5.0.0 is committed on the branch
+> `v6-ai-agents`: the v6.0.0 snapshot (`d01209a`: terminal, remote control,
+> privacy rework, AI analysis, MCP agents), then AI agents as the front door,
+> the HTTP API, the extra AI providers, the Agent Hub, named agents, and the
+> Paper | Live account mode that replaced Kalshi demo. v6.0.0 was never tagged
+> or released; **v6.4.0** is the first v6 release. `main` still ends at
+> `8c1c4e0 v5.0.0` (the newest tag is `v5.0.0`) until `v6-ai-agents` is merged
+> into it and tagged `v6.4.0`. See §9.
 
 ---
 
@@ -186,9 +188,11 @@ nothing crashes.
 
 ## 5. Safety model
 
-**Defaults ship cold.** Kalshi **demo** environment, auto-trading **off**;
-`crypto15m` and Scripts each have their own separate live switch, also off. Three
-deliberate actions are required before real money moves.
+**Defaults ship cold.** **Paper** account mode (Kalshi's real prices,
+imaginary money, no Kalshi account needed), auto-trading **off**; `crypto15m`
+and Scripts each have their own separate live switch, also off. Paper is the
+master: in Paper nothing anywhere can send a real order. Real money needs a
+Kalshi key, the Go live checklist, and the engine's own switch.
 
 **Money rails** (all enforced in the backend, not the renderer — the renderer
 confirms, the backend refuses):
@@ -216,11 +220,10 @@ written atomically at mode 0600, with a marker (`#KRYPT-DPAPI-v1`) and a binary
 write mode — text mode would rewrite `\n` → `\r\n` and corrupt both the marker
 and the RSA PEM. Never sent anywhere but Kalshi.
 
-**Outbound hosts (18, all catalogued and shown in-app on the Privacy screen):**
-`api.elections.kalshi.com`, `demo-api.kalshi.co`, `external-api-ws.kalshi.com`,
-`external-api-ws.demo.kalshi.co`, `external-api-margin-ws.kalshi.com`,
-`external-api-margin-ws.demo.kalshi.co`, `external-api.kalshi.com`,
-`external-api.demo.kalshi.co`, `advanced-trade-ws.coinbase.com`,
+**Outbound hosts (14, all catalogued and shown in-app on the Privacy screen):**
+`api.elections.kalshi.com`, `external-api-ws.kalshi.com`,
+`external-api-margin-ws.kalshi.com`, `external-api.kalshi.com`,
+`advanced-trade-ws.coinbase.com`,
 `api.coinbase.com`, `api.hyperliquid.xyz`, `min-api.cryptocompare.com`,
 `api.coingecko.com`, `discord.com`, `gateway.discord.gg`, `api.telegram.org`,
 `gamma-api.polymarket.com`, `clob.polymarket.com`. The panel also reports
@@ -361,8 +364,8 @@ have no proven edge. The sandbox docstring says it is not a security boundary.
 The remote docstring names what it cannot protect against. That is rare and worth
 protecting.
 
-**Safe defaults are actually safe.** Demo + off + off + off. Nothing trades by
-accident.
+**Safe defaults are actually safe.** Paper + off + off + off. Nothing trades
+real money by accident.
 
 **Zero `TODO`/`FIXME` in first-party source.** Work gets finished or gets a test.
 
@@ -421,11 +424,10 @@ tell you anything about the trades the gates rejected.
 
 ### P0 — do before anything else
 
-1. **Commit v6.0.0.** ~17.8k lines of untracked new code plus +4.7k lines of
-   modified tracked code exist only in the working tree. A `git clean -fdx`, a
-   disk failure, or a mistaken `git checkout .` destroys the release. Stage,
-   commit, tag `v6.0.0`, push. Everything else on this list is subordinate to
-   this.
+1. **Merge and tag v6.4.0.** The release is committed on `v6-ai-agents`;
+   merge it into `main`, tag `v6.4.0` (the installer workflow refuses a tag
+   that doesn't match `package.json`), and push. Until then `main` and its
+   newest tag still describe v5.0.0.
 
 ### P1 — soon
 

@@ -6,8 +6,12 @@ export default {
         krypt: {
           black: '#000000',
           void: '#0A0A0F',
-          surface: '#11111A',
-          surface2: '#171722',
+          // Translucent on purpose: the app now sits on a living backdrop
+          // (GlassBackdrop), and an opaque surface is a hole in it. Tailwind
+          // keeps an explicit `/NN` modifier working on rgb()-with-alpha
+          // tokens, so `bg-krypt-surface/95` still means 95%.
+          surface: 'rgb(17 17 26 / 0.86)',
+          surface2: 'rgb(28 27 42 / 0.74)',
           border: 'rgba(255,255,255,0.08)',
           borderHi: 'rgba(255,255,255,0.16)',
           muted: '#A1A1AA',

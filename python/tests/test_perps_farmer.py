@@ -386,12 +386,12 @@ def test_poll_fills_parses_kalshi_margin_shape(fresh_db, farmer, monkeypatch):
     assert farmer.inventory_cc == -100
 
 
-def test_demo_env_uses_suffixed_ticker(fresh_db, farmer, monkeypatch):
+def test_production_quotes_the_plain_ticker(fresh_db, farmer, monkeypatch):
     fake = _FakePapi()
     _wire_fakes(monkeypatch, farmer, fake, _fresh_quote())
-    monkeypatch.setattr(kalshi_auth, "get_env", lambda: "demo")
+    monkeypatch.setattr(kalshi_auth, "get_env", lambda: "production")
     asyncio.run(farmer.farm_tick(CFG))
-    assert all(p["ticker"] == "KXBTCPERP1" for p in fake.placed)
+    assert all(p["ticker"] == "KXBTCPERP" for p in fake.placed)
 
 
 # ───────── fee gate (only farm when the maker fee is worth it) ───────────────
@@ -444,3 +444,108 @@ def test_fee_gate_allows_when_measured_fee_below_cap(fresh_db, farmer, monkeypat
     asyncio.run(farmer.farm_tick(cfg))
     assert farmer._maker_fee_bps is not None and farmer._maker_fee_bps < 2.0
     assert {p["side"] for p in fake.placed} == {"bid", "ask"}
+
+
+# ───────── maintenance window follows Eastern time ───────────────────────────
+
+def test_maintenance_window_moves_with_daylight_saving():
+    """3-5 AM ET is 07:00-09:00 UTC in summer but 08:00-10:00 UTC in winter.
+    It used to be hardcoded to July's offset, so on a winter Thursday the
+    farmer quoted into the maintenance books from 09:10 to 10:00 UTC."""
+    if pf._maint_zone() is None:
+        pytest.skip("no time-zone data in this Python (the fail-closed test covers it)")
+    winter = lambda h, m: datetime(2026, 12, 3, h, m, tzinfo=timezone.utc)   # Thursday, EST
+    summer = lambda h, m: datetime(2026, 7, 9, h, m, tzinfo=timezone.utc)    # Thursday, EDT
+    assert pf.in_maintenance_window(winter(9, 30)) is True     # the hour the old code missed
+    assert pf.in_maintenance_window(winter(10, 5)) is True     # padded end
+    assert pf.in_maintenance_window(winter(10, 15)) is False
+    assert pf.in_maintenance_window(winter(7, 30)) is False
+    assert pf.in_maintenance_window(summer(7, 30)) is True
+    assert pf.in_maintenance_window(summer(9, 30)) is False
+    assert pf.in_maintenance_window(datetime(2026, 12, 4, 9, 30, tzinfo=timezone.utc)) is False
+
+
+def test_maintenance_window_fails_closed_without_zone_data(monkeypatch):
+    """A build with no tzdata must stand down on BOTH offsets, not guess one."""
+    monkeypatch.setattr(pf, "_maint_zone", lambda: None)
+    thu = lambda h, m: datetime(2026, 12, 3, h, m, tzinfo=timezone.utc)
+    assert pf.in_maintenance_window(thu(7, 0)) is True       # summer hours
+    assert pf.in_maintenance_window(thu(9, 30)) is True      # winter hours
+    assert pf.in_maintenance_window(thu(10, 15)) is False
+    assert pf.in_maintenance_window(datetime(2026, 12, 2, 9, 30, tzinfo=timezone.utc)) is False
+
+
+# ───────── stops at the one-time reward ──────────────────────────────────────
+
+def test_farmer_stops_for_good_at_the_reward_volume(fresh_db, farmer, monkeypatch):
+    """The farmer exists for the one-time $50 reward and every leg past it
+    loses ~5 bps, but only the $2 daily loss cap ever stopped it."""
+    _seed_fill(farmer, "t1", "bid", 500, 6_350_000)      # 5 x $6.35
+    _seed_fill(farmer, "t2", "ask", 500, 6_350_000)      # $63.50 all-time
+    fake = _FakePapi()
+    _wire_fakes(monkeypatch, farmer, fake, _fresh_quote())
+    cfg = dict(CFG, perps_farm_lifetime_volume_usd=60.0)
+    asyncio.run(farmer.farm_tick(cfg))
+    assert fake.placed == []
+    st = farmer.status(cfg)
+    assert st["rewardReached"] is True and st["halted"] is True
+    assert "claim the reward" in st["haltReason"]
+    assert st["lifetimeVolumeUsd"] == pytest.approx(63.5, abs=0.01)
+    # 0 turns it off, and a higher target lets it farm again.
+    asyncio.run(farmer.farm_tick(dict(CFG, perps_farm_lifetime_volume_usd=0.0)))
+    assert {p["side"] for p in fake.placed} == {"bid", "ask"}
+
+
+def test_reward_target_defaults_on():
+    from config import merge_with_defaults
+    assert merge_with_defaults({})["perps_farm_lifetime_volume_usd"] == 60.0
+    assert merge_with_defaults({"perps_farm_lifetime_volume_usd": -5})["perps_farm_lifetime_volume_usd"] == 0.0
+
+
+# ───────── a liquidation halts the farmer ────────────────────────────────────
+
+def _system_fill(fid="L1", ticker="KXBTCPERP"):
+    return {"fill_id": fid, "order_id": "sys1", "ticker": ticker, "side": "ask",
+            "count": "1.00", "price": "6.1000", "fees": "0", "is_taker": True,
+            "order_source": "system", "created_time": "2026-12-02T05:00:00Z"}
+
+
+def _wire_system(monkeypatch, fill, order=None, lookup_fails=False):
+    import kalshi_perps_api as papi
+
+    async def fills(**kw):
+        return [fill]
+
+    async def get_order(oid):
+        if lookup_fails:
+            raise RuntimeError("timeout")
+        return order or {}
+    monkeypatch.setattr(papi, "get_perps_fills", fills)
+    monkeypatch.setattr(papi, "get_perps_order", get_order)
+    monkeypatch.setattr(kalshi_auth, "get_env", lambda: "production")
+
+
+def test_a_liquidation_halts_the_farmer_for_the_day(fresh_db, farmer, monkeypatch):
+    """Nothing looked for Kalshi closing the position itself: the farmer
+    re-quoted straight back into the book that had just liquidated it."""
+    _wire_system(monkeypatch, _system_fill(), {"order_reason": "liquidation"})
+    asyncio.run(farmer._poll_fills("KXBTCPERP", CFG))
+    assert farmer._halted() and "liquidation" in farmer.halt_reason
+
+
+def test_a_liquidation_on_another_perp_also_halts_it(fresh_db, farmer, monkeypatch):
+    _wire_system(monkeypatch, _system_fill(ticker="KXETHPERP"), {"order_reason": "liquidation"})
+    asyncio.run(farmer._poll_fills("KXBTCPERP", CFG))
+    assert farmer._halted()
+
+
+def test_the_users_own_exit_trigger_is_not_a_liquidation(fresh_db, farmer, monkeypatch):
+    _wire_system(monkeypatch, _system_fill(), {"order_reason": "take_profit_stop_loss"})
+    asyncio.run(farmer._poll_fills("KXBTCPERP", CFG))
+    assert not farmer._halted()
+
+
+def test_an_unidentified_system_fill_halts_fail_closed(fresh_db, farmer, monkeypatch):
+    _wire_system(monkeypatch, _system_fill(), lookup_fails=True)
+    asyncio.run(farmer._poll_fills("KXBTCPERP", CFG))
+    assert farmer._halted()

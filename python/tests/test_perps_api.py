@@ -47,9 +47,23 @@ def test_rfc3339_to_sqlite():
 
 
 def test_env_ticker():
-    assert papi.env_ticker("KXBTCPERP", "demo") == "KXBTCPERP1"
+    # Production is the only perps venue: no suffixed demo tickers any more.
     assert papi.env_ticker("KXBTCPERP", "production") == "KXBTCPERP"
-    assert papi.env_ticker("KXBTCPERP1", "demo") == "KXBTCPERP1"
+    assert papi.env_ticker("kxbtcperp", "paper") == "KXBTCPERP"
+
+
+def test_paper_refuses_every_signed_perps_call(monkeypatch):
+    """Perps have no paper book. In Paper a signed perps call is refused
+    before anything is signed or sent."""
+    def _sign(*_a):
+        raise AssertionError("must not sign in paper")
+    monkeypatch.setattr(papi, "sign_headers", _sign)
+    monkeypatch.setattr(papi, "get_env", lambda: "paper")
+    with pytest.raises(kalshi_api.KalshiAPIError) as ei:
+        asyncio.run(papi._signed_request("GET", "/margin/balance"))
+    assert ei.value.status == 403 and "paper_mode" in str(ei.value.body)
+    with pytest.raises(kalshi_api.KalshiAPIError):
+        asyncio.run(papi._signed_request("GET", "/margin/balance", pin_env="paper"))
 
 
 # ───────── request plumbing ──────────────────────────────────────────────────
@@ -107,7 +121,7 @@ def test_signed_request_signs_full_margin_path(monkeypatch):
 
 
 def test_env_pinning_aborts_on_flip(monkeypatch):
-    envs = iter(["production", "demo", "demo"])
+    envs = iter(["production", "paper", "paper"])
     monkeypatch.setattr(papi, "get_env", lambda: next(envs))
     monkeypatch.setattr(papi, "sign_headers", lambda m, p: {})
     fake = _FakeClient([_FakeResp(500, {}), _FakeResp(200, {"ok": True})])

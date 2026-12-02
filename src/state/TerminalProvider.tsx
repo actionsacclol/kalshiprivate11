@@ -1,6 +1,7 @@
 import {
   createContext, ReactNode, useCallback, useContext, useEffect, useMemo, useRef, useState,
 } from 'react';
+import { userMessage } from '../utils/errors';
 
 /**
  * Terminal navigation + watchlist.
@@ -149,7 +150,7 @@ export function usePoll<T>(
       if (mine !== gen.current) return;
       // Keep the last good data on screen and label it, rather than blanking
       // the panel — stale-and-said-so beats empty-and-unexplained.
-      setError(e instanceof Error ? e.message : String(e));
+      setError(userMessage(e));
     } finally {
       if (inFlight.current === mine) inFlight.current = -1;
       if (mine === gen.current) setLoading(false);

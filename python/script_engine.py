@@ -396,13 +396,14 @@ async def _place_intent(s: dict, a: dict, intent: dict, cfg: dict,
         resp = await kalshi_api.place_limit_order(
             ticker=ticker, side=direction, action="buy",
             count=contracts, price_cents=limit_cents, client_order_id=coid,
+            pin_env=env,
         )
     except Exception as e:
         # The POST may have landed with the response lost — reconcile by coid
         # before booking an error (an unacknowledged LIVE order would trade
         # real money with no tracking).
         recovered, lookup_ok = await crypto15m_trader._lookup_lost_order(
-            coid, ticker or "")
+            coid, ticker or "", pin_env=env)
         with db.get_db() as conn:
             if isinstance(recovered, dict) and recovered.get("order_id"):
                 db.update_crypto15m_position(
@@ -721,11 +722,12 @@ async def _place_signal_follow(s: dict, sig: dict, source: str, act: dict,
         resp = await kalshi_api.place_limit_order(
             ticker=ticker, side=direction, action="buy",
             count=contracts, price_cents=limit_cents, client_order_id=coid,
+            pin_env=env,
         )
     except Exception as e:
         # The POST may have landed with the response lost — reconcile by coid
         # before booking an error.
-        found, confirmed = await crypto15m_trader._lookup_lost_order(coid, ticker)
+        found, confirmed = await crypto15m_trader._lookup_lost_order(coid, ticker, pin_env=env)
         with db.get_db() as conn:
             if isinstance(found, dict) and found.get("order_id"):
                 db.update_bot_position(
@@ -844,7 +846,10 @@ async def run_tick(cfg: dict, *, authed: bool) -> None:
     failure path is contained per-script."""
     if not cfg.get("scripts_live_enabled"):
         return
-    paper = bool(cfg.get("scripts_paper_mode"))
+    # Paper mode is the master: every script entry is simulated, whatever
+    # scripts_paper_mode says. That switch can only narrow Live, never widen
+    # Paper.
+    paper = bool(cfg.get("scripts_paper_mode")) or kalshi_auth.is_paper()
     if not authed and not paper:
         return  # real orders need auth; paper mode can simulate without it
     with db.get_db() as conn:

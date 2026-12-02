@@ -4,8 +4,8 @@ Sibling of kalshi_api.py for the perps API (https://docs.kalshi.com/margin).
 Same RSA-PSS signing (kalshi_auth.sign_headers), same retry/429/clock-resync
 ladder, but a DIFFERENT host pair and price convention:
 
-  * Hosts: external-api.kalshi.com / external-api.demo.kalshi.co — NOT the
-    event-contract hosts. Paths live under /trade-api/v2/margin/*.
+  * Host: external-api.kalshi.com — NOT the event-contract host. Paths
+    live under /trade-api/v2/margin/*.
   * Prices are FIXED-POINT DOLLAR STRINGS up to 4dp on the wire (tick 0.0001,
     responses may carry 6dp); quantities are fixed-point count strings
     ("1200.00"). NEVER the event API's 1-99 integer cents — and never floats:
@@ -13,12 +13,11 @@ ladder, but a DIFFERENT host pair and price convention:
     (usd_micro) / centi-contracts (cc), the units the perp_* DB tables store.
   * Public market data (markets, orderbook, candlesticks, trades, funding
     rates) is UNAUTHENTICATED and always read from PRODUCTION — research data
-    keeps flowing whatever env the app trades in, creds or not. Signed
-    portfolio calls follow the active env like kalshi_api.
+    keeps flowing whatever mode the app is in, creds or not. Signed
+    portfolio calls need Live: Paper has no perps book, and in Paper every
+    signed perps call is refused before anything is signed.
   * Timestamps: REST query params are unix SECONDS (start_ts/end_ts);
     responses mix RFC3339 date-times and unix-second ints; WS uses epoch-ms.
-  * Demo perps markets are ACTIVE (tickers suffixed '1', e.g. KXBTCPERP1) —
-    unlike the frozen demo 15m event markets, so demo live-testing works.
 
 No batch endpoints, no queue position, no RFQs on margin.
 """
@@ -32,13 +31,12 @@ import uuid
 
 import httpx
 
-from kalshi_api import KalshiAPIError
-from kalshi_auth import sign_headers, get_env, sync_server_time, ENV_LOCK
+from kalshi_api import KalshiAPIError, _paper_mode_error
+from kalshi_auth import sign_headers, get_env, sync_server_time, ENV_LOCK, PAPER
 
 logger = logging.getLogger(__name__)
 
 _PERPS_BASES = {
-    "demo": "https://external-api.demo.kalshi.co",
     "production": "https://external-api.kalshi.com",
 }
 PUBLIC_BASE = _PERPS_BASES["production"]  # public reads ALWAYS prod (see docstring)
@@ -129,12 +127,9 @@ def rfc3339_to_sqlite(s: str) -> str:
 
 
 def env_ticker(symbol: str, env: str) -> str:
-    """Prod symbol → wire ticker for env (KXBTCPERP → KXBTCPERP1 on demo).
-    Rows are always stored under the WIRE ticker."""
-    s = (symbol or "").upper()
-    if env == "demo" and s and not s.endswith("1"):
-        return s + "1"
-    return s
+    """Symbol → wire ticker. Production is the only perps venue, so this is
+    the upper-cased symbol; kept as a function so callers stay unchanged."""
+    return (symbol or "").upper()
 
 
 # ───────── HTTP plumbing ─────────────────────────────────────────────────────
@@ -251,6 +246,8 @@ async def _signed_request(
     method = method.upper()
     last_exc: Optional[Exception] = None
     env0: Optional[str] = pin_env
+    if env0 == PAPER:
+        raise _paper_mode_error()
 
     for attempt in range(1, MAX_RETRIES + 1):
         cur_env = get_env()
@@ -261,6 +258,8 @@ async def _signed_request(
                 409, {"error": {"code": "env_changed",
                                 "message": "environment switched mid-request; aborted"}},
             )
+        if cur_env == PAPER:
+            raise _paper_mode_error()
         headers = sign_headers(method, signed_path)
         client = await _get_signed_client()
         try:
@@ -568,7 +567,7 @@ async def get_perps_notional_risk_limit() -> dict | None:
 
 
 # ───────── signed orders ────────────────────────────────────────────────────
-# NOT wired into any strategy yet — present so demo lifecycle rehearsal and
+# NOT wired into any strategy yet — present so a lifecycle rehearsal and
 # the eventual perps trader share one audited order path from day one.
 
 async def place_perps_limit_order(
@@ -661,3 +660,318 @@ async def find_perps_order_by_client_id(
         if isinstance(o, dict) and str(o.get("client_order_id") or "") == str(client_order_id):
             return o
     return None
+
+
+# ───────── Perps page views: market browser + positions/risk ────────────────
+# Shaped here (not in a new module) so the frozen build needs no new
+# --hidden-import. The rule that runs through all of it is invariant 1: Kalshi
+# sends "0.0000" for a price nobody is quoting (every inactive FX market has
+# bid = ask = price = 0), and a zero price on a screen is a confident lie
+# somebody sizes from. Every price here is None unless it is > 0. A count or
+# a dollar total that is genuinely zero (no 24h volume on an open market, no
+# funding paid) stays 0 — Kalshi produced that number.
+
+MARKETS_TTL_S = 15.0        # the page polls; Kalshi is asked at most this often
+FUNDING_TTL_S = 300.0       # finalized funding prints arrive hourly at most
+FUNDING_LOOKBACK_S = 26 * 3600  # newest print of every market, daily-funded ones too
+RISK_TTL_S = 10.0
+MY_FUNDING_DAYS = 30
+# Warn when a position is this close (in % of its mark) to Kalshi's own
+# estimated liquidation price. At 5x a 20% move liquidates; 5% is "act now".
+LIQ_WARN_PCT = 5.0
+
+_view_cache: dict = {
+    "markets": None, "markets_at": 0.0,
+    "funding": None, "funding_at": 0.0,
+    "risk": {},  # env -> (monotonic_at, view)
+}
+
+
+def _now_ms() -> int:
+    import time
+    return int(time.time() * 1000)
+
+
+def _mono() -> float:
+    import time
+    return time.monotonic()
+
+
+def _usd(s) -> float | None:
+    """A dollar amount Kalshi produced (0 stays 0); None when absent/garbled."""
+    m = usd_micro(s)
+    return None if m is None else m / 1_000_000
+
+
+def _price(s) -> float | None:
+    """A PRICE: 0 / negative means nobody is quoting it → None, never 0."""
+    m = usd_micro(s)
+    return m / 1_000_000 if (m is not None and m > 0) else None
+
+
+def _qty(s) -> float | None:
+    c = cc(s)
+    return None if c is None else c / 100
+
+
+def _finite(x) -> float | None:
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if v == v and v not in (float("inf"), float("-inf")) else None
+
+
+def _stamped(obj) -> tuple[float | None, int | None]:
+    """{'price': '5.9612', 'ts_ms': 1796...} → (price or None, ts_ms or None)."""
+    if not isinstance(obj, dict):
+        return None, None
+    ts = obj.get("ts_ms")
+    return _price(obj.get("price")), (int(ts) if isinstance(ts, (int, float)) and ts > 0 else None)
+
+
+def _smallest_bucket(d) -> float | None:
+    """Leverage estimates keyed by position notional ("1000", "10000", ...):
+    the smallest bucket is the one a retail-size position gets."""
+    if not isinstance(d, dict) or not d:
+        return None
+    try:
+        k = min(d, key=lambda x: Decimal(str(x)))
+    except (InvalidOperation, ValueError):
+        return None
+    v = _finite(d.get(k))
+    return v if (v is not None and v > 0) else None
+
+
+def latest_funding(rows: list) -> dict[str, dict]:
+    """Newest finalized print per market from /margin/funding_rates/historical.
+    A finalized rate of exactly 0 is REAL (the deadband zeroed it; nobody paid)
+    — unlike the per-second premium index, where 0 means unmeasured."""
+    out: dict[str, dict] = {}
+    for r in rows or []:
+        if not isinstance(r, dict):
+            continue
+        t = str(r.get("market_ticker") or r.get("ticker") or "")
+        rate = _finite(r.get("funding_rate"))
+        when = str(r.get("funding_time") or "")
+        if not t or rate is None or not when:
+            continue
+        if t not in out or when > out[t]["time"]:
+            out[t] = {"rate": rate, "time": when}
+    return out
+
+
+def shape_market(m: dict, funding: dict[str, dict] | None) -> dict | None:
+    """One row of the market browser. Public fields only, no signing."""
+    if not isinstance(m, dict) or not m.get("ticker"):
+        return None
+    ticker = str(m["ticker"])
+    status = str(m.get("status") or "")
+    halts = m.get("halt_sources") or []
+    active = status == "active" and not halts
+    bid = _price(m.get("bid")) if active else None
+    ask = _price(m.get("ask")) if active else None
+    last = _price(m.get("price")) if active else None
+    mid = (bid + ask) / 2 if (bid is not None and ask is not None and ask >= bid) else None
+    index, index_ts = _stamped(m.get("reference_price"))
+    mark, mark_ts = _stamped(m.get("settlement_mark_price"))
+    liq_mark, _ = _stamped(m.get("liquidation_mark_price"))
+    size = _price(m.get("contract_size"))
+    # The index is quoted per CONTRACT (index x contract_size); per unit is
+    # what a person recognises ("BTC at $59,612").
+    per_unit = None
+    if index is not None and size:
+        try:
+            per_unit = float(Decimal(str(m["reference_price"]["price"])) / Decimal(str(m["contract_size"])))
+        except Exception:
+            per_unit = None
+    basis_bps = ((mid - index) / index * 1e4) if (mid is not None and index) else None
+    lt, st = _qty(m.get("taker_long_volume_24h")), _qty(m.get("taker_short_volume_24h"))
+    long_share = (lt / (lt + st)) if (lt is not None and st is not None and lt + st > 0) else None
+    sched = m.get("schedule")
+    session = (bool(sched.get("is_open")) if isinstance(sched, dict) and "is_open" in sched else None)
+    f = (funding or {}).get(ticker)
+    cap = _finite(m.get("funding_cap"))
+    return {
+        "ticker": ticker,
+        "title": str(m.get("title") or ticker),
+        "assetClass": str(m.get("asset_class") or "Other"),
+        "status": status or None,
+        "active": active,
+        "sessionOpen": session,
+        "last": last, "bid": bid, "ask": ask, "mid": mid,
+        "indexPrice": index, "indexAtMs": index_ts,
+        "indexPerUnit": per_unit,
+        "markPrice": mark, "markAtMs": mark_ts,
+        "liquidationMark": liq_mark,
+        "basisBps": basis_bps,
+        "contractSize": size,
+        "tickSize": _price(m.get("tick_size")),
+        "minQty": _qty(m.get("minimum_quantity")) or None,
+        # Dollar totals: a real 0 on an open market; nothing at all on one
+        # that can't trade.
+        "volume24hUsd": _usd(m.get("volume_24h_notional_value_dollars")) if active else None,
+        "openInterestUsd": _usd(m.get("open_interest_notional_value_dollars")) if active else None,
+        "takerLongShare": long_share if active else None,
+        "leverageLong": _smallest_bucket(m.get("long_leverage_estimates")) if active else None,
+        "leverageShort": _smallest_bucket(m.get("short_leverage_estimates")) if active else None,
+        "fundingRateBps": (f["rate"] * 1e4) if f else None,
+        "fundingTime": f["time"] if f else None,
+        "fundingCapPct": (cap * 100) if (cap is not None and cap > 0) else None,
+    }
+
+
+async def markets_view(*, force: bool = False) -> dict:
+    """Every perps market for the browser, cached MARKETS_TTL_S. Public reads
+    from the hardcoded production host only (invariant 3); works in Paper.
+    A failed refresh serves the last good list marked stale, never an empty
+    one that reads as "Kalshi lists no perps"."""
+    now = _mono()
+    c = _view_cache
+    if not force and c["markets"] is not None and now - c["markets_at"] < MARKETS_TTL_S:
+        return c["markets"]
+
+    async def _funding():
+        if c["funding"] is not None and now - c["funding_at"] < FUNDING_TTL_S:
+            return c["funding"]
+        end = int(_now_ms() / 1000)
+        data = await _pub_get("/margin/funding_rates/historical",
+                              params={"start_ts": end - FUNDING_LOOKBACK_S, "end_ts": end})
+        if isinstance(data, dict) and isinstance(data.get("funding_rates"), list):
+            c["funding"] = {"by": latest_funding(data["funding_rates"]), "asOf": _now_ms()}
+            c["funding_at"] = now
+        return c["funding"]
+
+    data, funding = await asyncio.gather(_pub_get("/margin/markets"), _funding())
+    rows_raw = data.get("markets") if isinstance(data, dict) else None
+    if not isinstance(rows_raw, list) or not rows_raw:
+        prev = c["markets"]
+        if prev is not None:
+            return {**prev, "stale": True}
+        return {"asOf": None, "stale": True, "fundingAsOf": None, "rows": [],
+                "error": "Kalshi's perps market list didn't load. It retries on the next refresh."}
+    by = (funding or {}).get("by")
+    rows = [r for r in (shape_market(m, by) for m in rows_raw) if r is not None]
+    view = {
+        "asOf": _now_ms(), "stale": False, "source": "kalshi-rest",
+        "fundingAsOf": (funding or {}).get("asOf"),
+        "rows": rows,
+    }
+    c["markets"], c["markets_at"] = view, now
+    return view
+
+
+def _err_text(e: Exception) -> str:
+    if isinstance(e, KalshiAPIError):
+        return f"Kalshi answered HTTP {e.status}"
+    return f"no answer from Kalshi ({type(e).__name__})"
+
+
+def shape_positions(positions: list | None, risk: dict | None,
+                    funding: list | None) -> list[dict] | None:
+    """Positions joined with Kalshi's own risk numbers. None = the positions
+    read failed (the panel says so); risk/funding None = those reads failed,
+    so their fields are None on every row — never 0."""
+    if positions is None:
+        return None
+    risk_rows: dict = {}
+    if isinstance(risk, dict):
+        for r in risk.get("positions") or []:
+            if isinstance(r, dict):
+                risk_rows[(int(r.get("subaccount") or 0), str(r.get("market_ticker") or ""))] = r
+    paid: dict[str, float] | None = None
+    if funding is not None:
+        paid = {}
+        for f in funding:
+            if isinstance(f, dict):
+                amt = _usd(f.get("funding_amount"))
+                t = str(f.get("market_ticker") or "")
+                if amt is not None and t:
+                    paid[t] = paid.get(t, 0.0) + amt
+    out = []
+    for p in positions:
+        if not isinstance(p, dict):
+            continue
+        t = str(p.get("market_ticker") or "")
+        q = _qty(p.get("position"))
+        if not t or not q:
+            continue
+        sub = int(p.get("subaccount") or 0)
+        r = risk_rows.get((sub, t)) if isinstance(risk, dict) else None
+        portfolio = bool(p.get("is_portfolio") or (r or {}).get("is_portfolio"))
+        mark = _price((r or {}).get("mark_price"))
+        liq = None if portfolio else _price((r or {}).get("estimated_liquidation_price"))
+        long = q > 0
+        dist_pct = dist_usd = None
+        if mark is not None and liq is not None:
+            dist_pct = ((mark - liq) if long else (liq - mark)) / mark * 100
+            dist_usd = abs(mark - liq) * abs(q)
+        out.append({
+            "ticker": t, "subaccount": sub,
+            "side": "long" if long else "short",
+            "contracts": abs(q),
+            "entryPrice": _price(p.get("entry_price")),
+            "markPrice": mark,
+            "unrealizedPnlUsd": _usd(p.get("unrealized_pnl")),
+            "feesUsd": _usd(p.get("fees")),
+            "isPortfolio": portfolio,
+            "marginUsedUsd": _usd(p.get("margin_used")),
+            "roePct": _finite(p.get("roe")),
+            "notionalUsd": _usd((r or {}).get("position_notional")),
+            "maintenanceMarginUsd": None if portfolio else _usd((r or {}).get("maintenance_margin_required")),
+            "leverage": None if portfolio else _finite((r or {}).get("position_leverage")),
+            "liquidationPrice": liq,
+            "liqDistancePct": dist_pct,
+            "liqDistanceUsd": dist_usd,
+            "nearLiquidation": dist_pct is not None and dist_pct < LIQ_WARN_PCT,
+            "funding30dUsd": None if paid is None else round(paid.get(t, 0.0), 6),
+        })
+    return out
+
+
+async def risk_view(env: str, *, force: bool = False) -> dict:
+    """Live-only positions & risk (signed). The caller has already refused
+    Paper; the signed layer refuses it again regardless (invariant 11)."""
+    now = _mono()
+    hit = _view_cache["risk"].get(env)
+    if not force and hit and now - hit[0] < RISK_TTL_S:
+        return hit[1]
+    from datetime import datetime, timedelta, timezone
+    today = datetime.now(timezone.utc).date()
+    start = (today - timedelta(days=MY_FUNDING_DAYS)).isoformat()
+
+    async def _get(path, params=None):
+        try:
+            return await _signed_request("GET", path, params=params, pin_env=env), None
+        except Exception as e:  # each section fails alone, with its reason
+            return None, _err_text(e)
+
+    (pos, pe), (risk, re_), (fund, fe) = await asyncio.gather(
+        _get("/margin/positions"),
+        _get("/margin/risk"),
+        _get("/margin/funding_history", {"start_date": start, "end_date": today.isoformat()}),
+    )
+    positions = (pos.get("positions") if isinstance(pos, dict) else None) if pe is None else None
+    if pe is None and positions is None:
+        pe = "Kalshi's positions answer was malformed"
+    risk_d = risk if (re_ is None and isinstance(risk, dict)) else None
+    funding = None
+    if fe is None and isinstance(fund, dict):
+        funding = fund.get("funding_history", fund.get("payments"))
+        if not isinstance(funding, list):
+            funding, fe = None, "Kalshi's funding answer was malformed"
+    view = {
+        "available": True,
+        "asOf": _now_ms(),
+        "positions": shape_positions(positions, risk_d, funding),
+        "account": None if risk_d is None else {
+            "accountLeverage": _finite(risk_d.get("account_leverage")),
+            "totalNotionalUsd": _usd(risk_d.get("total_position_notional")),
+            "totalMaintenanceUsd": _usd(risk_d.get("total_maintenance_margin")),
+        },
+        "fundingDays": MY_FUNDING_DAYS,
+        "liqWarnPct": LIQ_WARN_PCT,
+        "errors": {"positions": pe, "risk": re_ if risk_d is None else None, "funding": fe},
+    }
+    _view_cache["risk"][env] = (now, view)
+    return view

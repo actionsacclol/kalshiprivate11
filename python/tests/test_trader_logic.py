@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import random
+
 import pytest
 
 import trader
@@ -152,23 +154,52 @@ def test_should_trade_per_source_whale_category_blocks(cfg):
     assert ok is False and "whale set" in reason
 
 
-def test_gambling_mode_hits_on_low_roll(cfg, monkeypatch):
-    cfg["gambling_mode"] = True
-    monkeypatch.setattr(trader.random, "random", lambda: 0.05)  # < 0.10
-    # a signal every normal gate would reject (junk confidence, excluded category)
-    sig = {"ticker": "X", "price": 0.95, "confidence": 1.0,
-           "taker_side": "yes", "category": "world"}
-    ok, reason = trader.should_trade(sig, "whale", cfg)
-    assert ok is True and "gambling" in reason and "HIT" in reason
+# The "Secret Strategy" (gambling_mode) skipped every gate and traded each
+# fresh signal on a random roll. It is gone, but settings.json files and saved
+# profiles from before the removal still say gambling_mode: true — and the
+# Python cfg is a plain dict, so a stale key can reach should_trade. It must
+# change nothing: same verdict, same reason, with or without it.
+_GATE_PROBES = [
+    # junk confidence in a category nobody picked — every gate says no
+    ({"ticker": "X", "price": 0.95, "confidence": 1.0,
+      "taker_side": "yes", "category": "world"}, "whale"),
+    # a signal the normal gates accept
+    ({"ticker": "X", "price": 0.60, "confidence": 70.0,
+      "taker_side": "yes", "category": "crypto"}, "whale"),
+    ({"ticker": "X", "price": 0.60, "confidence": 99.0,
+      "taker_side": "yes", "category": "sports"}, "momentum"),
+    # outside the entry band
+    ({"ticker": "X", "price": 0.99, "confidence": 99.0,
+      "taker_side": "yes", "category": "sports"}, "whale"),
+]
 
 
-def test_gambling_mode_misses_on_high_roll(cfg, monkeypatch):
-    cfg["gambling_mode"] = True
-    monkeypatch.setattr(trader.random, "random", lambda: 0.5)  # >= 0.10
-    sig = {"ticker": "X", "price": 0.60, "confidence": 99.0,
-           "taker_side": "yes", "category": "sports"}
-    ok, reason = trader.should_trade(sig, "whale", cfg)
-    assert ok is False and "gambling" in reason and "no hit" in reason
+@pytest.mark.parametrize("sig,source", _GATE_PROBES)
+def test_stale_gambling_mode_trades_exactly_like_its_absence(cfg, monkeypatch, sig, source):
+    # Pin the roll the old code would have called a HIT at 100%: if anything
+    # still read the key, this is where it would show.
+    monkeypatch.setattr(random, "random", lambda: 0.0)
+    legacy = dict(cfg, gambling_mode=True, gambling_trade_probability=1.0)
+    assert (trader.should_trade(dict(sig), source, legacy)
+            == trader.should_trade(dict(sig), source, cfg))
+
+
+def test_stale_gambling_mode_signal_still_meets_the_confidence_gate(cfg):
+    legacy = dict(cfg, gambling_mode=True, gambling_trade_probability=1.0)
+    ok, reason = trader.should_trade(
+        {"ticker": "X", "price": 0.95, "confidence": 1.0,
+         "taker_side": "yes", "category": "world"}, "whale", legacy)
+    assert ok is False and reason.startswith("conf 1.0 <")
+
+
+def test_merge_drops_the_removed_gambling_keys():
+    # Both spellings: settings arrive camelCase from Electron, a hand-edited
+    # or older cfg may be snake_case.
+    for raw in ({"gamblingMode": True, "gamblingTradeProbability": 1.0},
+                {"gambling_mode": True, "gambling_trade_probability": 1.0}):
+        cfg = merge_with_defaults(raw)
+        assert "gambling_mode" not in cfg
+        assert "gambling_trade_probability" not in cfg
 
 
 def test_balance_fetch_not_poisoned_by_concurrent_cred_test(monkeypatch):
@@ -187,22 +218,22 @@ def test_balance_fetch_not_poisoned_by_concurrent_cred_test(monkeypatch):
 
         async def cred_test():  # mimics _h_testCredentials temporarily flipping env
             async with kalshi_auth.ENV_LOCK:
-                kalshi_auth.set_env("demo")
+                kalshi_auth.set_env("paper")
                 await released.wait()
                 kalshi_auth.set_env("production")
 
         t = asyncio.create_task(cred_test())
-        await asyncio.sleep(0)  # cred_test grabs the lock and flips env to demo
+        await asyncio.sleep(0)  # cred_test grabs the lock and flips env to paper
         rb = asyncio.create_task(
             trader.refresh_balance(merge_with_defaults({}), force=True))
         await asyncio.sleep(0.05)
-        assert not rb.done()  # blocked on ENV_LOCK while env is temporarily demo
+        assert not rb.done()  # blocked on ENV_LOCK while env is temporarily paper
         released.set()
         cents, _ = await rb
         await t
         return cents
 
-    # Must return the production balance (9999), never demo's 11.
+    # Must return the production balance (9999), never paper's 11.
     assert asyncio.run(scenario()) == 9999
 
 

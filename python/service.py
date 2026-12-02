@@ -13,8 +13,15 @@ import sys
 import traceback
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
+# An MCP client (Claude Desktop, Codex) launched THIS executable as a stdio
+# bridge to the app that is already running. Dispatch before logging setup and
+# before any engine import: the bridge must not open backend.log, read the
+# credential store, or become a second trading engine on the same account.
+if __name__ == "__main__" and "--mcp-stdio" in sys.argv[1:]:
+    import mcp_bridge
+    sys.exit(mcp_bridge.main(sys.argv[1:]))
 
 
 _log_q: asyncio.Queue | None = None
@@ -93,6 +100,11 @@ def _setup_logging() -> None:
     root.addHandler(sh)
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
+    # The AI SDKs run on httpx2 (see ai_providers.counted_client), whose
+    # logger announces every request line at INFO -- the same chatter the two
+    # lines above keep out of backend.log.
+    logging.getLogger("httpx2").setLevel(logging.WARNING)
+    logging.getLogger("httpcore2").setLevel(logging.WARNING)
 
 
 
@@ -120,9 +132,24 @@ import spot_ws  # noqa: E402
 import terminal  # noqa: E402
 import remote  # noqa: E402
 import ai_analyst  # noqa: E402
+import forecast_ledger  # noqa: E402
+import paper_book  # noqa: E402
+import paper_exchange  # noqa: E402
+import mcp_server  # noqa: E402
+import mcp_agents  # noqa: E402
+import mcp_workbench  # noqa: E402  (registers the research/scripts/settings tools)
+import shard_rail  # noqa: E402
+import autopilot  # noqa: E402
+import health  # noqa: E402
+import kalshi_key_check  # noqa: E402
 import remote_discord  # noqa: E402
 import remote_telegram  # noqa: E402
-from config import DEFAULT_CONFIG, merge_with_defaults  # noqa: E402
+from config import DEFAULT_CONFIG, merge_with_defaults, scope_env  # noqa: E402
+
+# Research data (recorded 15m signals/ticks, backtests over them) is market
+# data from Kalshi PRODUCTION whatever mode the app trades in. The ledger
+# scope (paper | production) only ever applies to positions and money.
+DATA_ENV = "production"
 
 
 def _iso_utc(s: Any) -> Any:
@@ -168,6 +195,11 @@ class State:
 
 
 STATE = State()
+# The shard rail reads the live config at the moment an order goes out.
+shard_rail.GET_CFG = lambda: merge_with_defaults(dict(STATE.cfg or {}))
+
+# How often forecasts are checked for settlement and paper positions paid out.
+FORECAST_RESOLVE_SEC = 300.0
 
 
 
@@ -190,8 +222,30 @@ async def respond_ok(req_id: str, result: Any = None) -> None:
     await _send({"type": "rpc", "id": req_id, "ok": True, "result": result})
 
 
-async def respond_err(req_id: str, msg: str) -> None:
-    await _send({"type": "rpc", "id": req_id, "ok": False, "error": msg})
+async def respond_err(req_id: str, msg: str, code: Optional[str] = None) -> None:
+    out = {"type": "rpc", "id": req_id, "ok": False, "error": msg}
+    if code:
+        out["code"] = code
+    await _send(out)
+
+
+def human_error(e: BaseException) -> str:
+    """What a failed RPC tells the user: the exception's own words, never
+    "KeyError: 'x'" or "TimeoutError: " — the class goes in the response's
+    `code` and the full detail in the log. Scrubbed like a log line, because
+    an exception message can quote whatever the failing call was handed."""
+    if isinstance(e, (asyncio.TimeoutError, TimeoutError)):
+        msg = str(e).strip() or "Timed out waiting for a reply. Try again."
+    elif isinstance(e, KeyError):
+        msg = f"Missing value: {e.args[0]}" if e.args else "A required value was missing."
+    else:
+        msg = str(e).strip() or "Something went wrong in the backend. Details are in the log."
+    try:
+        import logscrub
+        msg = logscrub.scrub(msg)
+    except Exception:
+        pass
+    return msg[:500]
 
 
 
@@ -226,6 +280,7 @@ async def _start_run_if_balance_known(env: str, cents: int) -> None:
 async def _build_account_snapshot() -> dict:
     env = kalshi_auth.get_env()
     cash_cents = 0
+    balance_known = False
     if STATE.auth_ok:
         try:
             await trader.refresh_balance(STATE.cfg, force=False)
@@ -238,6 +293,7 @@ async def _build_account_snapshot() -> dict:
         bal = trader.cached_balance(env)
         if bal is not None:
             cash_cents = int(bal.get("cents", 0))
+            balance_known = True
     cash_usd = cash_cents / 100.0
     # Kalshi's /portfolio/balance returns ONLY cash, and does NOT reduce it for
     # resting/unfilled orders — so value open positions at the cost basis of
@@ -249,8 +305,9 @@ async def _build_account_snapshot() -> dict:
     # which is what keeps daily P&L and the daily stop-loss correct.
     with db.get_db() as conn:
         stats_env = db.aggregate_stats(conn, env)
-        stats_demo = db.aggregate_stats(conn, "demo")
-        stats_prod = db.aggregate_stats(conn, "production")
+        stats_paper = db.aggregate_stats(conn, db.PAPER_ENV)
+        stats_prod = db.aggregate_stats(conn, db.LIVE_ENV)
+        stats_retired = db.aggregate_stats(conn, db.RETIRED_ENV)
         crypto_open_cost = db.open_crypto15m_filled_cost_usd(conn, env)
         # aggregate_stats deliberately EXCLUDES manual rows (db.py:2461) — it
         # measures the bot. But cash_usd comes from Kalshi and does fall when a
@@ -271,10 +328,23 @@ async def _build_account_snapshot() -> dict:
     # bot_positions reconcile import, so add their cost here or the total would
     # under-count the cash already spent on them).
     port_usd = account_open_cost + crypto_open_cost
+    if env == db.PAPER_ENV:
+        # One paper bankroll: the agents' open paper positions were bought
+        # out of the same cash, so they are part of the account's value.
+        try:
+            port_usd += paper_book.agents_open_cost_usd()
+        except Exception as e:
+            logger.debug(f"paper agents' open cost unavailable: {e}")
     total = cash_usd + port_usd
 
+    paper = env == db.PAPER_ENV
     user_start = float(STATE.cfg.get("start_bankroll_usd", 0.0) or 0.0)
-    if user_start > 0:
+    if paper:
+        # The paper account's bankroll IS its baseline: it is the number the
+        # user chose to start from, and Reset puts the book back on it.
+        baseline = paper_exchange.bankroll()
+        baseline_source = "paper"
+    elif user_start > 0:
         baseline = user_start
         baseline_source = "user"
     else:
@@ -356,10 +426,17 @@ async def _build_account_snapshot() -> dict:
         # Keyed by index so a transfer can be addressed without mapping a
         # display name back to one. null = unknown, never "all zero".
         "shardCash": shard_cash,
-        # Sent with the data rather than hardcoded in the renderer so it
-        # follows the ACTIVE environment — a demo user pointed at kalshi.com
-        # is a dead end.
+        # Sent with the data rather than hardcoded in the renderer, like
+        # every other Kalshi link (the renderer names no hosts).
         "shardTransferUrl": kalshi_api.web_exchange_indexes_url(env),
+        # Which book these numbers are: the paper account or the real one.
+        "accountMode": "paper" if paper else "live",
+        # False until a balance read has succeeded for this book. Until then
+        # cash_usd above is a placeholder 0 while the session baseline comes
+        # from the stored run, so every delta below reads as a total loss —
+        # the real-key smoke test showed "-$1.18 / -100%" for the first
+        # seconds of every Live launch. The renderer dashes all of it.
+        "balanceKnown": balance_known,
         "cashUsd": cash_usd,
         "portfolioUsd": port_usd,
         "totalUsd": total,
@@ -391,10 +468,16 @@ async def _build_account_snapshot() -> dict:
         "resolvedCount": stats_env["resolved_count"],
         "totalOpened": stats_env["total_opened"],
         "byEnv": {
+            "paper": {
+                "wins": stats_paper["wins"],
+                "losses": stats_paper["losses"],
+                "realizedPnl": stats_paper["realized_pnl"],
+            },
+            # Kalshi's retired demo exchange: history only, counted nowhere.
             "demo": {
-                "wins": stats_demo["wins"],
-                "losses": stats_demo["losses"],
-                "realizedPnl": stats_demo["realized_pnl"],
+                "wins": stats_retired["wins"],
+                "losses": stats_retired["losses"],
+                "realizedPnl": stats_retired["realized_pnl"],
             },
             "production": {
                 "wins": stats_prod["wins"],
@@ -448,7 +531,10 @@ def _position_row_to_js(r: dict) -> dict:
         "kalshiOrderId": r.get("kalshi_order_id"),
         "status": r["status"],
         "confidence": float(r.get("confidence") or 0),
-        "edgePts": float(r.get("edge_pts") or 0),
+        # A hand-placed order had no signal, so it has no edge: the row
+        # stores 0.0, which read as "zero edge" — a number nobody produced.
+        "edgePts": (None if (r.get("signal_source") or "") == "manual"
+                    or r.get("edge_pts") is None else float(r["edge_pts"])),
         "signalPriceCents": float(r.get("signal_price") or 0),
         "resolved": bool(r.get("resolved") or 0),
         "outcomeCorrect": (
@@ -476,7 +562,7 @@ def _position_row_to_js(r: dict) -> dict:
             if r.get("balance_before_usd") is not None
             else None
         ),
-        "kalshiEnv": r.get("kalshi_env") or "demo",
+        "kalshiEnv": r.get("kalshi_env") or db.RETIRED_ENV,
         "createdAt": _iso_utc(r.get("created_at")) or "",
         "lastUpdated": _iso_utc(r.get("last_updated")) or "",
         "resolvedAt": _iso_utc(r.get("resolved_at")),
@@ -700,7 +786,12 @@ async def _reverify_auth_if_needed() -> bool:
     """
     if STATE.auth_ok:
         return False
-    if not kalshi_auth.credentials_present(kalshi_auth.get_env()):
+    if kalshi_auth.is_paper():
+        # The paper account is always ready: it needs no key and signs nothing.
+        STATE.auth_ok = True
+        await emit_event("backend:authChanged", {"authOk": True})
+        return True
+    if not kalshi_auth.credentials_present():
         return False
     # Serialize credential priming with env changes, but do the slow parts —
     # the blocking 5s clock-sync HEAD and the balance probe's retry ladder —
@@ -733,10 +824,13 @@ async def _scanner_and_trader_loop() -> None:
     last_reconcile = 0.0
     last_terminal_rules = 0.0
     last_remote_sync = 0.0
+    last_forecast_resolve = 0.0
+    last_autopilot_check = 0.0
     _consec_reconcile_fails = 0
     last_crypto15m_record = 0.0
     last_perps_farm = 0.0
     last_ws_subs = 0.0
+    last_paper_sweep = 0.0
     last_cleanup = 0.0
     last_stats_push = asyncio.get_event_loop().time()
 
@@ -775,7 +869,8 @@ async def _scanner_and_trader_loop() -> None:
         # tier ~every 2 min; the helper only POSTs when still 'basic', rate-limited
         # internally). Stops touching the endpoint once Advanced+.
         try:
-            if STATE.auth_ok and STATE.api_tier not in ("advanced", "expert", "premier", "paragon", "prime", "prestige") \
+            if STATE.auth_ok and not kalshi_auth.is_paper() \
+                    and STATE.api_tier not in ("advanced", "expert", "premier", "paragon", "prime", "prestige") \
                     and now - last_api_level_check >= 120:
                 last_api_level_check = now
                 # Hard cap so a slow/flapping Kalshi API can't stall the loop.
@@ -986,6 +1081,9 @@ async def _scanner_and_trader_loop() -> None:
             if (
                 cfg.get("perps_farm_enabled", False)
                 and STATE.auth_ok
+                # Perps have no paper book: in Paper the farmer stands down
+                # (and every signed perps call is refused regardless).
+                and not kalshi_auth.is_paper()
                 and now - last_perps_farm >= 2.5
             ):
                 await perps_farmer.farm_tick(cfg)
@@ -1022,6 +1120,42 @@ async def _scanner_and_trader_loop() -> None:
                 await _sync_remote_bots()
         except Exception as e:
             logger.debug(f"remote bot sync error: {e}")
+
+        # The paper account's resting orders: fill what the real books now
+        # cross, cancel what sits on a closed market. Paper mode only — while
+        # Live, paper orders freeze like any other scope's rows.
+        try:
+            if kalshi_auth.is_paper() and now - last_paper_sweep >= 10:
+                last_paper_sweep = now
+                res = await paper_exchange.sweep()
+                if res.get("filled"):
+                    STATE.ws_fill_pending = True   # let the poll book them now
+        except Exception as e:
+            logger.debug(f"paper sweep error: {e}")
+
+        # Score AI forecasts and settle the paper book. Settlement is
+        # slow news — every few minutes is plenty, and both passes are a
+        # handful of batched public reads.
+        try:
+            if now - last_forecast_resolve >= FORECAST_RESOLVE_SEC:
+                last_forecast_resolve = now
+                await forecast_ledger.resolve_pending()
+                await paper_book.settle_pending()
+        except Exception as e:
+            logger.debug(f"forecast/paper settlement error: {e}")
+
+        # Autopilot. Started as a task, never awaited here: a run is minutes of
+        # model round trips and must not hold up stops, rules or the 15m loop.
+        try:
+            if now - last_autopilot_check >= 30:
+                last_autopilot_check = now
+                acfg = merge_with_defaults(dict(cfg or {}))
+                if autopilot.due(acfg) and autopilot.blocked_reason(acfg) is None:
+                    t = asyncio.create_task(autopilot.run_once(acfg, "schedule"))
+                    _bg_tasks.add(t)
+                    t.add_done_callback(_bg_tasks.discard)
+        except Exception as e:
+            logger.debug(f"autopilot schedule error: {e}")
 
         try:
             terminal.sample_microstructure()
@@ -1105,6 +1239,10 @@ async def _scanner_and_trader_loop() -> None:
             ):
                 snap_for_stats = await _build_account_snapshot()
                 try:
+                    if not snap_for_stats.get("balanceKnown"):
+                        # A $0 placeholder posted to the user's channel is the
+                        # same fabricated loss; try again next interval.
+                        raise RuntimeError("balance not read yet")
                     await webhook.send_stats(
                         cfg.get("stats_webhook_url", ""),
                         snap_for_stats,
@@ -1294,9 +1432,22 @@ async def _h_setConfig(p: dict) -> dict:
         f"max_daily="
         f"{'∞' if cfg.get('unlimited_daily_new_positions') else cfg.get('max_daily_new_positions')} "
         f"stop_loss={cfg.get('stop_loss_on_day')} "
-        f"env={cfg.get('kalshi_env')}"
+        f"account={cfg.get('account_mode')}"
     )
-    new_env = cfg.get("kalshi_env", "demo")
+    paper_exchange.set_bankroll(cfg.get("paper_bankroll_usd"))
+    # The account mode decides the scope: Paper trades the paper book, Live
+    # the real account. kalshi_auth's env IS that scope (see kalshi_auth.PAPER).
+    new_env = scope_env(cfg)
+    # Live -> Paper: pull the perps farmer's resting quotes FIRST, while the
+    # account can still sign. After the flip every signed perps call is
+    # refused and the loop skips the farmer, so its quotes stayed on Kalshi's
+    # book as real orders nobody managed. Outside ENV_LOCK (the cancel takes
+    # it), bounded, never raises — the switch goes ahead either way.
+    if new_env == kalshi_auth.PAPER and kalshi_auth.get_env() != kalshi_auth.PAPER:
+        try:
+            await perps_farmer.stand_down_before_paper(timeout=5.0)
+        except Exception as e:
+            logger.warning(f"perps farm stand-down before Paper failed: {e}")
     # Hold ENV_LOCK across the env flip so a concurrent credential test can't
     # desync the global signing env (which would route a live order to the
     # wrong account). Only the FAST parts run inside the lock: the clock-sync
@@ -1314,25 +1465,32 @@ async def _h_setConfig(p: dict) -> dict:
         env_changed = new_env != prev_env
         if env_changed:
             kalshi_auth.reset_credential_cache()
-            if kalshi_auth.credentials_present(new_env):
+            # Live is not verified until the balance read below says so.
+            # Paper's auth_ok=True used to stand through that read (a clock
+            # sync and a retried balance call), and every engine gated on
+            # auth_ok could sign live orders with a key nobody had checked
+            # yet — or one about to fail. Paper needs no key at all.
+            STATE.auth_ok = new_env == kalshi_auth.PAPER
+            if new_env != kalshi_auth.PAPER and kalshi_auth.credentials_present():
                 try:
                     kalshi_auth.prime_credentials(sync_time=False)
                     verify_auth = True
                 except Exception as e:
                     logger.warning(f"env-switch auth failed: {e}")
-                    STATE.auth_ok = False
-            else:
-                STATE.auth_ok = False
 
     if env_changed and verify_auth:
         try:
             await asyncio.to_thread(kalshi_auth.sync_server_time, True)
             bal = await kalshi_api.get_balance(pin_env=new_env)
             int(bal.get("balance", 0))
-            STATE.auth_ok = True
+            ok = True
         except Exception as e:
             logger.warning(f"env-switch auth failed: {e}")
-            STATE.auth_ok = False
+            ok = False
+        # Only for the scope it verified: a switch back to Paper during the
+        # read has already set its own answer.
+        if kalshi_auth.get_env() == new_env:
+            STATE.auth_ok = ok
 
     if env_changed:
         await emit_event("backend:authChanged", {"authOk": STATE.auth_ok})
@@ -1356,6 +1514,19 @@ async def _h_setConfig(p: dict) -> dict:
         await _sync_remote_bots()
     except Exception as e:
         logger.warning(f"could not sync remote bots after config change: {e}")
+    # Same for the MCP listener: switching it off in the UI must close the
+    # port now, not whenever something next happens to sync it. A deleted
+    # agent's token file is removed here — only from a config that lists the
+    # user's agents (see _names_agents).
+    try:
+        _prune_deleted_agent_tokens(p.get("config"),
+                                    prune=p.get("pruneAgentTokens") is True)
+    except Exception as e:
+        logger.warning(f"could not remove deleted agents' tokens: {type(e).__name__}")
+    try:
+        await _sync_mcp()
+    except Exception as e:
+        logger.warning(f"could not sync MCP server after config change: {e}")
     return {"ok": True}
 
 
@@ -1363,18 +1534,25 @@ async def _h_setCredentials(p: dict) -> dict:
     p = p or {}
     api_key = p.get("apiKey", "")
     rsa_pem = p.get("rsaPem", "")
-    env = p.get("env")
-    kalshi_auth.save_credentials(api_key, rsa_pem, env)
+    if p.get("env") not in (None, "production"):
+        raise ValueError("Kalshi keys are saved for production only")
+    kalshi_auth.save_credentials(api_key, rsa_pem)
+    # The scrubber redacts the loaded Kalshi key id by VALUE. Without this a
+    # key saved now was only registered at the next trader-loop restart, so
+    # the first-run test right after saving logged it unredacted.
+    try:
+        import logscrub
+        logscrub.refresh_known_secrets()
+    except Exception:
+        pass
     status = kalshi_auth.credentials_status_all()
     await emit_event("credentials:changed", status)
     return status
 
 
 async def _h_clearCredentials(p: dict) -> dict:
-    p = p or {}
-    env = p.get("env")
-    kalshi_auth.clear_credentials(env)
-    if env in (None, kalshi_auth.get_env()):
+    kalshi_auth.clear_credentials()
+    if not kalshi_auth.is_paper():
         STATE.auth_ok = False
         await emit_event("backend:authChanged", {"authOk": False})
     status = kalshi_auth.credentials_status_all()
@@ -1387,47 +1565,48 @@ async def _h_credentialStatus(_p: dict) -> dict:
 
 
 async def _h_testCredentials(p: dict) -> dict:
-    p = p or {}
-    target_env = p.get("env") or kalshi_auth.get_env()
-    if not kalshi_auth.credentials_present(target_env):
-        raise RuntimeError(f"credentials not set for {target_env}")
+    """One signed balance read with the saved key, on the user's click.
 
-    # Hold the env lock so the account poller / trade loop can't fetch a balance
-    # or place an order while we've temporarily flipped the global env. Capture
-    # saved_env INSIDE the lock so a concurrent (now also-locked) env switch can't
-    # be clobbered by our restore.
-    async with kalshi_auth.ENV_LOCK:
-        saved_env = kalshi_auth.get_env()
-        if target_env != saved_env:
-            kalshi_auth.set_env(target_env)
-        kalshi_auth.reset_credential_cache()
-        try:
-            # Prime WITHOUT the inline clock-sync HEAD, then run the HEAD via
-            # asyncio.to_thread: the blocking 5s-timeout call froze the whole
-            # event loop (RPCs, WS, the 15m stop-loss cadence) for its full
-            # duration — exactly during the degraded-network conditions that
-            # make it slow. The lock stays held (the global env is temporarily
-            # flipped), but the loop keeps running.
-            kalshi_auth.prime_credentials(sync_time=False)
-            await asyncio.to_thread(kalshi_auth.sync_server_time, True)
-            bal = await kalshi_api.get_balance()
-        finally:
-            if target_env != saved_env:
-                kalshi_auth.set_env(saved_env)
-                kalshi_auth.reset_credential_cache()
-                try:
-                    kalshi_auth.prime_credentials(sync_time=False)
-                except Exception:
-                    pass
+    Works in Paper too — checking the key is the step before going live — and
+    never flips the global env to do it (kalshi_api.verify_saved_key signs
+    with the key pair directly), so no engine sees "production" mid-test."""
+    if not kalshi_auth.credentials_present():
+        raise RuntimeError("Kalshi credentials not set")
+    bal = await kalshi_api.verify_saved_key()
     # total_balance_cents, not `balance` — the latter is scoped to ONE
     # exchange shard, so an account holding its collateral on the crypto
-    # shard verified as "balance $0.00". get_balance adds the summed total
-    # for exactly this, and every other consumer already uses it.
+    # shard verified as "balance $0.00".
     cents = int(bal.get("total_balance_cents", bal.get("balance", 0)))
-    if target_env == saved_env:
+    if not kalshi_auth.is_paper() and not STATE.auth_ok:
+        async with kalshi_auth.ENV_LOCK:
+            kalshi_auth.reset_credential_cache()
+            try:
+                kalshi_auth.prime_credentials(sync_time=False)
+            except Exception:
+                pass
         STATE.auth_ok = True
         await emit_event("backend:authChanged", {"authOk": True})
-    return {"env": target_env, "balanceUsd": cents / 100.0}
+    return {"env": "production", "balanceUsd": cents / 100.0}
+
+
+async def _h_verifyCredentials(p: dict) -> dict:
+    """testCredentials, but a failure is an ANSWER rather than an exception:
+    {ok: False, code, title, fix}, from kalshi_key_check.
+
+    Runs only on the user's click (the setup wizard's save, or Test on the API
+    Keys page) — a signed read is account traffic."""
+    try:
+        res = await _h_testCredentials({})
+        return {"ok": True, **res}
+    except Exception as e:
+        d = kalshi_key_check.diagnose(e)
+        try:
+            import logscrub
+            d = {k: (logscrub.scrub(v) if isinstance(v, str) else v) for k, v in d.items()}
+        except Exception:
+            pass
+        logger.info(f"credential check failed: {d['code']}")
+        return {"ok": False, "env": "production", **d}
 
 
 async def _h_account(_p: dict) -> dict:
@@ -1452,15 +1631,28 @@ async def _h_pnlSeries(p: dict) -> list:
     ]
 
 
+_POSITION_ENVS = (db.PAPER_ENV, kalshi_auth.PRODUCTION, db.RETIRED_ENV)
+
+
 async def _h_positions(p: dict) -> list:
     f = p or {}
     status = f.get("status")
     resolved = f.get("resolved")
     src = f.get("signalSource")
     limit = int(f.get("limit") or 500)
+    # One book unless asked: the book the app is on now. Unfiltered, the
+    # Dashboard's open positions and "Recent resolutions" mixed paper rows
+    # into a Live view (and the reverse) with nothing saying which was which.
+    # 'all' is every book; each row carries kalshiEnv for its badge.
+    env = str(f.get("env") or "").strip().lower() or kalshi_auth.get_env()
+    if env != "all" and env not in _POSITION_ENVS:
+        raise ValueError("env must be paper, production, demo or all")
 
     sql = "SELECT * FROM bot_positions WHERE 1=1"
     args: list = []
+    if env != "all":
+        sql += " AND kalshi_env = ?"
+        args.append(env)
     if status:
         placeholders = ",".join("?" for _ in status)
         sql += f" AND status IN ({placeholders})"
@@ -1632,7 +1824,7 @@ async def _h_pause(p: dict) -> dict:
 def _run_row_to_js(r: dict) -> dict:
     return {
         "id": int(r["id"]),
-        "kalshiEnv": r.get("kalshi_env") or "demo",
+        "kalshiEnv": r.get("kalshi_env") or db.RETIRED_ENV,
         "startedAt": _iso_utc(r.get("started_at")) or "",
         "endedAt": _iso_utc(r.get("ended_at")),
         "startCashUsd": float(r.get("start_cash_usd") or 0),
@@ -1764,7 +1956,10 @@ async def _h_trading_status(p: dict) -> dict:
         })
 
     gate("paused", "Engine not paused", not STATE.paused, "paused by user")
-    gate("auth", "Kalshi auth", bool(STATE.auth_ok), "auth failed — check API keys")
+    if env == db.PAPER_ENV:
+        gate("auth", "Paper account", True)
+    else:
+        gate("auth", "Kalshi auth", bool(STATE.auth_ok), "auth failed — check API keys")
     enabled = bool(cfg.get("enable_trading"))
     gate("master", "Trading enabled", enabled, "master switch is OFF", off=not enabled)
     # A diagnostics endpoint must never take the panel down with it.
@@ -1922,7 +2117,7 @@ async def _h_turbine_library(p: dict) -> dict:
         if (p or {}).get("rerun"):
             try:
                 import turbine_backtest
-                for r in turbine_backtest.run(env=trader.get_env(), since_days=int((p or {}).get("days") or 90)):
+                for r in turbine_backtest.run(env=DATA_ENV, since_days=int((p or {}).get("days") or 90)):
                     results[r["name"]] = r
             except Exception as e:
                 logger.warning(f"turbine rerun failed: {e}")
@@ -2009,7 +2204,7 @@ async def _h_coin_optimize(p: dict) -> dict:
     a best-24h schedule (walk-forward holdout). Heavy CPU → runs in a subprocess
     off the event loop (see _run_heavy)."""
     import coin_optimizer  # noqa: E402
-    return await _run_heavy(coin_optimizer.run_optimize, {**(p or {}), "env": trader.get_env()})
+    return await _run_heavy(coin_optimizer.run_optimize, {**(p or {}), "env": DATA_ENV})
 
 
 async def _h_export_research(p: dict) -> dict:
@@ -2058,6 +2253,35 @@ async def _h_perps_status(p: dict) -> dict:
 
 async def _h_perps_farm_flatten(p: dict) -> dict:
     return await perps_farmer.flatten(STATE.cfg or {})
+
+
+async def _h_perps_markets(p: dict) -> dict:
+    """The Perps page's market browser: every margin market, public data only
+    (unsigned, the hardcoded production host), so it works in Paper too. The
+    renderer sends nothing — no ticker, no host, no column."""
+    return await kalshi_perps_api.markets_view()
+
+
+PERPS_PAPER_REASON = (
+    "Paper has no perps book, so there are no perps positions, margin or "
+    "liquidation prices to show. Market data above is real in both modes; "
+    "positions appear here in Live.")
+
+
+async def _h_perps_risk(p: dict) -> dict:
+    """Live-only positions & risk. Refused in Paper BEFORE any signing — the
+    signed layer would refuse anyway (invariant 11), but the page should say
+    why in words instead of showing an error or a row of zeros."""
+    env = kalshi_auth.get_env()
+    if kalshi_auth.is_paper():
+        return {"available": False, "reason": PERPS_PAPER_REASON}
+    if not kalshi_auth.credentials_present(env):
+        return {"available": False,
+                "reason": "Add your Kalshi API key on API Keys to see perps positions."}
+    if not STATE.auth_ok:
+        return {"available": False,
+                "reason": "Your Kalshi key isn't verified yet, so positions can't be read."}
+    return await kalshi_perps_api.risk_view(env)
 
 
 # ────────────────────────────────────────────────────────────────────
@@ -2195,7 +2419,7 @@ async def _h_script_backtest(p: dict) -> dict:
         cfg.update(patch)
     cfg = merge_with_defaults(cfg)
     since = int((p or {}).get("sinceDays") or 60)
-    env = str((p or {}).get("env") or kalshi_auth.get_env())
+    env = DATA_ENV
     code = p.get("code")
     trusted = False
     if not code:
@@ -2226,8 +2450,7 @@ async def _h_script_backtest(p: dict) -> dict:
 async def _h_script_context_pack(_p: dict) -> dict:
     import script_docs
     cfg = merge_with_defaults(dict(STATE.cfg or {}))
-    env = kalshi_auth.get_env()
-    text = await asyncio.to_thread(script_docs.build_context_pack, cfg, env)
+    text = await asyncio.to_thread(script_docs.build_context_pack, cfg, DATA_ENV)
     return {"text": text}
 
 
@@ -2489,8 +2712,10 @@ async def _h_ai_status(_p: dict) -> dict:
 
 async def _h_ai_set_key(p: dict) -> dict:
     provider = str((p or {}).get("provider") or "")
-    if provider not in ai_analyst.PROVIDERS:
-        raise ValueError("provider must be anthropic or openai")
+    # Only the providers that HAVE a key. A local provider takes none, and a
+    # key "saved" for one would be a secret sitting in the store for nothing.
+    if provider not in ai_analyst.SECRET_NAMES:
+        raise ValueError("provider must be one of " + ", ".join(ai_analyst.SECRET_NAMES))
     key = str((p or {}).get("key") or "").strip()
     has = await asyncio.to_thread(ai_analyst.save_key, provider, key)
     # Never the key itself, only that one was set or cleared.
@@ -2498,12 +2723,27 @@ async def _h_ai_set_key(p: dict) -> dict:
     return {"ok": True, "provider": provider, "hasKey": has}
 
 
+async def _h_ai_check_provider(p: dict) -> dict:
+    """Settings' "Test connection". The renderer names a provider id; the
+    host, the key and the endpoint are all chosen here. Free endpoints only
+    (model listings), so pressing it never bills the user."""
+    provider = str((p or {}).get("provider") or "").strip().lower()
+    if provider not in ai_analyst.PROVIDERS:
+        raise ValueError("unknown AI provider")
+    cfg = merge_with_defaults(dict(STATE.cfg or {}))
+    res = await asyncio.to_thread(ai_analyst.check_provider, provider, cfg)
+    logger.info(f"[ai] connection check {provider}: {'ok' if res.get('ok') else 'failed'}")
+    return res
+
+
 async def _h_ai_analyze(p: dict) -> dict:
     ticker = str((p or {}).get("ticker") or "").strip()
     if not ticker:
         raise ValueError("ticker required")
     cfg = merge_with_defaults(dict(STATE.cfg or {}))
-    detail = await terminal.market_detail(ticker)
+    # `authed` is keyword-only and was missing here, so every click on
+    # Analyse raised TypeError before reaching the provider.
+    detail = await terminal.market_detail(ticker, authed=STATE.auth_ok)
     try:
         # Blocking SDK call with a 180s ceiling — web search turns one
         # analysis into several round trips. Off the loop, or the whole
@@ -2516,7 +2756,438 @@ async def _h_ai_analyze(p: dict) -> dict:
     except Exception as e:
         logger.warning(f"[ai] analysis failed for {ticker}: {type(e).__name__}: {e}")
         return {"ok": False, "error": f"The analysis failed: {type(e).__name__}."}
+    # Into the forecast ledger, against the mid the model was shown. A
+    # declined fair value (None) is not a forecast and is not recorded —
+    # scoring it as 50c would put a number in the model's mouth.
+    fair = analysis.get("fairValueCents")
+    if fair is not None:
+        try:
+            fid = forecast_ledger.record(
+                ticker=ticker, prob_yes=float(fair) / 100.0, source="panel",
+                model=str(analysis.get("model") or ""),
+                market=detail.get("market") or {},
+                rationale=str(analysis.get("summary") or ""),
+                env=DATA_ENV,   # argued against production's book in either mode
+            )
+            analysis["forecastId"] = fid
+        except Exception as e:
+            logger.warning(f"[ai] could not record forecast for {ticker}: {e}")
     return {"ok": True, "analysis": analysis}
+
+
+# ── Forecast scoreboard + AI agents (MCP) ───────────────────────────────────
+
+async def _h_ai_scoreboard(_p: dict) -> dict:
+    return await asyncio.to_thread(forecast_ledger.scoreboard)
+
+
+async def _h_mcp_status(_p: dict) -> dict:
+    cfg = merge_with_defaults(dict(STATE.cfg or {}))
+    st = await asyncio.to_thread(mcp_server.status, cfg)
+    mode = mcp_server.trade_mode(cfg)
+    st["lossToday"] = None
+    if mode != "off":
+        try:
+            st["lossToday"] = await mcp_server.day_loss(mode)
+        except Exception as e:
+            logger.debug(f"mcp loss-today read failed: {e}")
+    return st
+
+
+async def _h_mcp_seen(_p: dict) -> dict:
+    """Which agent clients connected or called this session — memory only.
+    Onboarding asks this instead of mcpStatus, which runs the agent day-loss
+    check and so can fetch Kalshi marks when trade mode is on."""
+    return mcp_server.seen()
+
+
+async def _h_autopilot_status(_p: dict) -> dict:
+    cfg = merge_with_defaults(dict(STATE.cfg or {}))
+    st = await asyncio.to_thread(autopilot.status, cfg)
+    st["runs"] = await asyncio.to_thread(autopilot.runs, 30)
+    return st
+
+
+async def _h_autopilot_run_now(_p: dict) -> dict:
+    """A run on the user's click. Started in the background: the renderer
+    gets an answer now and watches the run on the status poll."""
+    cfg = merge_with_defaults(dict(STATE.cfg or {}))
+    if autopilot.STATE.running:
+        return {"ok": False, "message": "Autopilot is already running."}
+    why = autopilot.blocked_reason(cfg)
+    if not why:
+        # A model that cannot call tools is refused HERE, so the click gets
+        # the reason rather than "run started" followed by a silent failure.
+        why = await asyncio.to_thread(autopilot.tool_refusal, cfg)
+    if why:
+        return {"ok": False, "message": why}
+    t = asyncio.create_task(autopilot.run_once(cfg, "manual"))
+    _bg_tasks.add(t)
+    t.add_done_callback(_bg_tasks.discard)
+    return {"ok": True, "message": "Autopilot run started."}
+
+
+async def _h_mcp_decide(p: dict) -> dict:
+    """The user's answer to a live agent order waiting for approval. The
+    renderer only names the row and yes/no; the order itself is the one the
+    backend recorded, re-vetted here before anything is sent."""
+    try:
+        rid = int((p or {}).get("id"))
+    except (TypeError, ValueError):
+        raise ValueError("id required")
+    return await mcp_server.decide(rid, bool((p or {}).get("approve")), via="app")
+
+
+def _mcp_agent_param(p: dict, cfg: dict) -> dict:
+    """The named agent a token request is for. Unknown is refused, never
+    defaulted: copying Default's token when the user clicked "Connect" on
+    Sports Sam would wire their client up as the wrong trader."""
+    aid = str((p or {}).get("agentId") or "").strip().lower()
+    agent = mcp_agents.get(cfg, aid) if mcp_agents.valid_id(aid) else None
+    if agent is None:
+        raise ValueError("No such agent. Refresh the AI Agents page.")
+    return agent
+
+
+async def _h_mcp_rotate_token(p: dict) -> dict:
+    cfg = merge_with_defaults(dict(STATE.cfg or {}))
+    agent = _mcp_agent_param(p, cfg)
+    await asyncio.to_thread(mcp_server.rotate_token, agent["id"])
+    logger.info(f"[mcp] token rotated for agent {agent['id']} — every client "
+                f"configured as it must be updated")
+    return {"ok": True}
+
+
+async def _h_mcp_client_config(p: dict) -> dict:
+    """The snippet WITH the token. Electron main calls this and puts the text
+    on the clipboard; it is never forwarded to the renderer."""
+    client = str((p or {}).get("client") or "")
+    if client not in mcp_server.CLIENTS:
+        raise ValueError(f"client must be one of {', '.join(mcp_server.CLIENTS)}")
+    cfg = merge_with_defaults(dict(STATE.cfg or {}))
+    agent = _mcp_agent_param(p, cfg)
+    token = await asyncio.to_thread(mcp_server.get_token, True, agent["id"])
+    return {"client": client,
+            "text": mcp_server.client_config(client, int(cfg["mcp_port"]), token, agent,
+                                             form="file" if (p or {}).get("form") == "file" else "")}
+
+
+async def _h_mcp_http_snippet(p: dict) -> dict:
+    """curl + Python examples for the HTTP API, WITH the token. Same rule as
+    mcpClientConfig: only Electron main calls this, and it goes straight to
+    the clipboard — the renderer never sees the text."""
+    cfg = merge_with_defaults(dict(STATE.cfg or {}))
+    agent = _mcp_agent_param(p, cfg)
+    token = await asyncio.to_thread(mcp_server.get_token, True, agent["id"])
+    return {"text": mcp_server.http_snippet(int(cfg["mcp_port"]), token)}
+
+
+# ── Connection health ───────────────────────────────────────────────────────
+# One list of every connection with a fix for each broken one. `deep` is set
+# only by the "Run checks" click: it is the only path here that touches the
+# network (a signed Kalshi read, the AI provider's free key check, a loopback
+# call to our own HTTP API). The panel's open-time run is local state only.
+
+async def _health_kalshi(deep: bool) -> dict:
+    env = kalshi_auth.get_env()
+    present = kalshi_auth.credentials_present()
+    if not (deep and present):
+        return health.check_kalshi(env, present, STATE.auth_ok)
+    try:
+        # The SAME test the API Keys page runs, so a green row here means what
+        # a green "Test" there means.
+        await _h_testCredentials({})
+    except Exception as e:
+        return health.check_kalshi(env, True, STATE.auth_ok, probed=True,
+                                   probe_ok=False, probe_error=e)
+    return health.check_kalshi(env, True, STATE.auth_ok, probed=True, probe_ok=True)
+
+
+async def _health_ai(deep: bool, cfg: dict) -> list:
+    # Guarded: check_provider ({ok, message, models?}, free model-listing
+    # endpoints only) arrives with the multi-provider work. Until it exists the
+    # row says "configured" and nothing touches the network. Even on a deep
+    # run only the ACTIVE provider is probed (see below).
+    check = getattr(ai_analyst, "check_provider", None)
+    can_probe = callable(check)
+    # Normalised the way the Analyse call normalises it, so "the active
+    # provider" here is the one a click would actually use.
+    active = ai_analyst._norm_provider(cfg.get("ai_provider"))
+    out = []
+    for prov in ai_analyst.PROVIDERS:
+        try:
+            local = not ai_analyst.needs_key(prov)
+        except Exception:
+            local = False
+        # A local provider has no key, so "has a key" can't be the gate for it.
+        # Only the active one gets a row: an idle Ollama/LM Studio row per
+        # check is noise, and probing a server the user never chose is pointless.
+        if local and prov != active:
+            continue
+        try:
+            has = True if local else bool(ai_analyst.has_key(prov))
+        except Exception:
+            has = False
+        if not (deep and has and can_probe):
+            # A missing key only needs attention when something is waiting
+            # on it: Autopilot switched on with this provider. Otherwise the
+            # default-selected provider of a user who never set up AI read
+            # as a yellow problem in a panel about connections.
+            needed = prov == active and bool(cfg.get("autopilot_enabled"))
+            out.append(health.check_ai(prov, active=prov == active, has_key=has,
+                                       can_probe=can_probe, local=local, needed=needed))
+            continue
+        if prov != active:
+            # Only the provider selected in Settings is contacted. Run checks
+            # used to send EVERY saved cloud key to its vendor, while the
+            # Privacy page says only the selected one is ever contacted.
+            out.append(health.check_ai(prov, active=False, has_key=True,
+                                       can_probe=True, local=local, idle=True))
+            continue
+        try:
+            import inspect
+            # With cfg, so the check tests the user's provider AND model.
+            # Without it check_provider fell back to the default model, and
+            # an Ollama user with qwen3 pulled got a red "llama3.1 isn't
+            # pulled" row and a fix telling them to paste a key.
+            if inspect.iscoroutinefunction(check):
+                res = await asyncio.wait_for(check(prov, cfg), 30.0)
+            else:
+                res = await asyncio.wait_for(asyncio.to_thread(check, prov, cfg), 30.0)
+            out.append(health.check_ai(prov, active=prov == active, has_key=True,
+                                       can_probe=True, probed=True, local=local,
+                                       probe=res if isinstance(res, dict) else {}))
+        except Exception as e:
+            out.append(health.check_ai(prov, active=prov == active, has_key=True,
+                                       can_probe=True, probed=True, probe_error=e,
+                                       local=local))
+    return out
+
+
+async def _health_agents(deep: bool, cfg: dict) -> list:
+    st = await asyncio.to_thread(mcp_server.status, cfg)
+    rows = [health.check_mcp(st)]
+    probe = None
+    if deep and st.get("enabled") and st.get("httpEnabled") and st.get("running"):
+        # Probe as an agent the listener will actually accept: Default if it
+        # is on, else the first switched-on agent that has a token. A probe
+        # with a switched-off agent's token would report the API as broken.
+        token = None
+        for a in mcp_agents.agents(cfg):
+            if a.get("enabled", True):
+                token = await asyncio.to_thread(mcp_server.get_token, False, a["id"])
+                if token:
+                    break
+        probe = (await health.probe_http(int(st["port"]), token) if token
+                 else {"ok": False, "status": 401, "error": "no token"})
+    rows.append(health.check_http(st, probed=probe is not None, probe=probe))
+    return rows
+
+
+def _health_local(cfg: dict) -> list:
+    rows = [health.check_autopilot(autopilot.status(cfg))]
+    for which, bot, paired in (
+            ("discord", remote_discord.BOT, bool(cfg.get("remote_discord_user_id"))),
+            ("telegram", remote_telegram.BOT,
+             bool(cfg.get("remote_telegram_chat_id") or remote_telegram.BOT.chat_id))):
+        rows.append(health.check_remote(
+            which, enabled=bool(cfg.get(f"remote_{which}_enabled")),
+            has_token=kalshi_auth.has_secret(f"{which}_bot_token"),
+            paired=paired, bot=bot.status()))
+    try:
+        stats = kalshi_ws.stats()
+    except Exception:
+        stats = None
+    rows.append(health.check_ws(stats, authed=STATE.auth_ok))
+    return rows
+
+
+async def _h_health_check(p: dict) -> dict:
+    deep = (p or {}).get("deep") is True
+    cfg = merge_with_defaults(dict(STATE.cfg or {}))
+
+    async def _guard(label: str, coro) -> list:
+        # One broken check must not blank the panel: it becomes its own row.
+        try:
+            r = await coro
+            return r if isinstance(r, list) else [r]
+        except Exception as e:
+            logger.warning(f"[health] {label} check failed: {type(e).__name__}: {e}")
+            return [health.row(label.lower().replace(" ", "-"), label, health.FAIL,
+                               f"The check itself failed: {type(e).__name__}.",
+                               "Copy diagnostics from the Logs page if this persists.")]
+
+    async def _local() -> list:
+        return await asyncio.to_thread(_health_local, cfg)
+
+    parts = await asyncio.gather(
+        _guard("Kalshi", _health_kalshi(deep)),
+        _guard("AI providers", _health_ai(deep, cfg)),
+        _guard("AI agents", _health_agents(deep, cfg)),
+        _guard("Local services", _local()),
+    )
+    rows = [r for part in parts for r in part]
+    if deep:
+        bad = [r["id"] for r in rows if r["status"] in (health.FAIL, health.WARN)]
+        logger.info(f"[health] checks run: {len(rows)} rows, attention: {bad or 'none'}")
+    return {"checkedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "deep": deep, "rows": rows}
+
+
+async def _h_mcp_activity(p: dict) -> dict:
+    cfg = merge_with_defaults(dict(STATE.cfg or {}))
+    limit = max(1, min(int((p or {}).get("limit") or 100), 500))
+    rows = await asyncio.to_thread(mcp_server.activity, limit)
+    tickers = await asyncio.to_thread(paper_book.open_tickers, None, agents_only=True)
+    marks: dict = {}
+    if tickers:
+        try:
+            found = await terminal._public_gate.run(
+                kalshi_api.fetch_markets_by_tickers, tickers) or {}
+            marks = {t: terminal.market_row(m) for t, m in found.items()}
+        except Exception as e:
+            logger.debug(f"paper marks failed: {e}")
+    paper = await asyncio.to_thread(
+        paper_book.portfolio, float(cfg["paper_bankroll_usd"]), marks)
+    # Each named agent's paper record, marked with the SAME marks — no extra
+    # Kalshi read. Deleted agents that still have fills are included: their
+    # record is history, not something to hide.
+    ids = {a["id"] for a in mcp_agents.agents(cfg)}
+    ids |= set(await asyncio.to_thread(paper_book.agent_ids))
+    by_agent = {aid: await asyncio.to_thread(paper_book.agent_summary, aid, marks)
+                for aid in sorted(ids)}
+    acts = await asyncio.to_thread(mcp_workbench.actions, limit)
+    return {"orders": rows, "paper": paper, "paperByAgent": by_agent, "actions": acts}
+
+
+async def _h_paper_status(_p: dict) -> dict:
+    """The paper account at a glance: mode, bankroll, cash, open orders.
+    Local only — no network."""
+    cfg = merge_with_defaults(dict(STATE.cfg or {}))
+    bal = await paper_exchange.balance()
+    with db.get_db() as conn:
+        resting = conn.execute(
+            "SELECT COUNT(*) FROM paper_orders WHERE status='resting'").fetchone()[0]
+    return {
+        "accountMode": cfg.get("account_mode"),
+        "bankrollUsd": round(paper_exchange.bankroll(), 2),
+        # What the next Reset starts from (the setting), when it differs.
+        "nextBankrollUsd": round(float(cfg.get("paper_bankroll_usd") or 0.0), 2),
+        "cashUsd": round(int(bal["balance"]) / 100.0, 2),
+        "restingOrders": int(resting or 0),
+        "hasKalshiKey": kalshi_auth.credentials_present(),
+    }
+
+
+async def _h_paper_reset(_p: dict) -> dict:
+    """Start the paper account over at the bankroll. Confirmed in the app
+    before it is sent; touches nothing live."""
+    removed = await paper_exchange.reset_account()
+    # The paper scope's daily-risk breach streak belonged to the old book.
+    for k in [k for k in trader._day_risk_breach if k and k[0] == db.PAPER_ENV]:
+        trader._day_risk_breach.pop(k, None)
+    if kalshi_auth.is_paper():
+        # The run that measured the old book is gone with it; open a fresh
+        # one on the bankroll so session P&L starts from zero.
+        STATE.active_run_id = 0
+        try:
+            cents, _ = await trader.refresh_balance(STATE.cfg, force=True)
+            await _start_run_if_balance_known(kalshi_auth.get_env(), cents)
+        except Exception as e:
+            logger.warning(f"paper reset: could not open a new run: {e}")
+    await emit_event("data:reset", {"summary": removed, "scope": "paper"})
+    try:
+        await emit_event("account:update", await _build_account_snapshot())
+    except Exception:
+        pass
+    return {"ok": True, "removed": removed}
+
+
+async def _h_mcp_paper_reset(p: dict) -> dict:
+    # One paper book: resetting the agents' paper is resetting the account.
+    return await _h_paper_reset(p)
+
+
+async def _h_mcp_agent_close_paper(p: dict) -> dict:
+    """The user closing one agent's PAPER positions at the bid — the only
+    way out for a deleted or switched-off agent's, which nothing it can call
+    will sell. The app's own button; never in _MCP_RPC_ALLOWED, so no agent
+    reaches it. Touches the paper book only."""
+    return await mcp_server.close_agent_paper((p or {}).get("agentId"))
+
+
+async def _mcp_submit(req: dict, scope: Optional[str] = None) -> dict:
+    # The SAME wrapper the desktop ticket uses: pause gate, fill wake-up, log.
+    # `scope` is the account mode the agent's order was decided (or queued
+    # for approval) in; terminal.submit refuses it in any other. Without it
+    # an approval clicked as the app flipped to Paper went out on paper, was
+    # recorded as a LIVE agent fill, and later authorised the agent to sell
+    # the user's real contracts.
+    return await _h_terminal_submit(req, scope=scope)
+
+
+async def _mcp_cancel(order_id: str, ticker: Optional[str] = None) -> dict:
+    # The ticker, when the agent tool already has it, routes the cancel to the
+    # order's shard without walking every resting order again per order.
+    return await _h_terminal_cancel({"orderId": order_id, "ticker": ticker})
+
+
+async def _mcp_rpc(method: str, params: dict) -> Any:
+    # Only the read/backtest/script handlers the workbench names; this is not
+    # a general door into _HANDLERS (no setConfig, no credentials, no submit).
+    if method not in _MCP_RPC_ALLOWED:
+        raise ValueError(f"{method} is not available to agents")
+    return await _HANDLERS[method](params or {})
+
+
+_MCP_RPC_ALLOWED = frozenset({
+    "collectionStats", "c15Backtest", "mainBacktest", "terminalHistory",
+    "c15History", "scriptContextPack", "scriptValidate", "scriptBacktest",
+    "scriptSave", "scriptSetEnabled", "tradingStatus",
+    # get_cross_venue: the Terminal's own read-only Polymarket comparison, so
+    # an agent sees the matcher's confidence rules, not a looser copy of them.
+    "crossVenue",
+})
+
+
+async def _sync_mcp() -> None:
+    await mcp_server.sync(merge_with_defaults(dict(STATE.cfg or {})))
+
+
+# The agent ids in the last config MAIN sent (None until the first one). A
+# token file is deleted only for an agent that was in that config and is gone
+# from the next — see mcp_server.deleted_agents for why never "everything not
+# in the current list".
+_MAIN_AGENT_IDS: list = [None]
+
+
+def _names_agents(raw_cfg: Any) -> Optional[set]:
+    """The agent ids a config main sent lists, or None if it lists none (an
+    old settings file): that config knows nothing about the user's agents."""
+    if not isinstance(raw_cfg, dict):
+        return None
+    lst = raw_cfg.get("mcpAgents", raw_cfg.get("mcp_agents"))
+    if not isinstance(lst, list) or not lst:
+        return None
+    return {str(a.get("id") or "").strip().lower() for a in lst if isinstance(a, dict)}
+
+
+def _prune_deleted_agent_tokens(raw_cfg: Any, prune: bool = True) -> None:
+    """`prune` False only moves the baseline. setConfig passes it from main's
+    `pruneAgentTokens` flag, which main sets when the USER removed agents —
+    never on a Settings reset or a profile replace. "Reset all trading
+    settings" sent a Default-only list, and pruning against it deleted every
+    named agent's token: their clients stopped working and could not be
+    brought back by restoring the settings. The baseline still moves, so a
+    later real deletion is measured from the config in force, not from
+    before the reset."""
+    after = _names_agents(raw_cfg)
+    gone = mcp_server.deleted_agents(_MAIN_AGENT_IDS[0], after) if prune else set()
+    if after is not None:
+        _MAIN_AGENT_IDS[0] = after
+    if gone:
+        removed = mcp_server.delete_tokens(gone)
+        logger.info(f"[mcp] removed the tokens of {len(removed)} deleted agent(s)")
 
 
 async def _h_remote_status(_p: dict) -> dict:
@@ -2706,6 +3377,9 @@ async def _h_terminal_preview(p: dict) -> dict:
 async def _h_shard_transfer(p: dict) -> dict:
     """Move collateral between exchange shards. Real money — the renderer
     confirms, but every rail is enforced in kalshi_api regardless."""
+    if kalshi_auth.is_paper():
+        return {"ok": False, "message": "Paper mode has one pool of money — "
+                "there is nothing to move between exchanges."}
     if not STATE.auth_ok:
         return {"ok": False, "message": "No verified Kalshi credentials."}
     p = p or {}
@@ -2719,7 +3393,13 @@ async def _h_shard_transfer(p: dict) -> dict:
         return {"ok": False, "message": str(e)}
     except Exception as e:
         logger.warning(f"shard transfer failed: {e}")
-        return {"ok": False, "message": f"Kalshi refused the transfer: {e}"}
+        return {"ok": False, "message": f"Kalshi refused the transfer: {kalshi_api.rejection_text(e)}"}
+    # Audited like the automatic moves, but never counted against their cap.
+    try:
+        shard_rail.record(kalshi_auth.get_env(), int(p.get("fromShard")), int(p.get("toShard")),
+                          float(p.get("amountUsd") or 0), "you", True)
+    except Exception:
+        pass
 
     # Re-read the balance immediately so the split the user sees is the one
     # that now exists — a cached one would invite them to move it twice.
@@ -2737,7 +3417,11 @@ async def _h_shard_transfer(p: dict) -> dict:
         ),
     }
 
-async def _h_terminal_submit(p: dict) -> dict:
+async def _h_terminal_submit(p: dict, scope: Optional[str] = None) -> dict:
+    """The desktop ticket's send, and every other manual-style order's.
+    `scope` is never taken from the renderer's params (the ticket names the
+    mode it expects as `expectMode`, which can only refuse): it comes from an
+    in-process caller that decided the order in that scope."""
     if STATE.paused:
         return {
             "ok": False,
@@ -2750,11 +3434,22 @@ async def _h_terminal_submit(p: dict) -> dict:
             "reconciled": False,
         }
     cfg = merge_with_defaults(dict(STATE.cfg or {}))
-    out = await terminal.submit(p or {}, cfg=cfg, authed=STATE.auth_ok)
+    out = await terminal.submit(p or {}, cfg=cfg, authed=STATE.auth_ok, scope=scope)
     if out.get("ok"):
         # Wake the account/position pollers so the rest of the app reflects a
         # hand-placed order as fast as it reflects a bot-placed one.
         STATE.ws_fill_pending = True
+        # A live fill moved Kalshi's cash, and the ledger already holds the new
+        # position at cost — so until the next balance poll the snapshot paired
+        # new contracts with the OLD cash. The real-key smoke test watched a 2c
+        # buy read as "+$0.02" session P&L for ~15s before the fee loss showed.
+        # Re-read the balance now (one signed call) and push the snapshot.
+        if (out.get("filledContracts") or 0) > 0 and not kalshi_auth.is_paper():
+            try:
+                await trader.refresh_balance(STATE.cfg, force=True)
+                await emit_event("account:update", await _build_account_snapshot())
+            except Exception as e:
+                logger.debug(f"post-fill balance refresh failed: {e}")
         logger.info(
             f"[terminal] manual order {out.get('orderId')} "
             f"{(p or {}).get('action')} {(p or {}).get('count')} "
@@ -2765,7 +3460,9 @@ async def _h_terminal_submit(p: dict) -> dict:
 
 
 async def _h_terminal_cancel(p: dict) -> dict:
-    out = await terminal.cancel(str((p or {}).get("orderId") or ""), authed=STATE.auth_ok)
+    # terminal.cancel shape-checks the ticker; a bad one is just looked up.
+    out = await terminal.cancel(str((p or {}).get("orderId") or ""), authed=STATE.auth_ok,
+                                ticker=(p or {}).get("ticker") or None)
     if out.get("ok"):
         logger.info(f"[terminal] manual cancel {out.get('orderId')}")
     return out
@@ -2790,7 +3487,23 @@ _HANDLERS = {
     "crossVenue": _h_crossvenue,
     "aiStatus": _h_ai_status,
     "aiSetKey": _h_ai_set_key,
+    "aiCheckProvider": _h_ai_check_provider,
     "aiAnalyze": _h_ai_analyze,
+    "aiScoreboard": _h_ai_scoreboard,
+    "mcpStatus": _h_mcp_status,
+    "mcpSeen": _h_mcp_seen,
+    "mcpRotateToken": _h_mcp_rotate_token,
+    "mcpClientConfig": _h_mcp_client_config,
+    "mcpHttpSnippet": _h_mcp_http_snippet,
+    "healthCheck": _h_health_check,
+    "mcpActivity": _h_mcp_activity,
+    "mcpPaperReset": _h_mcp_paper_reset,
+    "mcp_agent_close_paper": _h_mcp_agent_close_paper,
+    "paperStatus": _h_paper_status,
+    "paperReset": _h_paper_reset,
+    "mcpDecide": _h_mcp_decide,
+    "autopilotStatus": _h_autopilot_status,
+    "autopilotRunNow": _h_autopilot_run_now,
     "remoteStatus": _h_remote_status,
     "remoteSetToken": _h_remote_set_token,
     "remotePairCode": _h_remote_pair_code,
@@ -2818,6 +3531,8 @@ _HANDLERS = {
     "edgeHealth": _h_edge_health,
     "perpsStatus": _h_perps_status,
     "perpsFarmFlatten": _h_perps_farm_flatten,
+    "perpsMarkets": _h_perps_markets,
+    "perpsRisk": _h_perps_risk,
     "c15History": _h_c15_history,
     "turbineLibrary": _h_turbine_library,
     "coinOptimize": _h_coin_optimize,
@@ -2828,6 +3543,7 @@ _HANDLERS = {
     "clearCredentials": _h_clearCredentials,
     "credentialStatus": _h_credentialStatus,
     "testCredentials": _h_testCredentials,
+    "verifyCredentials": _h_verifyCredentials,
     "account": _h_account,
     "pnlSeries": _h_pnlSeries,
     "positions": _h_positions,
@@ -2860,7 +3576,7 @@ async def _dispatch_request(req: dict) -> None:
         logger.warning(
             f"RPC {method} failed: {e}\n{traceback.format_exc(limit=3)}"
         )
-        await respond_err(rid, f"{type(e).__name__}: {e}")
+        await respond_err(rid, human_error(e), code=type(e).__name__)
 
 
 
@@ -2930,6 +3646,10 @@ async def _shutdown() -> None:
         except Exception:
             pass
     try:
+        await mcp_server.stop()
+    except Exception:
+        pass
+    try:
         await crypto15m.close_clients()
     except Exception:
         pass
@@ -2972,18 +3692,19 @@ async def _main() -> None:
     script_engine.set_event_callback(emit_event)
     logger.info("Krypt Trader backend starting")
 
-    active_env = STATE.cfg.get("kalshi_env", "demo")
+    # Paper until the user's settings say Live (they arrive by setConfig right
+    # after ready). The paper account is always "authenticated": it needs no
+    # key and signs nothing.
+    active_env = scope_env(STATE.cfg)
     try:
         kalshi_auth.set_env(active_env)
     except Exception:
         pass
-    try:
-        if kalshi_auth.migrate_legacy_credentials(active_env):
-            logger.info(f"Migrated legacy credentials → {active_env}")
-    except Exception as e:
-        logger.warning(f"legacy credential migration failed: {e}")
 
-    if kalshi_auth.credentials_present(active_env):
+    # Live starts unverified, explicitly: nothing may sign until the balance
+    # read below has answered for this key.
+    STATE.auth_ok = active_env == kalshi_auth.PAPER
+    if active_env != kalshi_auth.PAPER and kalshi_auth.credentials_present():
         try:
             kalshi_auth.prime_credentials(sync_time=True)
             bal = await kalshi_api.get_balance()
@@ -3045,6 +3766,24 @@ async def _main() -> None:
     except Exception as e:
         logger.warning(f"spot feeds start failed (staying on REST spots): {e}")
 
+    # AI agents over MCP. Hooks are injected so a live agent order takes the
+    # exact path a hand-placed one does (_h_terminal_submit: pause gate, fill
+    # wake-up, logging) rather than a second route to terminal.submit.
+    mcp_server.configure(
+        get_cfg=lambda: merge_with_defaults(dict(STATE.cfg or {})),
+        is_authed=lambda: STATE.auth_ok,
+        submit=_mcp_submit,
+        cancel=_mcp_cancel,
+        rpc=_mcp_rpc,
+        emit=emit_event,
+        notify_phone=_remote_push,
+        version=os.environ.get("KRYPT_APP_VERSION", ""),
+    )
+    try:
+        await _sync_mcp()
+    except Exception as e:
+        logger.warning(f"MCP server start failed: {e}")
+
     await _start_loop()
     try:
         await _stdin_reader()
@@ -3081,7 +3820,13 @@ def _selftest() -> int:
         "statistics", "terminal", "crossvenue", "polymarket_public", "remote",
         "remote_discord", "remote_telegram", "logscrub", "kalshi_perps_api",
         "perps_ws", "perps_farmer", "ws_ssl", "certifi",
-        "ai_analyst", "anthropic", "openai",
+        "ai_analyst", "ai_providers", "anthropic", "openai", "httpx",
+        # What both AI SDKs are built on. httpx2 imports httpcore2 and
+        # truststore inside functions, so static analysis can miss them.
+        "httpx2", "httpcore2", "truststore",
+        "forecast_ledger", "paper_book", "paper_exchange", "shard_rail", "mcp_server", "mcp_bridge",
+        "mcp_workbench", "mcp_agents", "autopilot", "health", "kalshi_key_check",
+        "capturetrail", "tzdata",
     ]
     import importlib
     for name in mods:
@@ -3120,12 +3865,33 @@ def _selftest() -> int:
     except Exception as e:
         failures.append(f"websocket TLS check: {type(e).__name__}: {e}")
 
+    # The perps farmer's maintenance window is Eastern time. Without zone data
+    # (tzdata's files not collected — the module can import while its data is
+    # missing) it silently falls back to the wider fail-closed UTC window.
+    try:
+        from zoneinfo import ZoneInfo
+        ZoneInfo("America/New_York")
+    except Exception as e:
+        failures.append(f"time-zone data (tzdata) missing from the bundle: {type(e).__name__}: {e}")
+
+    # The REAL Anthropic and OpenAI clients on our counting HTTP client, plus
+    # one mocked call each. Importing the SDKs is not enough: anthropic 1.x
+    # rejected the httpx.Client we handed it with a TypeError, so every
+    # Analyse and every Autopilot run on the default provider failed while
+    # every import succeeded. The mocked calls also walk the request path
+    # through modules that --collect-submodules (not --collect-all) brings.
+    try:
+        import ai_providers
+        failures.extend(f"AI SDK: {f}" for f in ai_providers.sdk_selfcheck())
+    except Exception as e:
+        failures.append(f"AI SDK check: {type(e).__name__}: {e}")
+
     if failures:
         print("SELFTEST FAILED:", file=sys.stderr)
         for f in failures:
             print(f"  - {f}", file=sys.stderr)
         return 1
-    print(f"SELFTEST OK ({len(mods)} modules, certifi CA store loaded)")
+    print(f"SELFTEST OK ({len(mods)} modules, certifi CA store loaded, AI SDK clients built)")
     return 0
 
 

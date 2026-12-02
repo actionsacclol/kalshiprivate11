@@ -24,9 +24,9 @@ def fresh_db(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def env_demo(monkeypatch):
-    monkeypatch.setattr(trader, "get_env", lambda: "demo")
-    return "demo"
+def env_paper(monkeypatch):
+    monkeypatch.setattr(trader, "get_env", lambda: "paper")
+    return "paper"
 
 
 @pytest.fixture
@@ -38,7 +38,7 @@ def env_prod(monkeypatch):
 @pytest.fixture
 def cfg():
     c = merge_with_defaults({})
-    c["kalshi_env"] = "demo"
+    c["kalshi_env"] = "paper"
     c["crypto15m_enabled"] = True
     c["crypto15m_entry_style"] = "taker"
     return c
@@ -111,7 +111,7 @@ def test_should_enter_gate_matrix(cfg):
     assert ct.should_enter(a, off, has_open=False, open_count=0) == (False, "disabled")
 
 
-def test_edge_health_buckets_and_verdicts(fresh_db, env_demo, monkeypatch):
+def test_edge_health_buckets_and_verdicts(fresh_db, env_paper, monkeypatch):
     """Edge Health separates paper from live, computes per-window stats, and
     gives honest verdicts (small n -> keep collecting; never conflates modes)."""
     monkeypatch.setattr(ct, "check_model_calibration",
@@ -124,7 +124,7 @@ def test_edge_health_buckets_and_verdicts(fresh_db, env_demo, monkeypatch):
                 "filled_contracts": 1, "entry_limit_cents": 91,
                 "avg_entry_cents": 91, "cost_usd": 0.91,
                 "client_order_id": f"eh-{i}", "status": "settled",
-                "kalshi_env": "demo", "dry_run": 1, "strategy": "model_fm",
+                "kalshi_env": "paper", "dry_run": 1, "strategy": "model_fm",
             })
             db.update_crypto15m_position(conn, pid, resolved=1, pnl_usd=0.08)
             conn.execute("UPDATE crypto15m_positions SET resolved_at=datetime('now','-1 day') WHERE id=?", (pid,))
@@ -134,12 +134,12 @@ def test_edge_health_buckets_and_verdicts(fresh_db, env_demo, monkeypatch):
             "filled_contracts": 1, "entry_limit_cents": 95,
             "avg_entry_cents": 95, "cost_usd": 0.95,
             "client_order_id": "eh-live", "status": "settled",
-            "kalshi_env": "demo", "dry_run": 0, "strategy": "model",
+            "kalshi_env": "paper", "dry_run": 0, "strategy": "model",
         })
         db.update_crypto15m_position(conn, pid, resolved=1, pnl_usd=-0.95)
         conn.execute("UPDATE crypto15m_positions SET resolved_at=datetime('now','-2 day') WHERE id=?", (pid,))
 
-    eh = ct.edge_health("demo")
+    eh = ct.edge_health("paper")
     rows = {(r["strategy"], r["mode"]): r for r in eh["rows"]}
     assert ("model_fm", "paper") in rows and ("model", "live") in rows
     fm = rows[("model_fm", "paper")]
@@ -260,23 +260,23 @@ def test_balance_pct_entry_sizes_the_live_order(fresh_db, env_prod, cfg, monkeyp
 
 
 
-def test_disabled_does_nothing(fresh_db, env_demo, cfg, monkeypatch):
+def test_disabled_does_nothing(fresh_db, env_paper, cfg, monkeypatch):
     cfg["crypto15m_enabled"] = False
     monkeypatch.setattr(crypto15m, "snapshot", _stub_snapshot([signal_asset()]))
     out = run_async(ct.run_tick(cfg, authed=False))
     assert out == []
     with db.get_db() as conn:
-        assert db.count_open_crypto15m(conn, "demo") == 0
+        assert db.count_open_crypto15m(conn, "paper") == 0
 
 
-def test_demo_opens_no_positions(fresh_db, env_demo, cfg, monkeypatch):
+def test_demo_opens_no_positions(fresh_db, env_paper, cfg, monkeypatch):
     # Demo can't trade 15m markets and paper simulation was removed, so a
     # signal on demo opens nothing — the executor only monitors.
     monkeypatch.setattr(crypto15m, "snapshot", _stub_snapshot([signal_asset()]))
     out = run_async(ct.run_tick(cfg, authed=True))
     assert out == []
     with db.get_db() as conn:
-        assert db.count_open_crypto15m(conn, "demo") == 0
+        assert db.count_open_crypto15m(conn, "paper") == 0
 
 
 def test_one_position_per_asset(fresh_db, env_prod, cfg, monkeypatch):
@@ -337,7 +337,7 @@ def test_live_gate_is_independent_of_main_bot(fresh_db, env_prod, cfg, monkeypat
     assert r["kalshi_order_id"] == "ord-1"
 
 
-def test_main_bot_live_does_not_arm_15m(fresh_db, env_demo, cfg, monkeypatch):
+def test_main_bot_live_does_not_arm_15m(fresh_db, env_paper, cfg, monkeypatch):
     cfg["crypto15m_live"] = False
     cfg["enable_trading"] = True
     monkeypatch.setattr(crypto15m, "snapshot", _stub_snapshot([signal_asset()]))
@@ -347,10 +347,12 @@ def test_main_bot_live_does_not_arm_15m(fresh_db, env_demo, cfg, monkeypatch):
 
     assert calls == []
     with db.get_db() as conn:
-        assert db.count_open_crypto15m(conn, "demo") == 0
+        assert db.count_open_crypto15m(conn, "paper") == 0
 
 
-def test_live_armed_without_auth_does_not_trade(fresh_db, env_demo, cfg, monkeypatch):
+def test_live_armed_in_paper_without_auth_trades_only_the_simulation(fresh_db, env_paper, cfg, monkeypatch):
+    """Paper needs no Kalshi account: the 15m engine trades its paper
+    simulation without auth, and still never calls the order API."""
     cfg["crypto15m_live"] = True
     monkeypatch.setattr(crypto15m, "snapshot", _stub_snapshot([signal_asset()]))
     calls = _capture_orders(monkeypatch)
@@ -359,10 +361,13 @@ def test_live_armed_without_auth_does_not_trade(fresh_db, env_demo, cfg, monkeyp
 
     assert calls == []
     with db.get_db() as conn:
-        assert db.count_open_crypto15m(conn, "demo") == 0
+        rows = db.get_open_crypto15m(conn, "paper")
+    assert rows and all(r["dry_run"] for r in rows)
 
 
-def test_demo_never_trades_even_when_live_armed(fresh_db, env_demo, cfg, monkeypatch):
+def test_paper_never_sends_a_real_order_even_when_live_armed(fresh_db, env_paper, cfg, monkeypatch):
+    """Paper is the master over the 15m "Real orders (LIVE)" switch: entries
+    are the paper simulation (dry_run rows), and no order call is made."""
     async def _bal(_cfg, force=False):
         return 10_000, 0
     monkeypatch.setattr(trader, "refresh_balance", _bal)
@@ -374,12 +379,14 @@ def test_demo_never_trades_even_when_live_armed(fresh_db, env_demo, cfg, monkeyp
 
     assert calls == []
     with db.get_db() as conn:
-        assert db.count_open_crypto15m(conn, "demo") == 0
+        rows = db.get_open_crypto15m(conn, "paper")
+    assert rows and all(r["dry_run"] for r in rows)
 
     st = run_async(ct.status(cfg, authed=True))
     assert st["liveSupported"] is False
     assert st["live"] is False
     assert st["liveArmed"] is True
+    assert st["paperAccount"] is True
 
 
 def test_status_reports_live_armed_and_authed(fresh_db, env_prod, cfg, monkeypatch):
@@ -430,7 +437,7 @@ def test_failed_entry_resolves_immediately_and_blocks_retry(fresh_db, env_prod, 
         assert conn.execute("SELECT COUNT(*) FROM crypto15m_positions").fetchone()[0] == 2
 
 
-def test_exiting_position_settles_when_sell_never_fills(fresh_db, env_demo, cfg, monkeypatch):
+def test_exiting_position_settles_when_sell_never_fills(fresh_db, env_paper, cfg, monkeypatch):
     pos = _seed_c15(status="exiting", direction="yes", target_contracts=1,
                     filled_contracts=1, cost_usd=0.88, exit_reason="stop_loss",
                     exit_kalshi_order_id="ord-x1", exit_filled_contracts=0,
@@ -455,7 +462,7 @@ def test_exiting_position_settles_when_sell_never_fills(fresh_db, env_demo, cfg,
 
     run_async(ct.run_tick(cfg, authed=False))
     with db.get_db() as conn:
-        assert db.count_open_crypto15m(conn, "demo") == 0
+        assert db.count_open_crypto15m(conn, "paper") == 0
         r = dict(conn.execute("SELECT * FROM crypto15m_positions WHERE id=?", (pid,)).fetchone())
     assert r["status"] == "settled"
     assert r["resolved"] == 1
@@ -465,14 +472,14 @@ def test_exiting_position_settles_when_sell_never_fills(fresh_db, env_demo, cfg,
     assert canceled == ["ord-x1"]
 
 
-def test_legacy_stuck_error_row_is_swept(fresh_db, env_demo, cfg, monkeypatch):
+def test_legacy_stuck_error_row_is_swept(fresh_db, env_paper, cfg, monkeypatch):
     with db.get_db() as conn:
         pid = db.insert_crypto15m_position(conn, {
             "asset": "BNB", "series": "KXBNB15M", "ticker": "KXBNB15M-OLD",
             "side": "up", "direction": "yes", "target_contracts": 12,
             "entry_limit_cents": 90, "client_order_id": "c1",
             "close_time": "2026-06-10T15:15:00Z", "confidence": 90,
-            "kalshi_env": "demo", "status": "error", "dry_run": False,
+            "kalshi_env": "paper", "status": "error", "dry_run": False,
         })
     monkeypatch.setattr(crypto15m, "snapshot", _stub_snapshot([]))
     run_async(ct.run_tick(cfg, authed=False))
@@ -527,7 +534,7 @@ def _seed_c15(**over) -> dict:
         "status": over.get("status", "submitted"),
         "exit_reason": over.get("exit_reason"),
         "close_time": over.get("close_time", ""),
-        "kalshi_env": over.get("kalshi_env", "demo"),
+        "kalshi_env": over.get("kalshi_env", "paper"),
         "dry_run": over.get("dry_run", False),
     }
     post = {k: over[k] for k in
@@ -557,11 +564,11 @@ def _past():
     return (datetime.now(timezone.utc) - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def test_partial_entry_keeps_polling_then_completes(fresh_db, env_demo, cfg, monkeypatch):
+def test_partial_entry_keeps_polling_then_completes(fresh_db, env_paper, cfg, monkeypatch):
     pos = _seed_c15(status="submitted", kalshi_order_id="OID-E",
                     target_contracts=10, filled_contracts=0, close_time=_future())
 
-    async def _get3(_kid):
+    async def _get3(_kid, **_kw):
         return _order(3, 7, 2.64)
     monkeypatch.setattr(kalshi_api, "get_order", _get3)
 
@@ -573,7 +580,7 @@ def test_partial_entry_keeps_polling_then_completes(fresh_db, env_demo, cfg, mon
     assert r["filled_contracts"] == 3
     assert r["cost_usd"] == pytest.approx(2.64)
 
-    async def _get10(_kid):
+    async def _get10(_kid, **_kw):
         return _order(10, 0, 8.80, status="executed")
     monkeypatch.setattr(kalshi_api, "get_order", _get10)
     with db.get_db() as conn:
@@ -584,7 +591,28 @@ def test_partial_entry_keeps_polling_then_completes(fresh_db, env_demo, cfg, mon
     assert out["cost_usd"] == pytest.approx(8.80)
 
 
-def test_partial_fill_is_stop_loss_protected_before_expiry(fresh_db, env_demo, cfg, monkeypatch):
+def test_entry_cancel_and_re_read_are_pinned_to_the_rows_scope(fresh_db, env_paper, monkeypatch):
+    """Pre-release audit (v6): after the awaits between ticks the app may be on
+    the other account mode. The cancel and its confirming re-read are of THIS
+    row's order, so they name its scope; unpinned, they asked the other book
+    about an id it has never seen."""
+    pos = _seed_c15(status="submitted", kalshi_order_id="OID-PIN", target_contracts=10,
+                    filled_contracts=0, close_time=_future(), kalshi_env="production")
+    seen = []
+
+    async def _cancel(_kid, **kw):
+        seen.append(("cancel", kw.get("pin_env")))
+
+    async def _get(_kid, **kw):
+        seen.append(("get", kw.get("pin_env")))
+        return _order(0, 0, 0, status="canceled")
+    monkeypatch.setattr(kalshi_api, "cancel_order", _cancel)
+    monkeypatch.setattr(kalshi_api, "get_order", _get)
+    run_async(ct._cancel_entry_and_finalize(pos, "OID-PIN", 0))
+    assert seen and all(env == "production" for _, env in seen), seen
+
+
+def test_partial_fill_is_stop_loss_protected_before_expiry(fresh_db, env_paper, cfg, monkeypatch):
     """Audit #3: the filled portion of a still-resting entry used to ride with
     NO stop-loss until expiry promotion (at close with maker_cancel_min=0).
     Now: stop fires on the filled portion → cancel the resting remainder,
@@ -611,7 +639,7 @@ def test_partial_fill_is_stop_loss_protected_before_expiry(fresh_db, env_demo, c
     monkeypatch.setattr(kalshi_api, "get_orderbook", _book)
     calls = _capture_orders(monkeypatch)
 
-    out = run_async(ct._manage_position(pos, cfg, "demo"))
+    out = run_async(ct._manage_position(pos, cfg, "paper"))
     assert canceled["v"] is True                      # resting remainder canceled
     assert out["status"] == "exiting"                 # exit leg placed
     assert out["exit_reason"] == "stop_loss"
@@ -619,7 +647,7 @@ def test_partial_fill_is_stop_loss_protected_before_expiry(fresh_db, env_demo, c
     assert len(calls) == 1 and calls[0]["action"] == "sell" and calls[0]["count"] == 4
 
 
-def test_partial_fill_not_touched_while_stop_not_triggered(fresh_db, env_demo, cfg, monkeypatch):
+def test_partial_fill_not_touched_while_stop_not_triggered(fresh_db, env_paper, cfg, monkeypatch):
     """Healthy partial: quote above the stop → the entry keeps resting, nothing
     is canceled, no exit is placed."""
     future = (datetime.now(timezone.utc) + timedelta(minutes=8)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -640,7 +668,7 @@ def test_partial_fill_not_touched_while_stop_not_triggered(fresh_db, env_demo, c
     monkeypatch.setattr(kalshi_api, "fetch_market", _market)
     calls = _capture_orders(monkeypatch)
 
-    out = run_async(ct._manage_position(pos, cfg, "demo"))
+    out = run_async(ct._manage_position(pos, cfg, "paper"))
     assert canceled["v"] is False
     assert calls == []
     with db.get_db() as conn:
@@ -649,7 +677,7 @@ def test_partial_fill_not_touched_while_stop_not_triggered(fresh_db, env_demo, c
     assert out is None
 
 
-def test_partial_entry_then_expiry_keeps_filled_portion(fresh_db, env_demo, cfg, monkeypatch):
+def test_partial_entry_then_expiry_keeps_filled_portion(fresh_db, env_paper, cfg, monkeypatch):
     pos = _seed_c15(status="submitted", kalshi_order_id="OID-E", target_contracts=10,
                     filled_contracts=3, cost_usd=2.64, close_time=_past())
     canceled = {"v": False}
@@ -670,7 +698,7 @@ def test_partial_entry_then_expiry_keeps_filled_portion(fresh_db, env_demo, cfg,
     assert out["exit_reason"] is None
 
 
-def test_unfilled_entry_then_expiry_still_cancels(fresh_db, env_demo, cfg, monkeypatch):
+def test_unfilled_entry_then_expiry_still_cancels(fresh_db, env_paper, cfg, monkeypatch):
     pos = _seed_c15(status="submitted", kalshi_order_id="OID-E",
                     target_contracts=10, filled_contracts=0, close_time=_past())
 
@@ -691,7 +719,7 @@ def test_unfilled_entry_then_expiry_still_cancels(fresh_db, env_demo, cfg, monke
     assert out["exit_reason"] == "unfilled_expired"
 
 
-def test_partial_stop_loss_sell_stays_exiting(fresh_db, env_demo, cfg, monkeypatch):
+def test_partial_stop_loss_sell_stays_exiting(fresh_db, env_paper, cfg, monkeypatch):
     pos = _seed_c15(status="exiting", direction="yes", target_contracts=10,
                     filled_contracts=10, cost_usd=8.80,
                     exit_kalshi_order_id="OID-X", exit_filled_contracts=0)
@@ -710,7 +738,7 @@ def test_partial_stop_loss_sell_stays_exiting(fresh_db, env_demo, cfg, monkeypat
     assert r["proceeds_usd"] == pytest.approx(2.07)
 
 
-def test_stop_loss_exit_books_cash_not_offsetting_cost(fresh_db, env_demo, cfg, monkeypatch):
+def test_stop_loss_exit_books_cash_not_offsetting_cost(fresh_db, env_paper, cfg, monkeypatch):
     # Regression: bought 1 @ 71c (cost $0.71); stop-loss SELLS into a 12c bid.
     # Kalshi reports a SELL's fill_cost as the OFFSETTING-leg cost basis
     # = 1*(100-12) = $0.88, NOT the $0.12 cash received. Proceeds must be booked as
@@ -731,7 +759,7 @@ def test_stop_loss_exit_books_cash_not_offsetting_cost(fresh_db, env_demo, cfg, 
     assert out["outcome_correct"] == 0                    # booked as a LOSS, not a win
 
 
-def test_partial_stop_then_settlement_accounts_for_sold_portion(fresh_db, env_demo, cfg, monkeypatch):
+def test_partial_stop_then_settlement_accounts_for_sold_portion(fresh_db, env_paper, cfg, monkeypatch):
     pos = _seed_c15(status="exiting", direction="yes", target_contracts=10,
                     filled_contracts=10, cost_usd=8.80, exit_reason="stop_loss",
                     exit_kalshi_order_id="OID-X", exit_filled_contracts=3, proceeds_usd=0.93)
@@ -971,7 +999,7 @@ def test_should_take_profit(cfg):
     assert ct.should_take_profit({"status": "filled", "filled_contracts": 0}, 0.99, cfg) is False
 
 
-def test_take_profit_sells_winner_at_the_bid_without_slippage(fresh_db, env_demo, cfg, monkeypatch):
+def test_take_profit_sells_winner_at_the_bid_without_slippage(fresh_db, env_paper, cfg, monkeypatch):
     cfg["crypto15m_take_profit_cents"] = 95
     cfg["crypto15m_stop_slippage_cents"] = 4  # stop-loss slippage must NOT apply to a take-profit
     pos = _seed_c15(status="filled", direction="yes", target_contracts=10,
@@ -986,7 +1014,7 @@ def test_take_profit_sells_winner_at_the_bid_without_slippage(fresh_db, env_demo
     monkeypatch.setattr(kalshi_api, "get_orderbook", _book)
     calls = _capture_orders(monkeypatch)
 
-    row = run_async(ct._manage_position(pos, cfg, "demo"))
+    row = run_async(ct._manage_position(pos, cfg, "paper"))
 
     assert len(calls) == 1
     assert calls[0]["action"] == "sell"
@@ -1122,7 +1150,7 @@ def test_momentum_filter_blocks_entry_through_should_enter(cfg):
 # ───────── canceled-partial exits, stale-dict races, dead-order guard ──────
 
 
-def test_canceled_partial_exit_stays_open_for_settlement(fresh_db, env_demo, cfg, monkeypatch):
+def test_canceled_partial_exit_stays_open_for_settlement(fresh_db, env_paper, cfg, monkeypatch):
     # A stop-loss SELL for 10 fills 4 and is then canceled (chase / market close /
     # manual). Kalshi zeroes remaining_count on cancel, so "remaining <= 0" must
     # NOT be read as "fully sold": 6 contracts are still held on Kalshi. The row
@@ -1153,7 +1181,7 @@ def test_canceled_partial_exit_stays_open_for_settlement(fresh_db, env_demo, cfg
     assert out["pnl_usd"] == pytest.approx(2.20 + 6.0 - 8.80)
 
 
-def test_manage_position_does_not_cancel_partially_filled_exit(fresh_db, env_demo, cfg, monkeypatch):
+def test_manage_position_does_not_cancel_partially_filled_exit(fresh_db, env_paper, cfg, monkeypatch):
     # _poll_exit writes a first partial fill to the DB and returns None. The
     # chase must then see the FRESH row (exit_filled_contracts=3), not the stale
     # in-memory dict (0) — chasing on the stale dict canceled the live
@@ -1182,7 +1210,7 @@ def test_manage_position_does_not_cancel_partially_filled_exit(fresh_db, env_dem
     monkeypatch.setattr(kalshi_api, "fetch_market", _open)
     calls = _capture_orders(monkeypatch)
 
-    run_async(ct._manage_position(pos, cfg, "demo"))
+    run_async(ct._manage_position(pos, cfg, "paper"))
 
     assert canceled == []       # partially-filled exit left alone
     assert calls == []          # nothing re-placed
@@ -1191,7 +1219,7 @@ def test_manage_position_does_not_cancel_partially_filled_exit(fresh_db, env_dem
     assert r["status"] == "exiting" and r["exit_filled_contracts"] == 3
 
 
-def test_settle_if_closed_books_same_tick_partial_fill(fresh_db, env_demo, cfg, monkeypatch):
+def test_settle_if_closed_books_same_tick_partial_fill(fresh_db, env_paper, cfg, monkeypatch):
     # Exit partially fills on the same tick the market settles: the settle path
     # re-reads the canceled order's FINAL fills, so already-sold contracts are
     # booked at their sale price, not at the settlement payout. With stale zeros
@@ -1227,7 +1255,7 @@ def test_chase_exit_aborts_when_order_state_unknown(fresh_db, env_prod, cfg, mon
         return {"yes": [[50, 100]], "no": []}
     monkeypatch.setattr(kalshi_api, "get_orderbook", _book)
 
-    async def _boom(_kid):
+    async def _boom(_kid, **_kw):
         raise RuntimeError("gateway timeout")
     monkeypatch.setattr(kalshi_api, "cancel_order", _boom)
     monkeypatch.setattr(kalshi_api, "get_order", _boom)
@@ -1284,7 +1312,7 @@ def test_parse_kalshi_order_extracts_fees():
     assert parsed["fees_usd"] == pytest.approx(0.18)
 
 
-def test_entry_poll_records_fees(fresh_db, env_demo, cfg, monkeypatch):
+def test_entry_poll_records_fees(fresh_db, env_paper, cfg, monkeypatch):
     pos = _seed_c15(status="submitted", kalshi_order_id="OID-E",
                     target_contracts=10, filled_contracts=0, close_time=_future())
 
@@ -1297,7 +1325,7 @@ def test_entry_poll_records_fees(fresh_db, env_demo, cfg, monkeypatch):
     assert out["fees_usd"] == pytest.approx(0.12)
 
 
-def test_exit_pnl_is_net_of_entry_and_exit_fees(fresh_db, env_demo, cfg, monkeypatch):
+def test_exit_pnl_is_net_of_entry_and_exit_fees(fresh_db, env_paper, cfg, monkeypatch):
     # 10 @ 88c entry ($8.80 + $0.12 fee); full exit at 85c → proceeds $8.50,
     # exit fee $0.09. Displayed P&L must be the NET cash change:
     # 8.50 − 8.80 − 0.12 − 0.09 = −0.51 (gross-of-fee math said −0.30).
@@ -1316,7 +1344,7 @@ def test_exit_pnl_is_net_of_entry_and_exit_fees(fresh_db, env_demo, cfg, monkeyp
     assert out["pnl_usd"] == pytest.approx(-0.51)
 
 
-def test_settlement_pnl_subtracts_entry_fees(fresh_db, env_demo, cfg, monkeypatch):
+def test_settlement_pnl_subtracts_entry_fees(fresh_db, env_paper, cfg, monkeypatch):
     pos = _seed_c15(status="filled", direction="yes", target_contracts=10,
                     filled_contracts=10, cost_usd=8.80, fees_usd=0.12)
 
@@ -1324,7 +1352,7 @@ def test_settlement_pnl_subtracts_entry_fees(fresh_db, env_demo, cfg, monkeypatc
         return {"result": "yes", "status": "finalized"}
     monkeypatch.setattr(kalshi_api, "fetch_market", _settled)
 
-    out = run_async(ct._manage_position(pos, cfg, "demo"))
+    out = run_async(ct._manage_position(pos, cfg, "paper"))
     assert out["status"] == "settled"
     assert out["pnl_usd"] == pytest.approx(10.0 - 8.80 - 0.12)
 
@@ -1342,7 +1370,7 @@ def test_entry_recovers_unacked_order_by_client_id(fresh_db, env_prod, cfg, monk
         raise RuntimeError("read timeout")
     monkeypatch.setattr(kalshi_api, "place_limit_order", _boom)
 
-    async def _find(coid, ticker=""):
+    async def _find(coid, ticker="", **_kw):
         return {"order_id": "REC-1", "client_order_id": coid, "status": "resting"}
     monkeypatch.setattr(kalshi_api, "find_order_by_client_id", _find)
     monkeypatch.setattr(crypto15m, "snapshot", _stub_snapshot([signal_asset()]))
@@ -1465,11 +1493,6 @@ def test_main_engine_should_trade_skips_crypto15m_series(cfg):
     sig = {"ticker": "KXBTC15M-26JUL011500", "confidence": 90, "price": 0.80}
     ok, why = trader.should_trade(sig, "whale", cfg)
     assert ok is False and "crypto15m" in why
-    # gambling mode must not bypass the exclusion either
-    cfg["gambling_mode"] = True
-    cfg["gambling_trade_probability"] = 1.0
-    ok, _ = trader.should_trade(sig, "whale", cfg)
-    assert ok is False
 
 
 # ───────── aggregate 15m exposure cap + stop-out cooldown (Tier 2) ──────────
@@ -1993,7 +2016,7 @@ def test_place_exit_unconfirmed_parks_without_order_id(fresh_db, env_prod, cfg, 
     assert r["status"] == "filled"
 
 
-def test_disabled_engine_still_manages_open_positions(fresh_db, env_demo, cfg, monkeypatch):
+def test_disabled_engine_still_manages_open_positions(fresh_db, env_paper, cfg, monkeypatch):
     # Turning the 15m feature off must NOT abandon a live filled position —
     # settlement must still book when the market resolves.
     pos = _seed_c15(status="filled", direction="yes", target_contracts=5,
@@ -2156,7 +2179,7 @@ def test_perfect_record_never_pauses_and_can_resume():
 
 
 def test_a_resting_order_on_a_closed_market_stops_retrying(
-        fresh_db, env_demo, cfg, monkeypatch):
+        fresh_db, env_paper, cfg, monkeypatch):
     """Requiring a terminal status before booking 'canceled' is right, but on
     its own it never TERMINATES: an order Kalshi keeps reporting as 'resting'
     retried every poll forever. A beta log showed the same order id repeating
@@ -2182,7 +2205,7 @@ def test_a_resting_order_on_a_closed_market_stops_retrying(
 
 
 def test_a_resting_order_on_an_OPEN_market_still_waits(
-        fresh_db, env_demo, cfg, monkeypatch):
+        fresh_db, env_paper, cfg, monkeypatch):
     """The safety half: before the close, an unconfirmable order is still live
     and must NOT be booked canceled — that is the off-book settlement this
     whole path exists to prevent."""
@@ -2204,7 +2227,7 @@ def test_a_resting_order_on_an_OPEN_market_still_waits(
 
 
 def test_a_fill_still_wins_over_the_closed_market_shortcut(
-        fresh_db, env_demo, cfg, monkeypatch):
+        fresh_db, env_paper, cfg, monkeypatch):
     """A CONFIRMED fill is booked as filled even past the close — the shortcut
     must never book away contracts that actually traded."""
     pos = _seed_c15(status="submitted", kalshi_order_id="OID-FILLED",

@@ -21,11 +21,17 @@ jobs:
         with:
           python-version: '3.11'
 
+      # Exactly the lockfile's tree; fails if it drifted from package.json.
       - name: Install Node dependencies
-        run: npm install
+        run: npm ci
 
       - name: TypeScript typecheck
         run: npm run typecheck
+
+      # The renderer suite. Missing from CI until v6, so a vitest regression
+      # could land on main while the local `npm run test:all` gate was red.
+      - name: Renderer tests (vitest)
+        run: npm test
 
       - name: Install Python test dependencies
         run: pip install -r python/requirements-dev.txt

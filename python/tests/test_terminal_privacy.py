@@ -23,7 +23,6 @@ PY_DIR = Path(__file__).resolve().parents[1]
 EXCUSED = {
     # Opened in the user's browser on an explicit click, never fetched by us.
     "kalshi.com": "documentation / market links, opened in your browser",
-    "demo.kalshi.co": "demo web app link, opened in your browser",
     "docs.kalshi.com": "documentation link",
     "help.kalshi.com": "documentation link",
     "krypt.cc": "our own site, opened in your browser from About",
@@ -36,7 +35,10 @@ EXCUSED = {
     "polymarket.com": "market link, opened in your browser",
 }
 
-_URL = re.compile(r"(?:https?|wss)://([A-Za-z0-9.-]+)")
+# The port is part of the identity when present: both local AI servers are
+# 127.0.0.1, and "Ollama on :11434" and "LM Studio on :1234" are separate
+# disclosures. Without the port, either would hide behind the other's entry.
+_URL = re.compile(r"(?:https?|wss)://([A-Za-z0-9.-]+(?::\d+)?)")
 
 
 def _hosts_in_sources() -> set[str]:
@@ -162,7 +164,7 @@ def _literal_hosts(root):
     """Every https?://host literal in a directory tree, with where it came
     from."""
     import re
-    pat = re.compile(r"https?://([A-Za-z0-9._-]+)")
+    pat = re.compile(r"https?://([A-Za-z0-9._-]+(?::\d+)?)")
     found = {}
     for path in sorted(root.rglob("*.py")):
         parts = set(path.parts)
@@ -262,7 +264,57 @@ def test_the_perps_api_hosts_are_catalogued():
     # order calls.
     named = {h["host"] for h in terminal.HOSTS}
     assert "external-api.kalshi.com" in named
-    assert "external-api.demo.kalshi.co" in named
+
+
+def test_no_retired_demo_host_remains():
+    """Kalshi's demo exchange is gone from the app: no demo host in the
+    catalogue or anywhere in the backend's source."""
+    named = {h["host"] for h in terminal.HOSTS}
+    assert not any("demo" in h for h in named)
+    for py in PY_DIR.glob("*.py"):
+        assert "demo.kalshi.co" not in py.read_text(encoding="utf-8"), py.name
+        assert "demo-api.kalshi.co" not in py.read_text(encoding="utf-8"), py.name
+
+
+def test_every_ai_provider_host_is_disclosed_and_local_ones_say_so():
+    """Each AI provider's hardcoded base is named in the catalogue, by the
+    same host key the call counter uses, and the two that run on this machine
+    say so — "the model runs locally" is the whole privacy argument for them,
+    and a reader should not have to know what 127.0.0.1 means."""
+    import ai_providers
+    named = {h["host"]: h for h in terminal.HOSTS}
+    for base in (ai_providers.ANTHROPIC_BASE, ai_providers.OPENAI_BASE,
+                 ai_providers.OPENROUTER_BASE, ai_providers.GEMINI_BASE,
+                 ai_providers.OLLAMA_BASE, ai_providers.LMSTUDIO_BASE):
+        key = ai_providers.stat_host(base)
+        assert key in named, key
+        assert named[key]["required"] is False, key
+    for base in (ai_providers.OLLAMA_BASE, ai_providers.LMSTUDIO_BASE):
+        h = named[ai_providers.stat_host(base)]
+        assert "on this machine" in h["purpose"], h["host"]
+        assert "no key" in h["sends"].lower(), h["host"]
+    # The cloud ones say a key is sent; the panel is where a user checks that.
+    for base in (ai_providers.OPENROUTER_BASE, ai_providers.GEMINI_BASE):
+        assert "key" in named[ai_providers.stat_host(base)]["sends"].lower()
+
+
+def test_ai_calls_are_counted_under_the_catalogued_host(monkeypatch):
+    """The counter must key a local call by host:port, or both local servers
+    land in one '127.0.0.1' row the catalogue does not name — which the panel
+    would then show as an UNLISTED host."""
+    import httpx
+
+    import ai_providers
+    kalshi_api.NET_STATS.clear()
+    monkeypatch.setattr(ai_providers, "_TRANSPORT", httpx.MockTransport(
+        lambda req: httpx.Response(200, json={"models": []})))
+    ai_providers._LISTED.clear()
+    ai_providers.list_models("ollama", fresh=True)
+    monkeypatch.setattr(terminal.kalshi_ws, "stats", lambda: {})
+    rep = terminal.network_report()
+    assert rep["unlisted"] == []
+    row = next(r for r in rep["hosts"] if r["host"] == "127.0.0.1:11434")
+    assert row["calls"] == 1
 
 
 def test_calls_are_counted_per_host():

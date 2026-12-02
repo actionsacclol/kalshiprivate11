@@ -1,7 +1,8 @@
+import { filterAgentConfigPatch } from './system/sanitize';
 import { app, BrowserWindow, Menu, Notification, screen, session, shell } from 'electron';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
-import { appendLog, broadcastState, registerIpc } from './ipc';
+import { appendLog, broadcastState, onStateBroadcast, registerIpc } from './ipc';
 import { setStartWithWindows } from './system/autostart';
 import { startDiscordRpc, stopDiscordRpc } from './system/discord';
 import { pythonBackend } from './system/python-backend';
@@ -9,6 +10,7 @@ import { runVersionMaintenance, sleepSync, takeOverOtherInstances } from './syst
 import { getReferralUrl } from './system/referrals';
 import * as store from './system/settings-store';
 import { destroyTray, installTray, rebuild as rebuildTray } from './system/tray';
+import { TRAY_HINT, trayTradingAction } from './system/tray-logic';
 
 process.env.DIST_ELECTRON = __dirname;
 process.env.DIST = join(__dirname, '..', 'dist');
@@ -86,6 +88,14 @@ function createMainWindow(): BrowserWindow {
       contextIsolation: true,
       sandbox: true,
       nodeIntegration: false,
+      // Kept OFF. With it on, Chromium throttles a hidden renderer's timers to
+      // once a second and then, after five minutes, chained ones to once a
+      // minute — and this app spends most of its life closed to the tray. The
+      // renderer's state polls (6-12 s) and the toasts/notifications they
+      // drive would go a minute stale. The backend RPC and its ping watchdog
+      // live in main and don't care either way. What throttling WOULD have
+      // stopped — the Agent Hub's WebGL loop and the aurora — is paused
+      // explicitly instead, off the window:visibility events below.
       backgroundThrottling: false,
       // Hard-disable DevTools in shipped builds: openDevTools() and the default
       // Ctrl+Shift+I accelerator both become no-ops. Kept on in dev.
@@ -142,10 +152,24 @@ function createMainWindow(): BrowserWindow {
   mainWindow.on('show', focusContents);
   mainWindow.on('focus', focusContents);
 
+  // Tell the renderer when nobody can see it. With backgroundThrottling off
+  // (above) its visibilityState stays "visible" in the tray, so the Agent
+  // Hub's 3D loop (a 2048² shadow map plus bloom, every frame) and the aurora
+  // kept rendering at full rate behind a closed window. Blur is deliberately
+  // not "hidden": a window on the second monitor is still being watched.
+  const sendVisibility = (visible: boolean) => (): void => {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('window:visibility', visible);
+  };
+  mainWindow.on('minimize', sendVisibility(false));
+  mainWindow.on('hide', sendVisibility(false));
+  mainWindow.on('restore', sendVisibility(true));
+  mainWindow.on('show', sendVisibility(true));
+
   mainWindow.on('close', (e) => {
     if (!quitting) {
       e.preventDefault();
       mainWindow?.hide();
+      showTrayHintOnce();
     }
   });
 
@@ -234,15 +258,7 @@ async function bootstrap(): Promise<void> {
         w.webContents.send('backend:info', info);
       }
     }
-    rebuildTray({
-      openWindow: () => createMainWindow(),
-      toggleTrading: toggleTradingFromTray,
-      isTrading: () => store.get().config.enableTrading,
-      quit: () => {
-        quitting = true;
-        app.quit();
-      },
-    });
+    rebuildTray(trayHandlers());
   });
 
   pythonBackend.onEvent((name, data) => {
@@ -261,6 +277,27 @@ async function bootstrap(): Promise<void> {
       // values.
       try {
         const patch = (data as { patch?: Record<string, unknown> })?.patch ?? {};
+        if (Object.keys(patch).length > 0) {
+          const next = store.patchConfig(patch as never);
+          broadcastState(next);
+          void pythonBackend
+            .request('setConfig', { config: next.config })
+            .catch(() => { /* retried on next config update */ });
+        }
+      } catch {
+        /* best effort */
+      }
+    }
+    if (name === 'mcp:configPatch') {
+      // An AI agent changed engine settings it was permitted to (the backend
+      // classified every key against the user's MCP permission toggles).
+      // Persisted the same way as a supervisor script's patch. Main filters
+      // again on its own: whatever the backend let through, an agent patch
+      // must never carry the environment, credentials-adjacent keys, or the
+      // agent's own permissions and caps.
+      try {
+        const patch = filterAgentConfigPatch(
+          (data as { patch?: unknown })?.patch);
         if (Object.keys(patch).length > 0) {
           const next = store.patchConfig(patch as never);
           broadcastState(next);
@@ -312,6 +349,14 @@ async function bootstrap(): Promise<void> {
       } else if (name === 'terminal:rule') {
         // A standing instruction the user wrote down has fired.
         w.webContents.send('terminal:rule', data);
+      } else if (name === 'mcp:order') {
+        // An AI agent placed an order (paper or live). Never silent.
+        w.webContents.send('mcp:order', data);
+      } else if (name === 'mcp:toolCall') {
+        // One AI agent tool call (or a client connecting). Built backend-side
+        // from whitelisted fields — no args, no token — and rate-limited
+        // there, so this is a straight relay.
+        w.webContents.send('mcp:toolCall', data);
       } else if (name === 'backend:authChanged' || name === 'backend:reconciled' || name === 'backend:ready' || name === 'backend:shutdown') {
       }
     }
@@ -339,15 +384,8 @@ async function bootstrap(): Promise<void> {
 
   void startDiscordRpc();
 
-  installTray({
-    openWindow: () => createMainWindow(),
-    toggleTrading: toggleTradingFromTray,
-    isTrading: () => store.get().config.enableTrading,
-    quit: () => {
-      quitting = true;
-      app.quit();
-    },
-  });
+  installTray(trayHandlers());
+  onStateBroadcast(() => rebuildTray(trayHandlers()));
 
   if (app.isPackaged) {
     setStartWithWindows(state.startWithWindows);
@@ -368,8 +406,49 @@ async function bootstrap(): Promise<void> {
   }
 }
 
+function trayHandlers() {
+  return {
+    openWindow: () => { createMainWindow(); },
+    toggleTrading: toggleTradingFromTray,
+    isTrading: () => store.get().config.enableTrading,
+    isLive: () => store.get().config.accountMode === 'live',
+    quit: () => {
+      quitting = true;
+      app.quit();
+    },
+  };
+}
+
+/**
+ * The first time the window's X hides the app, say so. A window that closes
+ * and an app that keeps trading in the tray look identical from the outside,
+ * and "I closed it" was the most natural thing for a new user to believe
+ * while the bot (or their agents) kept placing orders. Once only: after that
+ * the tray tooltip and the title bar's "Close to tray" label carry it.
+ */
+function showTrayHintOnce(): void {
+  try {
+    const cur = store.get();
+    if (cur.trayHintShown) return;
+    store.save({ ...cur, trayHintShown: true });
+    if (Notification.isSupported()) {
+      new Notification({ title: TRAY_HINT.title, body: TRAY_HINT.body }).show();
+    }
+  } catch { /* a notice must never stop the window hiding */ }
+}
+
 async function toggleTradingFromTray(): Promise<void> {
   const cur = store.get();
+  // Resuming LIVE from the tray would arm real-money orders with none of the
+  // top bar's confirmation: open the app on the Dashboard instead, where the
+  // Start button asks first.
+  if (trayTradingAction(cur.config.enableTrading, cur.config.accountMode === 'live') === 'open') {
+    const w = createMainWindow();
+    const go = (): void => { if (!w.isDestroyed()) w.webContents.send('app:navigate', 'dashboard'); };
+    if (w.webContents.isLoading()) w.webContents.once('did-finish-load', go);
+    else go();
+    return;
+  }
   const next = store.patchConfig({ enableTrading: !cur.config.enableTrading });
   broadcastState(next);
   if (pythonBackend.isRunning()) {
@@ -391,15 +470,7 @@ async function toggleTradingFromTray(): Promise<void> {
       }
     }
   }
-  rebuildTray({
-    openWindow: () => createMainWindow(),
-    toggleTrading: toggleTradingFromTray,
-    isTrading: () => store.get().config.enableTrading,
-    quit: () => {
-      quitting = true;
-      app.quit();
-    },
-  });
+  rebuildTray(trayHandlers());
 }
 
 // macOS: closing the window destroys it, and without this the Dock icon

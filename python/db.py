@@ -24,6 +24,18 @@ def db_path() -> Path:
     return _data_dir() / "krypt-trader.db"
 
 
+# The ledger scopes. Every money table carries `kalshi_env`, and every cap,
+# ownership and exposure query filters on it, so these three never mix:
+#   production — the user's real Kalshi account (Live mode)
+#   paper      — the paper account (Paper mode): real books, imaginary money
+#   demo       — RETIRED. Rows from Kalshi's old demo exchange stay in the
+#                database as history; nothing writes them and no live or paper
+#                view, cap or ownership rule ever counts them.
+LIVE_ENV = "production"
+PAPER_ENV = "paper"
+RETIRED_ENV = "demo"
+
+
 @contextmanager
 def get_db():
     conn = sqlite3.connect(str(db_path()), timeout=30)
@@ -468,6 +480,170 @@ CREATE TABLE IF NOT EXISTS user_scripts (
     updated_at TEXT DEFAULT (datetime('now'))
 );
 
+-- Every AI fair value (in-app panel or an MCP agent), held until the market
+-- settles and then scored against the market mid AT THE TIME it was made.
+-- The mid/bid/ask are NULL when that side was absent — a forecast made with no
+-- two-sided quote has no market price to beat, and is left out of the
+-- head-to-head rather than compared against an invented 50c.
+CREATE TABLE IF NOT EXISTS ai_forecasts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT DEFAULT (datetime('now')),
+    kalshi_env TEXT DEFAULT '',
+    ticker TEXT NOT NULL,
+    title TEXT DEFAULT '',
+    source TEXT NOT NULL,                -- panel | mcp
+    model TEXT DEFAULT '',
+    client TEXT DEFAULT '',              -- MCP client (Claude Code, Autopilot…); '' = panel
+    prob_yes REAL NOT NULL,              -- 0.01..0.99
+    market_mid_cents REAL DEFAULT NULL,
+    yes_bid_cents REAL DEFAULT NULL,
+    yes_ask_cents REAL DEFAULT NULL,
+    close_time TEXT DEFAULT NULL,
+    rationale TEXT DEFAULT '',
+    outcome REAL DEFAULT NULL,           -- YES payout 0..1; NULL = unsettled
+    resolved_at TEXT DEFAULT NULL,
+    last_checked_at TEXT DEFAULT NULL,
+    agent_id TEXT DEFAULT NULL           -- the user's named agent (mcp rows); NULL = panel
+);
+
+-- The agents' paper book: real order books, imaginary money. buy/sell rows are
+-- simulated immediate-or-cancel fills; settle rows pay out at the real result.
+CREATE TABLE IF NOT EXISTS paper_fills (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT DEFAULT (datetime('now')),
+    kalshi_env TEXT DEFAULT '',
+    ticker TEXT NOT NULL,
+    title TEXT DEFAULT '',
+    side TEXT NOT NULL,                  -- yes | no
+    kind TEXT NOT NULL,                  -- buy | sell | settle
+    contracts INTEGER NOT NULL,
+    price_cents REAL NOT NULL,
+    fee_usd REAL NOT NULL DEFAULT 0,
+    cash_delta_usd REAL NOT NULL,
+    forecast_id INTEGER DEFAULT NULL,
+    client TEXT DEFAULT '',
+    agent_id TEXT DEFAULT 'default'      -- whose position this is (mcp_agents id)
+);
+
+-- Every order an MCP agent attempted, refused ones included. This is both the
+-- audit trail the AI Agents page shows and the ledger the daily spend cap and
+-- "it may only touch what it opened" rails are computed from.
+-- The paper account's orders (paper_exchange). A paper order can REST, like a
+-- real one: the part that crosses the real book when it is placed fills at
+-- once; the remainder waits and fills only when the real book later crosses
+-- its limit. Fills land in paper_fills (agent_id 'account') with order_id set.
+CREATE TABLE IF NOT EXISTS paper_orders (
+    order_id TEXT PRIMARY KEY,
+    client_order_id TEXT UNIQUE,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    ticker TEXT NOT NULL,
+    side TEXT NOT NULL,                  -- yes | no
+    action TEXT NOT NULL,                -- buy | sell
+    limit_cents REAL NOT NULL,
+    count INTEGER NOT NULL,
+    filled INTEGER NOT NULL DEFAULT 0,
+    fill_cost_usd REAL NOT NULL DEFAULT 0,
+    fees_usd REAL NOT NULL DEFAULT 0,
+    status TEXT NOT NULL,                -- resting | executed | canceled
+    -- Contracts the real book showed crossing this order's limit when it was
+    -- last matched. A paper fill does not deplete the real book, so the same
+    -- visible liquidity must not fill the order twice: only depth beyond this
+    -- is new (see paper_exchange._apply_fill).
+    seen_cross_qty INTEGER NOT NULL DEFAULT 0,
+    note TEXT DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_paper_orders_status ON paper_orders(status, ticker);
+
+-- The paper book's own settings that must not move with config. 'bankroll'
+-- is the starting balance IN EFFECT: fixed when the book starts (first read)
+-- and at each Reset. Editing the config value changes only what the NEXT
+-- Reset starts from; otherwise typing a bigger number would be booked as an
+-- instant gain by every balance-delta P&L and daily-risk check.
+CREATE TABLE IF NOT EXISTS paper_state (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS mcp_orders (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT DEFAULT (datetime('now')),
+    kalshi_env TEXT DEFAULT '',
+    mode TEXT NOT NULL,                  -- paper | live
+    client TEXT DEFAULT '',
+    ticker TEXT NOT NULL,
+    side TEXT NOT NULL,
+    action TEXT NOT NULL,
+    count INTEGER NOT NULL,
+    price_cents REAL NOT NULL,
+    forecast_id INTEGER DEFAULT NULL,
+    committed_usd REAL DEFAULT NULL,     -- worst-case outlay of a buy, fees in
+    ok INTEGER NOT NULL DEFAULT 0,
+    order_id TEXT DEFAULT NULL,
+    filled INTEGER DEFAULT NULL,
+    avg_fill_cents REAL DEFAULT NULL,
+    message TEXT DEFAULT '',
+    -- NULL for orders that went straight through; pending | deciding |
+    -- approved | rejected | expired | failed when the user approves live
+    -- agent orders one by one.
+    status TEXT DEFAULT NULL,
+    -- Which of the user's named agents (mcp_agents) asked. Every per-agent
+    -- rail — its own spend, its positions, "only what IT opened" — is
+    -- computed from this column. Rows from before agents existed belong to
+    -- the built-in Default agent, which holds the original token.
+    agent_id TEXT DEFAULT 'default'
+);
+
+-- Everything an agent did that is not an order: scripts saved or switched,
+-- settings changed — and every refusal. Orders have mcp_orders.
+CREATE TABLE IF NOT EXISTS mcp_actions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT DEFAULT (datetime('now')),
+    client TEXT DEFAULT '',
+    tool TEXT NOT NULL,
+    ok INTEGER NOT NULL DEFAULT 0,
+    summary TEXT DEFAULT ''
+);
+
+-- Collateral moved between Kalshi exchange shards (shard_rail.py): by the
+-- app before a live buy ('auto'), by an AI agent ('agent:<id>'), or by the
+-- user's own Move funds button ('you'). The automatic ones share a daily cap,
+-- read from here so a restart cannot reset it.
+CREATE TABLE IF NOT EXISTS shard_transfers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT DEFAULT (datetime('now')),
+    kalshi_env TEXT NOT NULL,
+    from_shard INTEGER NOT NULL,
+    to_shard INTEGER NOT NULL,
+    amount_usd REAL NOT NULL,
+    by TEXT NOT NULL,
+    ok INTEGER NOT NULL DEFAULT 0,
+    note TEXT DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_shard_transfers_day ON shard_transfers(kalshi_env, created_at);
+
+-- One row per Autopilot session: what it cost and what it did. The token
+-- columns are what the daily budget is enforced from.
+CREATE TABLE IF NOT EXISTS autopilot_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    started_at TEXT NOT NULL,
+    finished_at TEXT DEFAULT NULL,
+    trigger TEXT DEFAULT 'schedule',     -- schedule | manual
+    provider TEXT DEFAULT '',
+    model TEXT DEFAULT '',
+    status TEXT DEFAULT 'running',       -- running | ok | steps | budget | stopped | error
+    steps INTEGER DEFAULT 0,
+    input_tokens INTEGER DEFAULT 0,
+    output_tokens INTEGER DEFAULT 0,
+    cost_usd REAL DEFAULT NULL,          -- NULL where the provider publishes no price
+    summary TEXT DEFAULT '',
+    tool_log TEXT DEFAULT '[]',
+    error TEXT DEFAULT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_aif_pending ON ai_forecasts(outcome, ticker);
+CREATE INDEX IF NOT EXISTS idx_paper_ticker ON paper_fills(ticker, side);
+CREATE INDEX IF NOT EXISTS idx_mcp_orders_day ON mcp_orders(mode, created_at);
 CREATE INDEX IF NOT EXISTS idx_termrules_armed ON terminal_rules(status, kalshi_env);
 CREATE INDEX IF NOT EXISTS idx_termrules_ticker ON terminal_rules(ticker, status);
 CREATE INDEX IF NOT EXISTS idx_trades_ticker ON trades(ticker);
@@ -601,11 +777,40 @@ def init_db() -> None:
             # rows; this ties each row back to its script for per-script P&L,
             # rails, and the daily-loss breaker.
             "ALTER TABLE bot_positions ADD COLUMN script_id TEXT DEFAULT NULL",
+            # 'mcp' when an AI agent wrote the script. An agent may edit and
+            # switch only its own scripts; NULL (the user's) is off limits.
+            "ALTER TABLE user_scripts ADD COLUMN author TEXT DEFAULT NULL",
+            "ALTER TABLE mcp_orders ADD COLUMN status TEXT DEFAULT NULL",
+            # Which MCP client recorded a forecast, apart from the model it
+            # named: the Council seats one forecaster per (client, model).
+            "ALTER TABLE ai_forecasts ADD COLUMN client TEXT DEFAULT ''",
+            # Named agents. ADD COLUMN with a constant default fills every
+            # existing row with it, so the orders and paper fills from before
+            # agents existed belong to Default — the agent that holds the
+            # original token, i.e. the one that actually placed them. Without
+            # that, "an agent may only sell what IT opened" would orphan every
+            # open position the day the user upgraded.
+            "ALTER TABLE mcp_orders ADD COLUMN agent_id TEXT DEFAULT 'default'",
+            "ALTER TABLE paper_fills ADD COLUMN agent_id TEXT DEFAULT 'default'",
+            # The paper account's fills name the paper order they belong to,
+            # so /portfolio/fills?order_id= can be answered from the ledger.
+            "ALTER TABLE paper_fills ADD COLUMN order_id TEXT DEFAULT NULL",
+            # NULL default here, not 'default': panel (Analyse button)
+            # forecasts belong to no agent. The agent ones are claimed below.
+            "ALTER TABLE ai_forecasts ADD COLUMN agent_id TEXT DEFAULT NULL",
         ]:
             try:
                 conn.execute(migration)
             except sqlite3.OperationalError:
                 pass
+        # Agent forecasts recorded before agents had ids were all made with
+        # the one shared token — Default's. Idempotent: it only touches rows
+        # that still have no agent, and every new agent forecast has one.
+        try:
+            conn.execute("UPDATE ai_forecasts SET agent_id='default' "
+                         "WHERE source='mcp' AND (agent_id IS NULL OR agent_id='')")
+        except sqlite3.OperationalError:
+            pass
 
 
 def factory_reset(*, wipe_markets: bool = False) -> dict:
@@ -628,6 +833,18 @@ def factory_reset(*, wipe_markets: bool = False) -> dict:
         # reset that leaves an armed stop loss behind means a user who wiped
         # everything still has an order waiting to sell on their behalf.
         "terminal_rules",
+        # The agents' paper book and order audit are bot state like any
+        # other. ai_forecasts is NOT here: like the research tables it is
+        # evidence that took months of settled markets to collect.
+        "paper_fills",
+        "paper_orders",
+        "mcp_orders",
+        "mcp_actions",
+        "autopilot_runs",
+        # shard_transfers is NOT here: it is the audit trail of real money
+        # moved between the user's Kalshi exchanges, and the daily cap on
+        # automatic and agent moves is read from it — wiping it reset the cap
+        # mid-day. The money it records still moved; a reset does not undo it.
     ]
     if wipe_markets:
         targets.extend(["markets", "events", "trades", "market_snapshots"])
@@ -1138,7 +1355,7 @@ def insert_bot_position(conn, row: dict) -> int:
             float(row.get("signal_price", 0.0)),
             row.get("error"),
             row.get("balance_before_usd"),
-            row.get("kalshi_env", "demo"),
+            row.get("kalshi_env") or RETIRED_ENV,
         ),
     )
     return cur.lastrowid
@@ -1522,7 +1739,7 @@ def insert_crypto15m_position(conn, row: dict) -> int:
             row["status"], row.get("exit_reason"), row.get("close_time", ""),
             float(row.get("confidence", 0.0)),
             row.get("entry_delta_usd"),
-            row.get("kalshi_env", "demo"),
+            row.get("kalshi_env") or RETIRED_ENV,
             1 if row.get("dry_run") else 0,
             row.get("error"),
             row.get("strategy", "") or "",
@@ -1806,7 +2023,7 @@ def insert_crypto15m_signal(conn, row: dict) -> bool:
             row.get("macd"), row.get("macd_signal"), row.get("macd_hist"),
             row.get("macd_cross"), row.get("rsi"),
             row.get("strike"), row.get("model_prob"), row.get("edge_net_cents"),
-            row.get("kalshi_env", "demo"),
+            row.get("kalshi_env") or RETIRED_ENV,
         ),
     )
     return (cur.rowcount or 0) > 0
@@ -1880,7 +2097,7 @@ def insert_crypto15m_tick(conn, row: dict) -> None:
             row.get("strike"), row.get("delta_signed_pct"), row.get("sigma1m"),
             row.get("model_prob"), row.get("edge_net_cents"),
             row.get("settle_prints"), row.get("no_ask"), row.get("spot_source"),
-            row.get("kalshi_env", "demo"),
+            row.get("kalshi_env") or RETIRED_ENV,
             row.get("vwap1h"), row.get("ema12"), row.get("sma20"), row.get("sma50"),
             row.get("price_vs_vwap_pct"), row.get("ema12_vs_sma20_pct"),
             row.get("ema1_vs_sma5_pct"), row.get("velocity1m_pct"),

@@ -22,6 +22,8 @@ import { TradeTicket } from '../components/terminal/TradeTicket';
 import { useTerminal, usePoll } from '../state/TerminalProvider';
 import { useToast } from '../state/ToastProvider';
 import { cls } from '../utils/format';
+import { publishActivity } from '../state/activity';
+import { userMessage } from '../utils/errors';
 
 /**
  * The entity page: everything about ONE market.
@@ -88,10 +90,14 @@ export function TerminalMarketPage({
         // Cross by a cent so it actually trades rather than resting at the bid.
         priceCents: Math.max(1, exitBid - 1),
       });
+      publishActivity(() => ({
+        kind: 'manualOrder', op: 'close', ok: res.ok, ticker, side: position.side, action: 'sell',
+        status: res.status, filled: res.filledContracts, avgCents: res.avgFillCents, message: res.message,
+      }));
       toast.push(res.message, res.ok ? 'success' : 'error', 9000);
       if (res.ok) reload();
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : String(e));
+      toast.error(userMessage(e));
     } finally {
       setCloseBusy(false);
     }
@@ -169,7 +175,7 @@ export function TerminalMarketPage({
 
       {data.errors.length > 0 && (
         <Caveat className="mb-3">
-          {data.errors.map((e) => `The ${e.panel} panel failed: ${e.message}`).join(' ')}
+          {data.errors.map((e) => `The ${e.panel} panel failed: ${userMessage(e.message)}`).join(' ')}
           {' '}Everything else on this page loaded normally.
         </Caveat>
       )}
@@ -245,7 +251,7 @@ export function TerminalMarketPage({
             {tab === 'micro' && <MicrostructurePanel ticker={ticker} />}
             {tab === 'venues' && <CrossVenue ticker={ticker} />}
             {tab === 'siblings' && <Siblings detail={data} />}
-            {tab === 'ai' && <AiAnalysis ticker={ticker} onNav={onNav} />}
+            {tab === 'ai' && <AiAnalysis ticker={ticker} title={m.title} onNav={onNav} />}
           </Card>
         </div>
 
@@ -417,10 +423,17 @@ function RestingOrders({
     setBusy(id);
     try {
       const res = await window.krypt.terminal.cancel({ orderId: id });
+      publishActivity(() => {
+        const o = orders.find((x) => x.orderId === id);
+        return {
+          kind: 'manualOrder', op: 'cancel', ok: res.ok, ticker: o?.ticker ?? null, side: o?.side ?? null,
+          action: o?.action ?? null, status: res.status, filled: null, avgCents: null, message: res.message,
+        };
+      });
       toast.push(res.message, res.ok ? 'success' : 'error');
       if (res.ok) onChanged();
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : String(e));
+      toast.error(userMessage(e));
     } finally {
       setBusy(null);
     }
