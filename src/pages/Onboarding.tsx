@@ -1,50 +1,41 @@
 import { useEffect, useState } from 'react';
-import { ArrowRight, ExternalLink, FlaskConical, Gift, KeyRound, ShieldAlert, X } from 'lucide-react';
+import { ArrowRight, ExternalLink, Gift, ShieldAlert, X } from 'lucide-react';
 import type { PageId } from '../App';
 import { ConnectAgent } from '../components/ConnectAgent';
-import { KalshiKeyWizard } from '../components/KalshiKeyWizard';
+import { useAiApps } from '../components/connect/useAiApps';
 import { AutopilotQuickstart } from '../components/AutopilotQuickstart';
 import { GuideVideoCard } from '../components/GuideVideo';
-import { Badge, ChoiceCard } from '../components/SetupSteps';
 import { useToast } from '../state/ToastProvider';
 import { useApp } from '../state/AppStateProvider';
 import { openKalshiReferral } from '../utils/links';
+import { userMessage } from '../utils/errors';
 import { GlassPanel } from '../components/glass/GlassPanel';
-import { GlassButton } from '../components/glass/GlassButton';
 import { GLASS_TINTS } from '../components/glass/glassPresets';
+import { KryptSprite } from '../components/KryptSprite';
+import { GlassButton } from '../components/glass/GlassButton';
 
-// Steps, in order. The disclaimer comes straight after the welcome: the
-// agent step's buttons switch the local agent server on, and that used to
-// be possible BEFORE the risks were accepted (the agent step came first).
-// The agent step is skippable, because a user who wants only the Terminal
-// or the bot owes this app nothing about AI. Then the start choice: "Start
-// on paper" (the default, and the whole app with no Kalshi account at all)
-// or adding a Kalshi key — which is only the step BEFORE going live; it never
-// switches the app to real money. The Autopilot setup is only there for
-// someone who picked "In-app Autopilot".
-type Step = 'welcome' | 'disclaimer' | 'agent' | 'kalshi' | 'autopilot';
+// The risks come first: the second step's buttons switch the local agent
+// server on, and that used to be possible BEFORE they were accepted. The
+// second step can be skipped, because a user who wants only the Terminal or
+// the bot owes this app nothing about AI. No step asks for a Kalshi key: Paper
+// needs none, and Go live sends people to where it is added.
+const STEPS = ['start', 'agent'] as const;
 
-// Every write this flow can make, and what a replay (Settings -> Replay
-// onboarding) does with it. On a replay nothing is written on arrival or on
-// Continue; each of these needs the same explicit act it needs on first run.
+// Every write this flow can make. On a replay (Settings -> Replay onboarding)
+// nothing is written on arrival or on Continue; each of these needs the same
+// explicit act it needs on first run.
 //  - disclaimer: `state.acceptDisclaimer`. First run only. A replay shows it
 //    as already accepted and read-only: it cannot be un-accepted, and
 //    re-recording it would be a write the user never asked for.
-//  - agent step, "Copy config": `mcpEnabled: true`, and with `paperDefault`
-//    trade mode paper (from off). Never from live: ConnectAgent says the
-//    agents are LIVE and leaves the mode alone, and switching a stopped
-//    server back on under live asks first.
-//  - Start choice: "Start on paper" writes nothing on first run (the app
-//    already is in Paper); on a replay while Live it switches back to Paper,
-//    which can only stop real orders. The Kalshi key wizard writes
-//    `credentials.save` / `.test` on "Save & connect" and never the account
-//    mode: Live is its own checklist in Settings → Account.
-//  - Autopilot quickstart: `aiSetKey` on "Save & test"; one `config.update`
-//    (provider, model, mission, budgets, autopilotEnabled, trade mode PAPER)
-//    on "Turn on Autopilot (paper)", which warns first when agents are live;
-//    `autopilotRunNow` on "Run now".
+//  - "Connect" and "Copy config" (connect/useAiApps.ts): the agent server on,
+//    and the app's own settings file. Agents that are LIVE stay live, so it
+//    asks first.
+//  - Autopilot: `aiSetKey` on "Save and check"; one `config.update` (trade
+//    mode PAPER) and `autopilotRunNow` on "Start", which warns first when
+//    agents are live.
 export function OnboardingModal({ onDone, replay = false, updated = false, onClose }: {
-  onDone: (page: PageId) => void;
+  /** `acted`: an AI was set up here, so its page is where to go next. False = Skip. */
+  onDone: (page: PageId, acted: boolean) => void;
   /** Opened from Settings, not first run: informational, closable. */
   replay?: boolean;
   /** A replay that opened by itself after an update (GuideHost): same rules,
@@ -55,52 +46,39 @@ export function OnboardingModal({ onDone, replay = false, updated = false, onClo
 }) {
   const [step, setStep] = useState(0);
   const [accepted, setAccepted] = useState(false);
-  const [wantAutopilot, setWantAutopilot] = useState(false);
-  // The start step: choosing between Paper (default) and adding a key.
-  const [keyFlow, setKeyFlow] = useState(false);
+  // Recorded in this run: Back must not offer to un-accept it or record it twice.
+  const [recorded, setRecorded] = useState(false);
+  const [autopilot, setAutopilot] = useState(false);
   const toast = useToast();
   const { state, config } = useApp();
   // Replayed after acceptance, the disclaimer is something to re-read.
   const alreadyAccepted = replay && !!state?.acceptedDisclaimer;
-  const agentsLive = config?.mcpTradeMode === 'live';
-  const steps: Step[] = ['welcome', 'disclaimer', 'agent', 'kalshi', ...(wantAutopilot ? ['autopilot' as const] : [])];
-  const at = steps[step];
-  const last = steps.length - 1;
-  const next = (): void => setStep((s) => Math.min(s + 1, last));
-  const back = (): void => setStep((s) => Math.max(0, s - 1));
+  const at = STEPS[step];
 
-  // The disclaimer is recorded the moment it is accepted, not at the end:
-  // the key and Autopilot steps after it are optional, and someone who
-  // closes the app halfway through them has still accepted it. App keeps
-  // this modal open until onDone, so recording it early does not close it.
+  // The disclaimer is recorded the moment it is accepted, not at the end: the
+  // AI step after it is optional, and someone who closes the app halfway
+  // through it has still accepted it. The host keeps this modal open until
+  // onDone, so recording it early does not close it.
   const acceptAndContinue = async (): Promise<void> => {
-    if (alreadyAccepted) { next(); return; }
-    if (!accepted) {
-      toast.warn('Please tick the disclaimer to continue');
-      return;
+    if (!alreadyAccepted && !recorded) {
+      if (!accepted) {
+        toast.warn('Please tick the disclaimer to continue');
+        return;
+      }
+      try {
+        await window.krypt.state.acceptDisclaimer();
+      } catch (e) {
+        toast.error(userMessage(e));
+        return;
+      }
+      setRecorded(true);
     }
-    await window.krypt.state.acceptDisclaimer();
-    next();
+    setStep(1);
   };
 
-  const finish = (): void => {
+  const finish = (acted: boolean): void => {
     if (!replay) toast.success('Welcome to Krypt Trader');
-    // AI Agents is the front door, and where the Autopilot panel lives.
-    onDone('aiAgents');
-  };
-
-  // Last step done (or skipped): finish; otherwise on to the next one.
-  const advanceOrFinish = (): void => { if (step >= last) finish(); else next(); };
-  const embedded = at === 'kalshi' || at === 'autopilot';
-
-  // "Start on paper". The app already is in Paper unless a replay found it
-  // Live; then this is the user's own act and it can only narrow.
-  const startOnPaper = async (): Promise<void> => {
-    if (config?.accountMode === 'live') {
-      await window.krypt.config.update({ accountMode: 'paper' });
-      toast.success('Back on Paper. Nothing can send a real order now.');
-    }
-    advanceOrFinish();
+    onDone('aiAgents', acted);
   };
 
   // A replay can be left at any point; first run cannot (the disclaimer has
@@ -113,21 +91,15 @@ export function OnboardingModal({ onDone, replay = false, updated = false, onClo
   }, [replay, onClose]);
 
   return (
-    // No backdrop-blur on the overlay: a backdrop-filter there would become
-    // the glass panel's backdrop root, and the panel would refract a flat
-    // dim instead of the app behind it.
     <div className="fixed inset-0 z-50 grid place-items-center bg-black/55">
       <GlassPanel
         preset="modal"
         tint={GLASS_TINTS.modal}
-        // display through the prop, not the `flex` class: GlassPanel sets
-        // display inline (block by default), which beat the class, so the
-        // middle never scrolled and a short window clipped the footer with
-        // Continue in it (the welcome step outgrew 94vh once the video card
-        // landed).
+        // display through the prop, not the `flex` class: GlassPanel sets display
+        // inline, which beat the class, so the middle never scrolled and a short
+        // window clipped the footer with Continue in it.
         display="flex"
         className="glass-pop relative max-h-[94vh] w-[680px] max-w-[94vw] flex-col overflow-hidden rounded-3xl"
-        style={{ boxShadow: '0 0 80px -20px rgba(168,85,247,0.55), var(--glass-shadow)' }}
         role="dialog"
         aria-modal="true"
         aria-label={replay ? 'Onboarding (replay)' : 'Onboarding'}
@@ -143,111 +115,42 @@ export function OnboardingModal({ onDone, replay = false, updated = false, onClo
             <X className="h-4 w-4" />
           </button>
         )}
-        <div className="shrink-0 bg-gradient-to-r from-krypt-indigo/70 via-krypt-purple/70 to-krypt-pink/70 pb-px">
-          {at === 'welcome' ? (
-            <div className="bg-[linear-gradient(180deg,rgba(40,30,70,0.85),rgba(16,14,28,0.9))] px-8 py-6 text-center">
-              <div className="mx-auto mb-3 grid h-16 w-16 place-items-center rounded-2xl bg-krypt-glow shadow-krypt-strong">
-                <span className="font-pixel text-xs">K</span>
-              </div>
-              <h2 className="font-pixel text-base tracking-wider">KRYPT TRADER</h2>
+        <div className="shrink-0 bg-krypt-border pb-px">
+          {at === 'start' ? (
+            <div className="bg-krypt-surface2 px-8 py-6 text-center">
+              <div className="mb-2 flex justify-center"><KryptSprite size={64} title="Krypt" /></div>
+              <h2 className="font-semibold text-base">Krypt Trader</h2>
               <p className="mt-1 text-xs text-krypt-muted">
-                Your AI agent on Kalshi: inside rails, scored against the market.
+                Let an AI study Kalshi markets and trade with practice money.
               </p>
               {replay && (
-                <p className="mx-auto mt-2 w-fit rounded-full border border-krypt-purple/40 bg-krypt-purple/10 px-2.5 py-0.5 text-[10px] uppercase tracking-wider text-krypt-purple">
+                <p className="mx-auto mt-2 w-fit rounded-full border border-krypt-accent/40 bg-krypt-accent/10 px-2.5 py-0.5 text-xs capitalize text-krypt-accent">
                   {updated ? 'New in this version' : 'Replay'} · nothing changes unless you act in a step
                 </p>
               )}
             </div>
           ) : (
-            // Later steps get the room: a slim bar instead of the hero.
-            <div className="flex items-center gap-3 bg-[linear-gradient(180deg,rgba(40,30,70,0.85),rgba(16,14,28,0.9))] px-8 py-3">
-              <div className="grid h-8 w-8 place-items-center rounded-lg bg-krypt-glow shadow-krypt-soft">
-                <span className="font-pixel text-[9px]">K</span>
-              </div>
-              <h2 className="font-pixel text-xs tracking-wider">KRYPT TRADER</h2>
+            // The second step gets the room: a slim bar instead of the hero.
+            <div className="flex items-center gap-3 bg-krypt-surface2 px-8 py-3">
+              <KryptSprite size={28} title="Krypt" />
+              <h2 className="font-semibold text-xs">Krypt Trader</h2>
               {replay && (
-                <span className="rounded-full border border-krypt-purple/40 bg-krypt-purple/10 px-2 py-0.5 text-[9px] uppercase tracking-wider text-krypt-purple">
+                <span className="rounded-full border border-krypt-accent/40 bg-krypt-accent/10 px-2 py-0.5 text-xs capitalize text-krypt-accent">
                   {updated ? 'New' : 'Replay'}
                 </span>
               )}
-              <span className={replay ? 'ml-auto mr-8 text-[11px] text-krypt-muted' : 'ml-auto text-[11px] text-krypt-muted'}>
-                {at === 'agent' ? 'Your AI agent' : at === 'disclaimer' ? 'Before you trade'
-                  : at === 'kalshi' ? 'Paper or Live' : 'Autopilot'}
-              </span>
             </div>
           )}
         </div>
 
         <div className="min-h-0 flex-1 overflow-y-auto px-8 py-6">
-          {at === 'welcome' && (
-            <div className="space-y-4 text-sm text-white/90">
-              <p>
-                Connect the AI agent you already use —{' '}
-                <span className="text-white">Claude Code, Cursor, Claude Desktop or Codex</span> —
-                and it can read every Kalshi market, commit to a forecast, and trade{' '}
-                <span className="text-white">on paper</span> against the real order book. Every
-                forecast is scored against the market price once it settles, so you find out
-                whether it beats the market before a dollar is at risk.
-              </p>
-              <GuideVideoCard />
-              <p className="text-krypt-muted">
-                The <span className="text-white">Terminal</span> is the manual side, and the
-                original <span className="text-white">automation</span> is still here. Everything
-                runs on your machine; your keys never leave it.
-              </p>
-              <ul className="grid grid-cols-2 gap-3 text-xs">
-                <Feature title="AI agents (MCP)" body="Your agent, on a local server only it can reach." />
-                <Feature title="Forecast first" body="No buy without a forecast that beats the price after fees." />
-                <Feature title="Paper by default" body="Real books, imaginary money. Live is its own switch." />
-                <Feature title="Forecast scoreboard" body="Brier vs the market, per agent. Does it beat the price?" />
-                <Feature title="Terminal" body="Every market, charted and priced. Trade by hand." />
-                <Feature title="Resolution risk" body="Who settles it, on what source, how vague the wording." />
-                <Feature title="Whale tracker" body="$2.5k+ taker orders, scored." />
-                <Feature title="Momentum scanner" body="Trade-cluster contrarian fades." />
-                <Feature title="Auto-trader" body="Limit-cross orders, sized 2-6%." />
-                <Feature title="Strategy scripts" body="Write your own — sandboxed, with money rails." />
-              </ul>
-            </div>
-          )}
+          {at === 'agent' && (autopilot
+            ? <AutopilotQuickstart onDone={() => finish(true)} onBack={() => setAutopilot(false)} />
+            : <PickAgent onAutopilot={() => setAutopilot(true)} onConnected={() => finish(true)} />)}
 
-          {at === 'agent' && (
-            <div className="space-y-3 text-sm text-white/90">
-              <h3 className="text-base font-semibold">Connect your AI agent</h3>
-              <p className="text-xs leading-relaxed text-white/80">
-                Don&apos;t use Claude Code, Cursor or Codex? Pick{' '}
-                <span className="text-white">In-app Autopilot</span>: nothing to install — the app runs
-                the agent itself with an AI you choose (including free ones on your own computer).
-              </p>
-              {agentsLive ? (
-                <p className="text-xs leading-relaxed text-krypt-muted">
-                  Pick the one you use. Copying its config makes sure the local agent server is on.
-                  Your agent trading is set to <span className="text-krypt-loss">LIVE</span>, and
-                  this step leaves it that way: switch back to paper on the AI Agents page.
-                </p>
-              ) : (
-                <p className="text-xs leading-relaxed text-krypt-muted">
-                  Pick the one you use. Copying its config switches on the local agent server and
-                  sets agent trading to <span className="text-white">paper</span>: real order books,
-                  imaginary money. Nothing here can turn on live trading; that is its own deliberate
-                  switch on the AI Agents page.
-                </p>
-              )}
-              <ConnectAgent
-                paperDefault
-                autopilotSetup="callback"
-                onAutopilot={() => { setWantAutopilot(true); next(); }}
-              />
-              <p className="text-[11px] text-krypt-dim">
-                Then ask it something like: &ldquo;Use krypt-trader. Check get_status, look through
-                closing markets, read the rules, and record honest forecasts.&rdquo; Not using an AI
-                agent? Skip this: nothing is switched on unless you copy a config.
-              </p>
-            </div>
-          )}
-
-          {at === 'disclaimer' && (
+          {at === 'start' && (
             <div className="space-y-4 text-sm">
+              <GuideVideoCard />
               <div className="flex items-start gap-3 rounded-lg border border-krypt-loss/30 bg-krypt-loss/5 p-3 text-krypt-loss">
                 <ShieldAlert className="mt-0.5 h-5 w-5 shrink-0" />
                 <div className="text-xs leading-relaxed">
@@ -263,9 +166,9 @@ export function OnboardingModal({ onDone, replay = false, updated = false, onClo
                 <input
                   type="checkbox"
                   checked={alreadyAccepted || accepted}
-                  disabled={alreadyAccepted}
+                  disabled={alreadyAccepted || recorded}
                   onChange={(e) => setAccepted(e.target.checked)}
-                  className="mt-0.5 h-4 w-4 accent-krypt-purple"
+                  className="mt-0.5 h-4 w-4 accent-krypt-accent"
                 />
                 <span className="text-xs text-white/90">
                   I&apos;ve read the disclaimer and accept the risks of auto-trading.
@@ -276,19 +179,19 @@ export function OnboardingModal({ onDone, replay = false, updated = false, onClo
                   )}
                 </span>
               </label>
-              <div className="rounded-lg border border-krypt-warn/40 bg-krypt-warn/5 p-3 text-xs text-krypt-warn">
-                You start in <strong>PAPER</strong> mode — Kalshi&apos;s real prices, imaginary money,
-                no Kalshi account needed — with every kind of trading off. Real money needs a Kalshi
-                key AND the Go live checklist. Fund at least{' '}
-                <strong>$25</strong> before going live: smaller orders fall under Kalshi&apos;s{' '}
-                <strong>$1 minimum</strong>.
-              </div>
+              {/* Not on a replay while Live: there it would be untrue. */}
+              {config?.accountMode !== 'live' && (
+                <p className="text-xs leading-relaxed text-krypt-muted" data-testid="onboarding-paper">
+                  You start with ${(config?.paperBankrollUsd ?? 1000).toLocaleString()} of practice money. Nothing
+                  here can spend real money until you add a Kalshi key and finish Go live.
+                </p>
+              )}
               <button
                 type="button"
                 onClick={() => void openKalshiReferral()}
-                className="flex w-full items-center gap-3 rounded-lg border border-krypt-purple/40 bg-gradient-to-r from-krypt-indigo/10 via-krypt-purple/10 to-krypt-pink/10 p-3 text-left transition-colors hover:border-krypt-purple"
+                className="flex w-full items-center gap-3 rounded-lg border border-krypt-accent/40 bg-krypt-accent/10 p-3 text-left transition-colors hover:border-krypt-accent"
               >
-                <Gift className="h-5 w-5 shrink-0 text-krypt-purple" />
+                <Gift className="h-5 w-5 shrink-0 text-krypt-accent" />
                 <div className="flex-1 text-xs">
                   <div className="text-white">No Kalshi account yet?</div>
                   <div className="text-krypt-muted">
@@ -300,103 +203,40 @@ export function OnboardingModal({ onDone, replay = false, updated = false, onClo
               </button>
             </div>
           )}
-
-          {at === 'kalshi' && !keyFlow && (
-            <div className="space-y-3 text-sm text-white/90" data-testid="onboarding-start">
-              <h3 className="text-base font-semibold">How do you want to start?</h3>
-              <ChoiceCard
-                testId="start-paper-card" selected onClick={() => undefined}
-                title={<><FlaskConical className="mr-1 inline h-4 w-4" />Start on paper (no Kalshi account needed)</>}
-                badge={<Badge>Recommended</Badge>}
-              >
-                Kalshi&apos;s real markets and prices with imaginary money — $
-                {(config?.paperBankrollUsd ?? 1000).toLocaleString()} to start. The bot, 15-minute
-                crypto, scripts, the Terminal and your AI agents all work, and none of them can spend
-                real money.
-              </ChoiceCard>
-              <ChoiceCard
-                testId="add-key-card" selected={false} onClick={() => setKeyFlow(true)}
-                title={<><KeyRound className="mr-1 inline h-4 w-4" />I have a Kalshi account — add my key</>}
-              >
-                Saves your key and checks it. The app still starts on Paper; going Live is its own
-                checklist in Settings → Account whenever you are ready.
-              </ChoiceCard>
-              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                <button onClick={back} className="krypt-btn-ghost">Back</button>
-                <div className="flex gap-2">
-                  <button onClick={() => setKeyFlow(true)} className="krypt-btn-default" data-testid="onboarding-add-key">
-                    Add a Kalshi key
-                  </button>
-                  <GlassButton variant="primary" onClick={() => void startOnPaper()} data-testid="onboarding-start-paper">
-                    Start on paper <ArrowRight className="h-4 w-4" />
-                  </GlassButton>
-                </div>
-              </div>
-            </div>
-          )}
-
-          {at === 'kalshi' && keyFlow && (
-            <div className="text-sm text-white/90">
-              <p className="mb-4 text-xs leading-relaxed text-krypt-muted">
-                Add the key you will trade Live with. Saving it changes nothing about what trades:
-                the app stays in Paper until you choose Go live. Not ready? Skip it — Paper needs no
-                key at all.
-              </p>
-              <KalshiKeyWizard
-                onDone={advanceOrFinish}
-                onSkip={advanceOrFinish}
-                onBackOut={() => setKeyFlow(false)}
-              />
-            </div>
-          )}
-
-          {at === 'autopilot' && (
-            <AutopilotQuickstart
-              onDone={finish}
-              onSkip={finish}
-              onBackOut={back}
-            />
-          )}
         </div>
 
         <div className="flex shrink-0 items-center justify-between border-t border-krypt-border bg-krypt-surface2/50 px-8 py-4">
-          <div className="flex gap-1" aria-label={`Onboarding step ${step + 1} of ${steps.length}`}>
-            {steps.map((_, i) => (
+          <div className="flex gap-1" aria-label={`Onboarding step ${step + 1} of ${STEPS.length}`}>
+            {STEPS.map((id, i) => (
               <span
-                key={i}
+                key={id}
                 className={
                   i === step
-                    ? 'h-1.5 w-6 rounded-full bg-krypt-purple'
+                    ? 'h-1.5 w-6 rounded-full bg-krypt-accent'
                     : 'h-1.5 w-1.5 rounded-full bg-krypt-border'
                 }
               />
             ))}
           </div>
-          {/* The key and Autopilot steps carry their own back / skip /
-              continue: two sets of buttons on one screen is one too many. */}
-          {embedded ? (
-            <span className="text-[11px] text-krypt-dim">
-              {at === 'kalshi' ? 'Paper or Live' : 'Autopilot setup'}
-            </span>
+          {at === 'start' ? (
+            <GlassButton
+              variant="primary"
+              data-testid="onboarding-continue"
+              onClick={() => void acceptAndContinue()}
+            >
+              Continue <ArrowRight className="h-4 w-4" />
+            </GlassButton>
           ) : (
             <div className="flex items-center gap-2">
-              {step > 0 && (
-                <button onClick={back} className="krypt-btn-ghost">
+              {/* The Autopilot setup has its own Back: two on one screen is one too many. */}
+              {!autopilot && (
+                <button type="button" onClick={() => setStep(0)} className="krypt-btn-ghost">
                   Back
                 </button>
               )}
-              {at === 'agent' && (
-                <button onClick={next} className="krypt-btn-ghost">
-                  Skip
-                </button>
-              )}
-              <GlassButton
-                variant="primary"
-                data-testid="onboarding-continue"
-                onClick={() => { if (at === 'disclaimer') void acceptAndContinue(); else next(); }}
-              >
-                Continue <ArrowRight className="h-4 w-4" />
-              </GlassButton>
+              <button type="button" onClick={() => finish(false)} className="krypt-btn-ghost">
+                Skip
+              </button>
             </div>
           )}
         </div>
@@ -405,11 +245,8 @@ export function OnboardingModal({ onDone, replay = false, updated = false, onClo
   );
 }
 
-function Feature({ title, body }: { title: string; body: string }) {
-  return (
-    <div className="rounded-lg border border-krypt-border bg-krypt-surface2 p-3">
-      <div className="text-xs font-semibold text-white">{title}</div>
-      <div className="mt-0.5 text-[11px] text-krypt-muted">{body}</div>
-    </div>
-  );
+/** Its own component, so the app looks for AI apps only once this step opens. */
+function PickAgent({ onAutopilot, onConnected }: { onAutopilot: () => void; onConnected: () => void }) {
+  const api = useAiApps();
+  return <ConnectAgent api={api} onAutopilot={onAutopilot} onConnected={onConnected} />;
 }

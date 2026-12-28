@@ -89,14 +89,14 @@ def test_unresolved_alerts_and_whales_age_out(fresh_db):
             """INSERT INTO alerts (ticker, title, signal_type, direction, price,
                                    confidence, resolved, created_at)
                VALUES ('OLD-A', 't', 'trade_cluster', 'yes', 0.4, 60, 0,
-                       datetime('now', '-60 days'))"""
+                       datetime('now', '-200 days'))"""
         )
         conn.execute(
             """INSERT INTO whale_trades (trade_id, ticker, title, taker_side,
                                          count_fp, price, dollar_value, confidence,
                                          resolved, created_at)
                VALUES ('OLD-W', 'OLD-W-T', 't', 'yes', 100, 0.5, 5000, 70, 0,
-                       datetime('now', '-60 days'))"""
+                       datetime('now', '-200 days'))"""
         )
         # Fresh unresolved rows must survive.
         conn.execute(

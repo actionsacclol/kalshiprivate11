@@ -116,9 +116,9 @@ export function Provenance({
   return (
     <span
       className={cls(
-        'ml-1 cursor-help rounded px-1 text-[9px] font-medium uppercase tracking-wider',
+        'ml-1 cursor-help rounded px-1 text-xs font-medium capitalize',
         src === 'kalshi-ws'
-          ? 'bg-krypt-purple/20 text-krypt-purple'
+          ? 'bg-krypt-accent/20 text-krypt-accent'
           : 'bg-white/5 text-krypt-dim',
         className,
       )}
@@ -137,7 +137,7 @@ export function Caveat({ children, className }: { children: ReactNode; className
   return (
     <div
       className={cls(
-        'flex items-start gap-2 rounded-lg border border-krypt-border bg-krypt-surface2/60 px-3 py-2 text-[11px] leading-relaxed text-krypt-muted',
+        'flex items-start gap-2 rounded-lg border border-krypt-border bg-krypt-surface2/60 px-3 py-2 text-xs leading-relaxed text-krypt-muted',
         className,
       )}
     >
@@ -154,7 +154,7 @@ export function SidePill({
   return (
     <span
       className={cls(
-        'rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider',
+        'rounded px-1.5 py-0.5 text-xs font-semibold capitalize',
         side === 'yes'
           ? 'bg-krypt-win/15 text-krypt-win'
           : 'bg-krypt-loss/15 text-krypt-loss',
@@ -166,20 +166,40 @@ export function SidePill({
   );
 }
 
-/** Time to close, in the unit that reads best at that distance. */
-export function TimeToClose({ minutes }: { minutes: number | null | undefined }) {
+const span = (minutes: number): string => (
+  minutes < 90 ? `${Math.round(minutes)}m`
+    : minutes < 60 * 48 ? `${(minutes / 60).toFixed(minutes < 60 * 10 ? 1 : 0)}h`
+      : `${Math.round(minutes / 1440)}d`);
+
+/** Time until a market is over, in the unit that reads best at that distance.
+ *  `minutes` is the stated close. `endMinutes` is the expected end where that
+ *  comes first (a game): shown instead, with the close in the tooltip. A game
+ *  played tonight used to read "2d" here, its stated close. */
+export function TimeToClose({
+  minutes, endMinutes,
+}: { minutes: number | null | undefined; endMinutes?: number | null }) {
   if (minutes === null || minutes === undefined) {
     return <Unknown why="Kalshi did not report a close time for this market." />;
   }
   if (minutes <= 0) return <span className="text-krypt-dim">closed</span>;
-  const urgent = minutes <= 60;
-  const txt =
-    minutes < 90 ? `${Math.round(minutes)}m`
-      : minutes < 60 * 48 ? `${(minutes / 60).toFixed(minutes < 60 * 10 ? 1 : 0)}h`
-        : `${Math.round(minutes / 1440)}d`;
+  const early = endMinutes !== null && endMinutes !== undefined && endMinutes < minutes;
+  if (early && endMinutes <= 0) {
+    return (
+      <span
+        className="font-mono text-krypt-warn"
+        title={`Past its expected end and still open: it can close at any moment. Kalshi keeps it open for ${span(minutes)} at most.`}
+      >
+        now
+      </span>
+    );
+  }
+  const shown = early ? endMinutes : minutes;
   return (
-    <span className={cls('font-mono tabular-nums', urgent ? 'text-krypt-warn' : 'text-krypt-muted')}>
-      {txt}
+    <span
+      className={cls('font-mono tabular-nums', shown <= 60 ? 'text-krypt-warn' : 'text-krypt-muted')}
+      title={early ? `Expected to end in ${span(shown)}. Kalshi keeps it open for ${span(minutes)} at most, in case it runs late.` : undefined}
+    >
+      {span(shown)}
     </span>
   );
 }
@@ -196,7 +216,7 @@ export function ProbBar({
   return (
     <div className={cls('h-1 overflow-hidden rounded-full bg-white/5', className)}>
       <div
-        className="h-full rounded-full bg-gradient-to-r from-krypt-indigo to-krypt-purple"
+        className="h-full rounded-full bg-krypt-accent"
         style={{ width: `${Math.max(0, Math.min(100, value))}%` }}
       />
     </div>

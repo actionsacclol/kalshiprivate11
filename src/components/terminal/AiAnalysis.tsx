@@ -133,7 +133,7 @@ export function AiAnalysis({
             'inline-flex items-center gap-2 rounded-lg border px-3 py-1.5 text-sm font-medium transition',
             busy || !status
               ? 'cursor-not-allowed border-krypt-border text-krypt-dim'
-              : 'border-krypt-purple/40 bg-krypt-purple/15 text-krypt-purple hover:bg-krypt-purple/25',
+              : 'border-krypt-accent/40 bg-krypt-accent/15 text-krypt-accent hover:bg-krypt-accent/25',
           )}
         >
           {busy
@@ -185,7 +185,7 @@ function NeedsKey({ label, onNav }: { label: string; onNav?: (p: PageId) => void
         <button
           type="button"
           onClick={() => onNav('settings')}
-          className="rounded-lg border border-krypt-purple/40 bg-krypt-purple/15 px-3 py-1.5 text-sm font-medium text-krypt-purple transition hover:bg-krypt-purple/25"
+          className="rounded-lg border border-krypt-accent/40 bg-krypt-accent/15 px-3 py-1.5 text-sm font-medium text-krypt-accent transition hover:bg-krypt-accent/25"
         >
           Open Settings
         </button>
@@ -279,7 +279,7 @@ function Result({ a }: { a: AiAnalysisT }) {
                   href={c.url}
                   target="_blank"
                   rel="noreferrer"
-                  className="inline-flex items-center gap-1 text-krypt-purple hover:underline"
+                  className="inline-flex items-center gap-1 text-krypt-accent hover:underline"
                 >
                   <ExternalLink className="h-3 w-3 shrink-0" />
                   <span className="truncate">{c.title}</span>
@@ -305,7 +305,7 @@ function Result({ a }: { a: AiAnalysisT }) {
 function Block({ title, children }: { title: string; children: React.ReactNode }) {
   return (
     <div>
-      <h4 className="mb-1.5 text-xs font-semibold uppercase tracking-wide text-krypt-dim">
+      <h4 className="mb-1.5 text-xs font-semibold first-letter:uppercase text-krypt-dim">
         {title}
       </h4>
       {children}

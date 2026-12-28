@@ -51,6 +51,10 @@ logger = logging.getLogger("crossvenue")
 
 # Confident enough to show a price comparison.
 CONFIDENT = 0.55
+# The most a pair can score once something says the matcher cannot be sure of
+# it (see "Not sure, whatever the words say" in score_pair). Under CONFIDENT,
+# so the pair is offered as a candidate and never priced.
+UNSURE_CAP = 0.50
 # Worth offering as a candidate for the user to eyeball.
 CANDIDATE = 0.34
 
@@ -92,6 +96,50 @@ def proper_nouns(text: str) -> set[str]:
         if len(wl) > 1 and wl not in STOP:
             out.add(wl)
     return out
+
+
+# Words that make a different name of the word beside them: "New England" is
+# not "England", "Manchester United" is not "Manchester City", "Michigan State"
+# is not "Michigan". An agent got "New England wins" (an NFL game) paired with
+# Polymarket's "Will England win?" at 0.59, confident, 9c apart, on the one
+# shared word (2026-12-26). A first name is not one of these: "Donald Trump"
+# and "Trump" stay the same person.
+_NAME_QUALIFIERS = {
+    "new", "north", "south", "east", "west", "northern", "southern", "eastern",
+    "western", "central", "upper", "lower", "great", "greater", "little",
+    "saint", "st", "san", "santa", "los", "las", "real", "atletico", "inter",
+    "sporting", "dynamo", "united", "city", "state", "tech",
+}
+_RAW_WORD = re.compile(r"[A-Za-z0-9']+")
+
+
+def name_qualifiers(text: str, name: str) -> set[str]:
+    """The qualifier words standing directly beside `name` in `text`."""
+    words = [w.lower().strip("'") for w in _RAW_WORD.findall(text or "")]
+    out: set[str] = set()
+    for i, w in enumerate(words):
+        if w != name:
+            continue
+        for j in (i - 1, i + 1):
+            if 0 <= j < len(words) and words[j] in _NAME_QUALIFIERS:
+                out.add(words[j])
+    return out
+
+
+def qualified_differently(k_text: str, p_text: str, shared: set[str]) -> Optional[str]:
+    """"new england vs england" when a shared name carries a qualifier on one
+    side that the other side's title never says; None when none does."""
+    k_words = {w.lower() for w in _RAW_WORD.findall(k_text or "")}
+    p_words = {w.lower() for w in _RAW_WORD.findall(p_text or "")}
+    for name in sorted(shared):
+        if name in _NAME_QUALIFIERS:
+            continue
+        kq, pq = name_qualifiers(k_text, name), name_qualifiers(p_text, name)
+        for q in sorted(kq - p_words):
+            return f"{q} {name} vs {name}" if q not in ("united", "city", "state", "tech") else f"{name} {q} vs {name}"
+        for q in sorted(pq - k_words):
+            return f"{name} vs {q} {name}" if q not in ("united", "city", "state", "tech") else f"{name} vs {name} {q}"
+    return None
 
 
 _NUMBER = re.compile(r"\$?\s?([0-9][0-9,]*(?:\.[0-9]+)?)")
@@ -228,6 +276,63 @@ def negated(text: str) -> bool:
     return bool(_NEGATION.search((text or "").lower()))
 
 
+# What KIND of market a title describes, where the title says so. A game has
+# several markets that all carry the same two team names: who wins, by how
+# much, and how many points. A city has a football team and a weather market.
+# Names are identity in this module, so those all scored as one question.
+# Live, 2026-12-25 (Kalshi "Sydney Kings wins" / "Chicago wins"):
+#
+#   -> "Spread: Sydney Kings (-4.5)"                              0.878
+#   -> "Sydney Kings vs. Illawarra Hawks: O/U 190.5"              0.701
+#   -> "Will the highest temperature in Chicago be 33°F or
+#       below on December 26?"                                    0.567
+#
+# all CONFIDENT, the last one priced at 62c against 0.5c. The kind must agree:
+# stated on one side only, or differently on each, is not the same question.
+_TYPE_PATTERNS = [
+    ("point-spread", r"\bspread\b|\bhandicap\b|\(\s*[+\-−]\s*\d+(?:\.\d+)?\s*\)"
+                     r"|\bwins? by\b|\bmargin\b"),
+    ("over/under", r"\bo\s*/\s*u\b|\bover\s*/\s*under\b|\btotals?\s*:"
+                   r"|\btotal (?:points|goals|runs|games|maps|sets|kills|rounds|score)\b"),
+    ("temperature", r"\btemperature\b|\btemp\b|\d\s*°|°\s*[fc]\b|\bdegrees\b"),
+]
+
+
+def market_type(text: str) -> Optional[str]:
+    """point-spread, over/under or temperature when the title says so, else
+    None. None is "an ordinary yes/no question as far as the words go", and it
+    does not agree with a title that names a kind."""
+    return _first_match(text, _TYPE_PATTERNS)
+
+
+_VERSUS = re.compile(r"\bvs\.?(?:\s|$)|\bversus\b", re.IGNORECASE)
+_QUESTION_START = re.compile(
+    r"^\s*(?:will|is|are|was|does|do|did|can|has|have|who|what|which|when|how)\b",
+    re.IGNORECASE)
+
+
+def lists_two_sides(text: str) -> bool:
+    """Is this a market BETWEEN two sides ("Packers vs. Bears") rather than a
+    yes/no question about one of them?
+
+    Polymarket lists a game as one market with the two teams as its outcomes,
+    and the row this app reads carries one price, for one of the two. Kalshi
+    lists the same game as two yes/no markets ("Chicago wins", "Green Bay
+    wins"). Both Kalshi markets share the game's names with the one Polymarket
+    market, so at most one of them can be the side its price is for, and
+    nothing in the text says which."""
+    t = (text or "").strip()
+    return (bool(_VERSUS.search(t)) and not t.endswith("?")
+            and not _QUESTION_START.match(t))
+
+
+def rare_cut(idf: dict[str, float]) -> float:
+    """How rare a token must be to count as distinctive: half as rare as the
+    rarest token in the corpus. Relative, because idf grows with the corpus
+    and a fixed number would mean something else for every size of sweep."""
+    return 0.5 * max(idf.values(), default=1.0)
+
+
 def build_idf(docs: list[list[str]]) -> dict[str, float]:
     df: Counter = Counter()
     for d in docs:
@@ -277,13 +382,21 @@ def _num_phrase(items) -> str:
 def score_pair(
     k_text: str, p_text: str, idf: dict[str, float],
     k_close: Any = None, p_close: Any = None,
+    rare: Optional[float] = None,
 ) -> tuple[float, list[str]]:
     """(confidence 0..1, reasons). The reasons are shown to the user verbatim —
-    a pairing the user cannot audit is a pairing they should not trade on."""
+    a pairing the user cannot audit is a pairing they should not trade on.
+
+    `rare` is rare_cut(idf), passed in by a caller that scores many pairs
+    against one corpus."""
     kt, pt = tokens(k_text), tokens(p_text)
     ka, pa = set(kt), set(pt)
     if not ka or not pa:
         return 0.0, ["nothing to compare"]
+    # Set by any rule below that means "this cannot be called the same
+    # question, however well the words agree". Applied last, after the date
+    # bonus, so nothing can lift such a pair back over CONFIDENT.
+    unsure = False
 
     shared = ka & pa
     w_shared = sum(idf.get(t, 1.0) for t in shared)
@@ -306,6 +419,10 @@ def score_pair(
             conf *= 0.12
             why.append(
                 f"different names ({_phrase(only_k)} vs {_phrase(only_p)})")
+        elif shared_d and qualified_differently(k_text, p_text, shared_d):
+            # The shared word is half of a different name on one side.
+            conf *= 0.12
+            why.append(f"different names ({qualified_differently(k_text, p_text, shared_d)})")
         elif shared_d:
             conf = min(1.0, conf + 0.22)
             why.append(f"both name {_phrase(shared_d)}")
@@ -374,9 +491,61 @@ def score_pair(
         conf *= 0.20
         why.append("one side combines two names, the other names one")
 
+    # ── Not sure, whatever the words say ──
+    #
+    # The kind of market must agree (see _TYPE_PATTERNS).
+    k_type, p_type = market_type(k_text), market_type(p_text)
+    if k_type != p_type:
+        conf *= 0.5
+        unsure = True
+        if k_type and p_type:
+            why.append(f"different kinds of market: {k_type} vs {p_type}")
+        else:
+            kind = k_type or p_type
+            why.append(f"only one side is {'an' if kind[0] in 'aeiou' else 'a'} "
+                       f"{kind} market")
+
+    # A Polymarket market between two sides has one price, for one of them.
+    if lists_two_sides(p_text):
+        unsure = True
+        why.append(
+            "Polymarket lists this as one market between two sides, so its "
+            "price is for one of them and may not be this one")
+
+    # One distinctive word is not an identity. "Chicago wins" (a football
+    # game) shares its only rare word with every market about Chicago, and
+    # +0.22 for the shared name and +0.10 for the date carried it over the
+    # line. With fewer than two the pair can be offered, never priced.
+    #
+    # Unless the two are the same sentence: every word of the Kalshi title is
+    # in Polymarket's, Polymarket names nothing distinctive of its own, the
+    # numbers are the same and they close within two days of each other. The
+    # rule above alone took the price off "Oscars 2027: Best Picture / Hamnet"
+    # against "Will Hamnet win Best Picture at the 2027 Oscars?" and off
+    # "recession in 2027": one-word outcomes are most of what Kalshi lists.
+    cut = rare_cut(idf) if rare is None else rare
+    k_rare = {t for t in ka if idf.get(t, 1.0) >= cut}
     kdt, pdt = _parse_dt(k_close), _parse_dt(p_close)
-    if kdt and pdt:
-        days = abs((kdt - pdt).total_seconds()) / 86400.0
+    days = abs((kdt - pdt).total_seconds()) / 86400.0 if kdt and pdt else None
+    same_sentence = (
+        ka <= pa and k_nums == p_nums and days is not None and days <= 2
+        and not {t for t in pa - ka if idf.get(t, 1.0) >= cut})
+    if len(k_rare) < 2 and not same_sentence:
+        unsure = True
+        why.append(
+            f"the Kalshi title has only one distinctive word ({_phrase(k_rare)})"
+            if k_rare else "the Kalshi title has no distinctive word")
+
+    # The same holds the other way round: "Will England win?" names one thing
+    # and says nothing about which contest, so it can be offered, never priced.
+    p_rare = {t for t in pa if idf.get(t, 1.0) >= cut}
+    if len(p_rare) < 2 and len(k_rare) >= 2 and not same_sentence:
+        unsure = True
+        why.append(
+            f"the Polymarket question has only one distinctive word ({_phrase(p_rare)})"
+            if p_rare else "the Polymarket question has no distinctive word")
+
+    if days is not None:
         if days <= 2:
             conf = min(1.0, conf + 0.10)
             why.append("same close date")
@@ -386,7 +555,10 @@ def score_pair(
     else:
         why.append("close dates could not be compared")
 
-    return round(max(0.0, min(1.0, conf)), 3), why
+    conf = max(0.0, min(1.0, conf))
+    if unsure:
+        conf = min(conf, UNSURE_CAP)
+    return round(conf, 3), why
 
 
 def find_matches(
@@ -397,19 +569,30 @@ def find_matches(
     Kalshi puts the outcome in `yesSubTitle` ("Marco Rubio") and the question in
     the title ("Who will win…"), while Polymarket puts the whole thing in one
     question string — so both Kalshi fields are used as the text to match.
+
+    So is the EVENT's title (`eventTitle`), when the row has one. For a game
+    it is the only place the other team is named: the market is "Chicago
+    wins", the event "Green Bay vs Chicago". Without it the Kalshi side was
+    one word, and one word matches anything else about Chicago.
     """
     k_text = " ".join(filter(None, [
         kalshi_market.get("title") or "",
         kalshi_market.get("yesSubTitle") or "",
     ]))
+    ev_title = str(kalshi_market.get("eventTitle") or "").strip()
+    if ev_title and ev_title.lower() not in k_text.lower():
+        # Its own sentence: the first word of a sentence is never read as a
+        # name (every title starts with "Will" or "Who").
+        k_text = f"{k_text.rstrip('. ')}. {ev_title}"
     p_texts = [(p.get("question") or "") for p in poly_markets]
     idf = build_idf([tokens(k_text)] + [tokens(t) for t in p_texts])
+    rare = rare_cut(idf)
 
     scored: list[dict] = []
     for p, p_text in zip(poly_markets, p_texts):
         conf, why = score_pair(
             k_text, p_text, idf,
-            kalshi_market.get("closeTime"), p.get("endDate"),
+            kalshi_market.get("closeTime"), p.get("endDate"), rare,
         )
         if conf < CANDIDATE:
             continue

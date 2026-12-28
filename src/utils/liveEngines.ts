@@ -79,7 +79,7 @@ export function armedEngines(c: Cfg, mode: AccountMode | undefined = c?.accountM
     });
   }
   if (c.scriptsLiveEnabled && !c.scriptsPaperMode) {
-    out.push({ id: 'scripts', short: 'scripts', label: 'Scripts: live, Paper mode off' });
+    out.push({ id: 'scripts', short: 'scripts', label: 'Your strategies: on, not kept on paper' });
   }
   if (c.perpsFarmEnabled) {
     out.push({ id: 'perps', short: 'perps', label: 'Perps volume farmer' });
@@ -105,7 +105,7 @@ export function runningEngines(c: Cfg): ArmedEngine[] {
   } else if (c.autopilotEnabled) {
     out.push({ id: 'agents', short: 'agents', label: 'Autopilot' });
   }
-  if (c.scriptsLiveEnabled) out.push({ id: 'scripts', short: 'scripts', label: 'Scripts' });
+  if (c.scriptsLiveEnabled) out.push({ id: 'scripts', short: 'scripts', label: 'Your strategies' });
   if (c.perpsFarmEnabled) out.push({ id: 'perps', short: 'perps', label: 'Perps volume farmer' });
   return out;
 }

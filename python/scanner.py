@@ -1,12 +1,13 @@
 from __future__ import annotations
 
-import asyncio
 import logging
+import time
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 
 import db
 import kalshi_api
+import kalshi_auth
 import kalshi_ws
 from categorize import (
     CATEGORY_EDGE, KALSHI_CATEGORY_MAP, KALSHI_CATEGORY_MAP_CI,
@@ -35,6 +36,46 @@ def _to_float(v) -> float:
         return float(v)
     except (TypeError, ValueError):
         return 0.0
+
+
+def _print_ms(t: dict) -> int | None:
+    """When Kalshi says a trade happened, in epoch milliseconds."""
+    age = _trade_age_sec(t, _EPOCH)
+    return None if age is None else round(-age * 1000)
+
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+# How much of the tape each scan got to see: source -> newest print seen, and
+# (hour, source) -> [seconds seen, seconds gone by]. In memory because scans
+# run right before orders; save_coverage() writes it from the recorder.
+_seen_to: dict[str, int] = {}
+_coverage: dict[tuple[str, str], list[float]] = {}
+
+
+def _note_coverage(source: str, newest_first: list[dict]) -> None:
+    newest, oldest = _print_ms(newest_first[0]), _print_ms(newest_first[-1])
+    if newest is None or oldest is None:
+        return
+    before = _seen_to.get(source)
+    if before is not None and newest <= before:
+        return
+    _seen_to[source] = newest
+    if before is None:
+        return                       # nothing to measure the first scan against
+    hour = datetime.fromtimestamp(newest / 1000, timezone.utc).strftime("%Y-%m-%d %H")
+    total = _coverage.setdefault((hour, source), [0.0, 0.0])
+    total[0] += (newest - max(oldest, before)) / 1000
+    total[1] += (newest - before) / 1000
+
+
+def save_coverage() -> None:
+    if not _coverage:
+        return
+    with db.get_db() as conn:
+        for (hour, source), (seen, gap) in list(_coverage.items()):
+            db.add_scan_coverage(conn, hour, source, seen, gap)
+            _coverage.pop((hour, source), None)
 
 
 def _parse_days_to_close(close_time: str) -> float | None:
@@ -311,16 +352,59 @@ async def sync_events() -> int:
 
 
 
+FULL_TAPE_EVERY_SEC = 10.0       # Live wakes on a whale; this is as near as asking gets
+_FULL_TAPE_MAX_SEC = 15.0        # the scan shares its loop with the order checks
+
+
+def full_tape_on(cfg: dict) -> bool:
+    return bool(cfg.get("paper_full_tape")) and kalshi_auth.is_paper()
+
+
+async def _full_tape(min_usd: float) -> list[dict]:
+    """Every whale-sized trade since the last scan, newest first.
+
+    Paper has no socket, and one page of the public list is only a few seconds
+    of a busy market. This reads on until it meets the last scan. Small trades
+    are dropped page by page: there are hundreds a second. The first and last
+    trade always stay, because _note_coverage measures between them."""
+    since = _seen_to.get("whale")
+    kept: list[dict] = []
+    last, cursor, stop = None, "", time.monotonic() + _FULL_TAPE_MAX_SEC
+    while time.monotonic() < stop:
+        page = await kalshi_api.fetch_trades_page(cursor)
+        if not page or not page[0]:
+            break
+        trades, cursor = page
+        kept += [t for i, t in enumerate(trades)
+                 if (last is None and i == 0) or _dollars(t) >= min_usd]
+        last = trades[-1]
+        oldest = _print_ms(last)
+        # Without an earlier scan there is nothing to read back to.
+        if since is None or oldest is None or oldest <= since or not cursor:
+            break
+    return kept + [last] if last is not None else []
+
+
+def _dollars(t: dict) -> float:
+    side = (t.get("taker_side") or "").lower()
+    return _to_float(t.get("count_fp")) * _to_float(t.get(f"{side}_price_dollars"))
+
+
 async def scan_whales(cfg: dict) -> tuple[int, list[dict]]:
+    min_usd = float(cfg.get("min_whale_usd", 2500))
     # Prefer the real-time WS tape (complete, no 1000-row REST cap / missed
     # bursts); fall back to the REST snapshot when the socket is cold.
-    raw = kalshi_ws.recent_trades(limit=1000)
-    if raw is None:
-        raw = await kalshi_api.fetch_recent_trades(limit=1000)
+    if full_tape_on(cfg):
+        raw = await _full_tape(min_usd)
+    else:
+        raw = kalshi_ws.recent_trades(limit=1000)
+        if raw is None:
+            raw = await kalshi_api.fetch_recent_trades(limit=1000)
     if not raw:
         return 0, []
+    seen_ms = int(time.time() * 1000)
+    _note_coverage("whale", raw)
 
-    min_usd = float(cfg.get("min_whale_usd", 2500))
     min_entry = float(cfg.get("min_entry_price_frac", 0.50))
     max_age = _max_trade_age_sec(cfg)
     now = datetime.now(timezone.utc)
@@ -361,6 +445,10 @@ async def scan_whales(cfg: dict) -> tuple[int, list[dict]]:
         if dollar < min_usd:
             continue
         if price < min_entry:
+            continue
+        # 99c and up has nothing left to win: following it cannot pay after
+        # fees, and counted as a signal it "wins" nearly every time.
+        if price >= 0.99:
             continue
         ticker = t.get("ticker", "")
         if not ticker or is_micro_market(ticker):
@@ -466,6 +554,9 @@ async def scan_whales(cfg: dict) -> tuple[int, list[dict]]:
             "market_volume": mkt_vol,
             "open_interest": oi,
             "confidence": confidence,
+            "print_ms": _print_ms(entry["raw"]),
+            # The socket stamps each print as it lands; REST only as a page.
+            "seen_ms": entry["raw"].get("observed_ms") or seen_ms,
         }
 
     # Phase 2: tight write transaction with NO awaits inside (lock held ms, not s).
@@ -503,6 +594,9 @@ async def scan_momentum(cfg: dict) -> tuple[int, list[dict]]:
     recent_trades = kalshi_ws.recent_trades(limit=1000)
     if recent_trades is None:
         recent_trades = await kalshi_api.fetch_recent_trades(limit=1000)
+    seen_ms = int(time.time() * 1000)
+    if recent_trades:
+        _note_coverage("momentum", recent_trades)
     # Cluster counting only sees trades inside the age window. The raw last-1000
     # tape has NO time bound — in quiet hours 5 trades spread over 6+ hours
     # would count as a "cluster", which is "market had volume", not momentum.
@@ -519,31 +613,9 @@ async def scan_momentum(cfg: dict) -> tuple[int, list[dict]]:
         trades_by_ticker[ticker].append(t)
 
     new_alerts: list[dict] = []
+    hits: list[dict] = []
     contrarian_only = bool(cfg.get("contrarian_only", True))
     allowed_signals = set(cfg.get("allowed_momentum_signal_types", ["trade_cluster"]))
-
-    with db.get_db() as conn:
-        for trade in recent_trades:
-            tid = trade.get("trade_id", "")
-            if tid and not db.trade_exists(conn, tid):
-                count_fp = _to_float(trade.get("count_fp", 0))
-                yes_p = _to_float(trade.get("yes_price_dollars", 0))
-                no_p = _to_float(trade.get("no_price_dollars", 0))
-                taker = trade.get("taker_side", "")
-                dollar = count_fp * (yes_p if taker == "yes" else no_p)
-                db.insert_trade(
-                    conn,
-                    {
-                        "trade_id": tid,
-                        "ticker": trade.get("ticker", ""),
-                        "count_fp": count_fp,
-                        "yes_price": yes_p,
-                        "no_price": no_p,
-                        "taker_side": taker,
-                        "dollar_value": dollar,
-                        "created_time": trade.get("created_time", ""),
-                    },
-                )
 
     with db.get_db() as conn:
         # Save THIS scan's snapshot for every market FIRST, so the rn=2 row the
@@ -628,12 +700,39 @@ async def scan_momentum(cfg: dict) -> tuple[int, list[dict]]:
                 and cluster_dollars >= MIN_TRADE_CLUSTER_DOLLARS
             ):
                 signals.append("trade_cluster")
-            if not signals:
-                continue
+            signals = [s for s in signals if s in allowed_signals]
+            if signals:
+                hits.append({
+                    "market": market, "signals": signals, "vol_24h": vol_24h, "oi": oi,
+                    "days_left": days_left, "vol_spike": vol_spike,
+                    "price_change": price_change, "trades": ticker_trades, "dir": cluster_dir,
+                    "count": cluster_count, "dollars": cluster_dollars,
+                })
 
-            for stype in signals:
-                if stype not in allowed_signals:
-                    continue
+    # The saved market list is up to five minutes old, and a market that just
+    # drew a burst of trades is the one that moved since: those prices were
+    # typically 7¢ off. Score each hit at the price it has now. Asked outside
+    # the transaction, so the write lock is never held across the network.
+    quotes = await kalshi_api.fetch_markets_map({h["market"]["ticker"] for h in hits})
+    quoted_ms = int(time.time() * 1000)
+
+    with db.get_db() as conn:
+        for h in hits:
+            market, ticker = h["market"], h["market"]["ticker"]
+            now_q = quotes.get(ticker)
+            if not now_q:
+                continue             # no price, no alert; the next scan tries again
+            bid = _to_float(now_q.get("yes_bid_dollars"))
+            ask = _to_float(now_q.get("yes_ask_dollars"))
+            cur_price = bid or _to_float(now_q.get("last_price_dollars"))
+            if not cur_price:
+                continue
+            vol_24h, oi, days_left = h["vol_24h"], h["oi"], h["days_left"]
+            vol_spike, price_change = h["vol_spike"], h["price_change"]
+            ticker_trades, cluster_dir = h["trades"], h["dir"]
+            cluster_count, cluster_dollars = h["count"], h["dollars"]
+
+            for stype in h["signals"]:
                 # Direction PER signal type — a price_move's sign must not override
                 # a trade_cluster's dominant side (that bought the wrong side);
                 # volume_spike has no inherent side, so it follows the cluster.
@@ -686,8 +785,17 @@ async def scan_momentum(cfg: dict) -> tuple[int, list[dict]]:
                     "price": cur_price,
                     "price_change": price_change * 100,
                     "confidence": confidence,
+                    # The newest print that made it; a volume spike has none.
+                    "print_ms": max(
+                        (ms for t in ticker_trades
+                         if (ms := _print_ms(t)) is not None), default=None),
+                    "seen_ms": seen_ms,
                 }
                 alert_id = db.insert_alert(conn, alert_data)
+                if bid or 0 < ask < 1:
+                    db.save_signal_book(conn, "alerts", alert_id, {
+                        "yes_bid": bid or None, "yes_ask": ask if 0 < ask < 1 else None,
+                        "book_ms": quoted_ms})
                 row = conn.execute(
                     "SELECT * FROM alerts WHERE id=?", (alert_id,)
                 ).fetchone()
@@ -767,70 +875,84 @@ def build_convergence_signals(
     return out
 
 
-async def resolve_alerts_from_markets() -> int:
-    with db.get_db() as conn:
-        unresolved = db.get_unresolved_alerts(conn, days=30)
-    if not unresolved:
-        return 0
-
-    tickers = list({a["ticker"] for a in unresolved if a["ticker"]})
-    resolved = 0
-    # Fetch every market concurrently (capped) instead of serially with a sleep
-    # between each — a 100-signal backlog was a ~10-minute serial crawl that
-    # blocked the trader loop; now it's one bounded burst.
-    markets = await kalshi_api.fetch_markets_map(tickers)
-    with db.get_db() as conn:
-        for ticker in tickers:
-            market = markets.get(ticker)
-            if not market:
-                continue
-            status = (market.get("status") or "").lower()
-            result = (market.get("result") or "").lower()
-            if status not in ("determined", "finalized", "settled") or not result:
-                continue
-            for a in [x for x in unresolved if x["ticker"] == ticker]:
-                if a["direction"] == "yes":
-                    correct = result == "yes"
-                    pnl = (1.0 - a["price"]) if correct else (-a["price"])
-                else:
-                    correct = result == "no"
-                    pnl = (a["price"]) if correct else (-(1.0 - a["price"]))
-                db.mark_alert_resolved(
-                    conn, a["id"], correct, 1.0 if correct else 0.0, pnl
-                )
-                resolved += 1
-    return resolved
+async def fetch_markets_anywhere(tickers) -> dict[str, dict]:
+    """{ticker: market}, asking Kalshi's archive for what its live list no longer
+    has: a settled market moves there after a few weeks and then answers 404.
+    A batch nobody answered is left out, which is not the same as archived."""
+    uniq = [t for t in dict.fromkeys(tickers) if t]
+    out: dict[str, dict] = {}
+    for i in range(0, len(uniq), 50):
+        left = uniq[i:i + 50]
+        for path in ("/markets", "/historical/markets"):
+            data = await kalshi_api._pub_get(
+                f"{kalshi_api.PUBLIC_BASE}{path}",
+                params={"tickers": ",".join(left), "limit": 1000})
+            if not isinstance(data, dict):
+                break
+            out.update({m["ticker"]: m for m in data.get("markets") or [] if m.get("ticker")})
+            left = [t for t in left if t not in out]
+            if not left:
+                break
+    return out
 
 
-async def resolve_whales_from_markets() -> int:
+# When each pending ticker was last asked about. Some signals sit on markets
+# that settle in years, so a pass takes the longest-waiting ones, not all.
+_asked_at: dict[str, float] = {}
+RESOLVE_PER_PASS = 200
+
+
+async def _settled(unresolved: list[dict], limit: int | None) -> dict[str, tuple[float, str | None]]:
+    """{ticker: (what a YES contract paid, Kalshi's settlement time)}."""
+    from trader import _market_yes_payout   # trader imports half the app
+    tickers = {r["ticker"] for r in unresolved if r["ticker"]}
+    ask = sorted(tickers, key=lambda t: _asked_at.get(t, 0.0))[:limit]
+    markets = await fetch_markets_anywhere(ask)
+    _asked_at.update(dict.fromkeys(ask, time.time()))
+    out = {}
+    for ticker, m in markets.items():
+        payout = _market_yes_payout(m)
+        if payout is not None and (m.get("status") or "").lower() in (
+                "determined", "finalized", "settled"):
+            out[ticker] = (payout, m.get("settlement_ts") or None)
+            _asked_at.pop(ticker, None)
+    return out
+
+
+def _outcome(side: str, yes_payout: float) -> tuple[bool | None, float]:
+    """(did `side` win, what it paid). A fractional payout is no win or loss."""
+    paid = yes_payout if side == "yes" else 1.0 - yes_payout
+    return (paid == 1.0 if paid in (0.0, 1.0) else None), paid
+
+
+async def resolve_alerts_from_markets(limit: int | None = RESOLVE_PER_PASS) -> int:
     with db.get_db() as conn:
-        unresolved = db.get_unresolved_whale_trades(conn, days=30)
-    if not unresolved:
-        return 0
-    tickers = list({t["ticker"] for t in unresolved if t["ticker"]})
-    resolved = 0
-    # Concurrent (capped) market fetch instead of a serial sleep-throttled crawl.
-    markets = await kalshi_api.fetch_markets_map(tickers)
+        unresolved = db.get_unresolved_alerts(conn)
+    settled = await _settled(unresolved, limit) if unresolved else {}
+    rows = [a for a in unresolved if a["ticker"] in settled]
     with db.get_db() as conn:
-        for ticker in tickers:
-            market = markets.get(ticker)
-            if not market:
-                continue
-            status = (market.get("status") or "").lower()
-            result = (market.get("result") or "").lower()
-            if status not in ("determined", "finalized", "settled") or not result:
-                continue
-            for t in [x for x in unresolved if x["ticker"] == ticker]:
-                # dollar_value is the trade COST (contracts × price), so the
-                # contract count is dollar_value/price and a win profits
-                # contracts × (1 − price). (The old per-side math scaled by cost,
-                # not contracts, and used the wrong price on the NO side.)
-                p = float(t["price"]) or 0.0
-                contracts = (t["dollar_value"] / p) if p else 0.0
-                correct = result == t["taker_side"]
-                pnl = contracts * (1.0 - p) if correct else -t["dollar_value"]
-                db.mark_whale_resolved(
-                    conn, t["id"], correct, 1.0 if correct else 0.0, pnl
-                )
-                resolved += 1
-    return resolved
+        for a in rows:
+            payout, at = settled[a["ticker"]]
+            correct, paid = _outcome(a["direction"], payout)
+            # An alert's price is always the YES price.
+            cost = a["price"] if a["direction"] == "yes" else 1.0 - a["price"]
+            db.mark_alert_resolved(conn, a["id"], correct, paid, paid - cost, at)
+    return len(rows)
+
+
+async def resolve_whales_from_markets(limit: int | None = RESOLVE_PER_PASS) -> int:
+    with db.get_db() as conn:
+        unresolved = db.get_unresolved_whale_trades(conn)
+    settled = await _settled(unresolved, limit) if unresolved else {}
+    rows = [t for t in unresolved if t["ticker"] in settled]
+    with db.get_db() as conn:
+        for t in rows:
+            payout, at = settled[t["ticker"]]
+            correct, paid = _outcome(t["taker_side"], payout)
+            # dollar_value is the trade COST (contracts × price), so the
+            # contract count is dollar_value/price.
+            p = float(t["price"]) or 0.0
+            contracts = (t["dollar_value"] / p) if p else 0.0
+            db.mark_whale_resolved(
+                conn, t["id"], correct, paid, contracts * paid - t["dollar_value"], at)
+    return len(rows)

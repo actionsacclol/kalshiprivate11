@@ -82,7 +82,7 @@ export function ArmRule({
             key={id}
             onClick={() => setKind(id)}
             className={cls(
-              'flex flex-1 items-center justify-center gap-1 rounded px-1.5 py-1.5 text-[11px] font-medium transition-colors',
+              'flex flex-1 items-center justify-center gap-1 rounded px-1.5 py-1.5 text-xs font-medium transition-colors',
               kind === id ? 'bg-white/10 text-white' : 'text-krypt-dim hover:text-white',
             )}
           >
@@ -92,7 +92,7 @@ export function ArmRule({
         ))}
       </div>
 
-      <p className="text-[11px] leading-relaxed text-krypt-muted">{meta.blurb}</p>
+      <p className="text-xs leading-relaxed text-krypt-muted">{meta.blurb}</p>
 
       {isExit && !position && (
         <Caveat>
@@ -110,7 +110,7 @@ export function ArmRule({
                 key={sv}
                 onClick={() => setSide(sv)}
                 className={cls(
-                  'flex-1 rounded px-2 py-1 text-[11px] font-semibold uppercase transition-colors',
+                  'flex-1 rounded px-2 py-1 text-xs font-semibold capitalize transition-colors',
                   side === sv
                     ? (sv === 'yes' ? 'bg-krypt-win/20 text-krypt-win' : 'bg-krypt-loss/20 text-krypt-loss')
                     : 'text-krypt-dim hover:text-white',
@@ -143,7 +143,7 @@ export function ArmRule({
         {busy ? 'Arming…' : `Arm ${meta.label.toLowerCase()}`}
       </button>
 
-      <p className="text-[10px] leading-relaxed text-krypt-dim">
+      <p className="text-xs leading-relaxed text-krypt-dim">
         Checked every few seconds against the live book. It fires the same order
         path as selling by hand, with the same caps — and it never fires on a
         price nobody could produce: if there is no bid, it stays armed and says so.
@@ -174,7 +174,7 @@ export function RuleList({
 
   if (rules.length === 0) {
     return (
-      <div className="py-6 text-center text-[11px] text-krypt-muted">
+      <div className="py-6 text-center text-xs text-krypt-muted">
         Nothing standing. A stop loss or alert armed from a market page appears
         here, and can be cancelled from here.
       </div>
@@ -193,8 +193,8 @@ export function RuleList({
           <div
             key={r.id}
             className={cls(
-              'rounded-lg border px-2.5 py-2 text-[11px]',
-              armed ? 'border-krypt-border bg-krypt-surface2/40' : 'border-krypt-border/50 bg-transparent opacity-70',
+              'rounded-lg border px-2.5 py-2 text-xs',
+              armed ? 'border-krypt-border bg-krypt-surface2/40' : 'border-krypt-border bg-transparent opacity-70',
             )}
           >
             <div className="flex items-center gap-2">
@@ -213,10 +213,10 @@ export function RuleList({
               )}
               <span
                 className={cls(
-                  'ml-auto rounded px-1.5 py-0.5 text-[9px] uppercase tracking-wider',
+                  'ml-auto rounded px-1.5 py-0.5 text-xs capitalize',
                   armed ? 'bg-krypt-win/15 text-krypt-win'
                     : r.status === 'firing' ? 'bg-krypt-warn/15 text-krypt-warn'
-                      : r.status === 'triggered' ? 'bg-krypt-purple/15 text-krypt-purple'
+                      : r.status === 'triggered' ? 'bg-krypt-accent/15 text-krypt-accent'
                         : r.status === 'error' ? 'bg-krypt-loss/15 text-krypt-loss'
                           : 'bg-white/5 text-krypt-dim',
                 )}
@@ -235,7 +235,7 @@ export function RuleList({
               )}
             </div>
 
-            <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[10px] text-krypt-dim">
+            <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-krypt-dim">
               {compact && <span className="font-mono">{r.ticker}</span>}
               <span>
                 last seen{' '}
@@ -249,13 +249,13 @@ export function RuleList({
             </div>
 
             {blind && (
-              <div className="mt-1.5 flex gap-1.5 text-[10px] leading-relaxed text-krypt-warn">
+              <div className="mt-1.5 flex gap-1.5 text-xs leading-relaxed text-krypt-warn">
                 <AlertTriangle className="mt-px h-3 w-3 shrink-0" />
                 <span>{r.lastError}</span>
               </div>
             )}
             {!armed && r.lastError && (
-              <div className="mt-1.5 text-[10px] leading-relaxed text-krypt-muted">
+              <div className="mt-1.5 text-xs leading-relaxed text-krypt-muted">
                 {r.lastError}
               </div>
             )}

@@ -195,6 +195,31 @@ def test_the_auto_trader_trades_paper_through_its_real_path(paper_db, no_signing
         assert db.count_open_bot_positions(conn, "production") == 0
 
 
+def test_an_order_reaches_a_seller_in_tenths_and_its_rest_expires(paper_db, no_signing, public_book, monkeypatch):
+    """The whole road of a main bot order: three contracts at 60.4c, nobody else."""
+    monkeypatch.setattr(trader, "get_env", lambda: "paper")
+    public_book["book"] = {"yes": [[58, 100]], "no": [[39.6, 3], [30, 500]]}
+    cfg = merge_with_defaults({"enable_trading": True, "order_expiration_sec": 90})
+    sig = {"id": 8, "ticker": "KXT-9", "event_ticker": "", "title": "t",
+           "category": "exotics", "price": 0.60, "confidence": 80.0, "taker_side": "yes"}
+    row = run(trader.execute_signal(sig, "whale", cfg, 1000.0))
+    assert row["limit_price_cents"] == 61 and row["target_contracts"] > 3
+    got = run(trader.poll_open_orders(cfg))[0]
+    assert (got["status"], got["filled_contracts"], got["avg_fill_price_cents"]) == ("partial", 3, 60.4)
+    with db.get_db() as conn:
+        held = db.current_total_exposure_usd(conn, "paper")
+        conn.execute("UPDATE bot_positions SET created_at=datetime('now','-100 seconds')")
+    run(trader.poll_open_orders(cfg))
+    order = run(paper_exchange.get_order(row["kalshi_order_id"]))["order"]
+    assert order["status"] == "canceled" and order["fill_count_fp"] == "3.00"
+    run(trader.poll_open_orders(cfg))
+    with db.get_db() as conn:
+        now = dict(conn.execute("SELECT * FROM bot_positions").fetchone())
+        assert (now["filled_contracts"], now["target_contracts"], now["resolved"]) == (3, 3, 0)
+        freed = db.current_total_exposure_usd(conn, "paper")
+    assert freed == pytest.approx(3 * .61) and freed < held      # held contracts count at the limit
+
+
 def test_the_terminal_ticket_and_phone_orders_trade_paper(paper_db, no_signing, public_book, monkeypatch):
     async def _none(*_a, **_k):
         return None

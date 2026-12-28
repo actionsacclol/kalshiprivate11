@@ -4,6 +4,18 @@ import { EditorState } from '@codemirror/state';
 import { indentWithTab } from '@codemirror/commands';
 import { basicSetup } from 'codemirror';
 import { python } from '@codemirror/lang-python';
+import { HighlightStyle, syntaxHighlighting } from '@codemirror/language';
+import { tags as t } from '@lezer/highlight';
+
+// basicSetup's own colours are for a white page: dark blue keywords and dark
+// red strings, close to unreadable on this background.
+const kryptHighlight = HighlightStyle.define([
+  { tag: t.comment, color: '#7C818A' },
+  { tag: [t.keyword, t.operatorKeyword, t.controlKeyword, t.definitionKeyword], color: '#C084FC' },
+  { tag: [t.string, t.special(t.string)], color: '#C3A56B' },
+  { tag: [t.number, t.bool, t.null], color: '#7FC8B0' },
+  { tag: [t.function(t.definition(t.variableName)), t.className], color: '#FFFFFF' },
+]);
 
 // Krypt-toned CodeMirror theme: fully self-contained (CSP forbids CDN/fonts),
 // matched to the tailwind krypt-* palette used everywhere else.
@@ -17,9 +29,9 @@ const kryptTheme = EditorView.theme(
     },
     '.cm-content': {
       fontFamily: "'JetBrains Mono', ui-monospace, monospace",
-      caretColor: '#a78bfa',
+      caretColor: '#A855F7',
     },
-    '.cm-cursor, .cm-dropCursor': { borderLeftColor: '#a78bfa' },
+    '.cm-cursor, .cm-dropCursor': { borderLeftColor: '#A855F7' },
     '&.cm-focused': { outline: 'none' },
     '.cm-gutters': {
       backgroundColor: 'transparent',
@@ -29,9 +41,9 @@ const kryptTheme = EditorView.theme(
     '.cm-activeLine': { backgroundColor: 'rgba(255,255,255,0.03)' },
     '.cm-activeLineGutter': { backgroundColor: 'rgba(255,255,255,0.04)' },
     '.cm-selectionBackground, &.cm-focused .cm-selectionBackground': {
-      backgroundColor: 'rgba(139,92,246,0.25) !important',
+      backgroundColor: 'rgba(168,85,247,0.25) !important',
     },
-    '.cm-matchingBracket': { backgroundColor: 'rgba(139,92,246,0.3)' },
+    '.cm-matchingBracket': { backgroundColor: 'rgba(168,85,247,0.3)' },
   },
   { dark: true },
 );
@@ -58,6 +70,7 @@ export function ScriptEditor({
           basicSetup,
           python(),
           kryptTheme,
+          syntaxHighlighting(kryptHighlight),
           keymap.of([indentWithTab]),
           EditorState.readOnly.of(readOnly),
           EditorView.updateListener.of((u) => {

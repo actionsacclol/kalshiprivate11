@@ -55,6 +55,8 @@ def rig(monkeypatch):
         for t in ("ai_forecasts", "paper_fills", "paper_state", "mcp_orders"):
             conn.execute(f"DELETE FROM {t}")
     mcp_server._hits.clear()
+    # Order book answers are kept for 2 s: never one test's into the next.
+    mcp_server._book_tops.clear()
     old_env = kalshi_auth.get_env()
     kalshi_auth.set_env("production")
     st = {"cfg": {"account_mode": "live", "mcp_enabled": True, "mcp_trade_mode": "live",
@@ -158,10 +160,11 @@ def test_concurrent_buys_cannot_exceed_the_position_cap(rig):
 def test_concurrent_paper_buys_cannot_overdraw_paper_cash(rig, monkeypatch):
     import kalshi_api
 
-    async def _marks(tickers):
-        await asyncio.sleep(0.01)                # the loss stop reads marks
-        return {}
-    monkeypatch.setattr(kalshi_api, "fetch_markets_by_tickers", _marks)
+    async def _marks(ticker, **kw):
+        await asyncio.sleep(0.01)                # the loss stop reads marks (order books)
+        return None
+    monkeypatch.setattr(kalshi_api, "fetch_top_of_book", _marks)
+    mcp_server._book_tops.clear()
     rig["cfg"].update(mcp_trade_mode="paper", mcp_daily_spend_usd=1000.0,
                       paper_bankroll_usd=10.0)
     import paper_book

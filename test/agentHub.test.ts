@@ -1,7 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import type { AccountSnapshot, BotPosition, SignalRow, TurbineStrategy } from '@shared/types';
-import { Council, OVERRULE_RATE, PERSUADABLE, readTheRoom, type CouncilHost } from '../src/hub/council/debate';
-import { MEMBER_IDS, PERSONAS, line, type Features, type MemberId } from '../src/hub/council/roster';
+import type { AccountSnapshot, BotPosition, TurbineStrategy } from '@shared/types';
 import { balanceOf, hudNumbers } from '../src/hub/data';
 import { hasEdge, savedBacktests, shortStrategy } from '../src/hub/library';
 import {
@@ -19,8 +17,6 @@ import { cacheMeasureText, subject } from '../src/hub/text';
  *     session step), shows the real amount, never for what was already
  *     settled when the page opened, never for a dry run, at most once a
  *     minute;
- *   - the council's "read the room" swing is theatre, and the WHO CALLED IT?
- *     scoreboard scores each persona's own rule, never the swung vote;
  *   - the HUD and the page render a number nobody produced as absent, not 0;
  *   - the session pots count each settlement once, this session only.
  */
@@ -121,85 +117,6 @@ describe('PAYDAY: real events only', () => {
     expect(t.check([settle(a, 50), b], account(), label, 1_000)).not.toBeNull();
     expect(t.check([settle(a, 50), settle(b, 70)], account(), label, 2_000)).toBeNull();
     expect(t.check([settle(a, 50), settle(b, 70)], account(), label, 2_000 + PAYDAY_COOLDOWN_MS)).toBeNull();
-  });
-});
-
-describe('The Council', () => {
-  const allNo = Object.fromEntries(MEMBER_IDS.map((id) => [id, false])) as Record<MemberId, boolean>;
-
-  it('reads the room toward the real decision, leaving Greed and Panic alone', () => {
-    const v = readTheRoom(allNo, true);
-    const yes = MEMBER_IDS.filter((id) => v[id]).length;
-    expect(yes).toBeGreaterThan(MEMBER_IDS.length - yes);
-    expect(v.greed).toBe(false);
-    expect(v.panic).toBe(false);
-    for (const id of MEMBER_IDS) if (v[id]) expect(PERSUADABLE).toContain(id);
-    // a copy, never the rule votes themselves
-    expect(allNo.quant).toBe(false);
-  });
-
-  it('leaves a room that already agrees untouched', () => {
-    expect(readTheRoom(allNo, false)).toEqual(allNo);
-  });
-
-  it('keeps the overrule a rare beat', () => {
-    expect(OVERRULE_RATE).toBeGreaterThan(0);
-    expect(OVERRULE_RATE).toBeLessThan(0.25);
-  });
-
-  it('never quotes a number the signal did not carry', () => {
-    const f: Features = {
-      subj: 'Lakers', title: 'Will the Lakers win?', dir: 'YES', price: null, edge: null, conf: null,
-      whale: false, whaleUsd: null, cat: '', open: null, cap: null,
-    };
-    for (const id of [...MEMBER_IDS, 'chair'] as const) {
-      const p = PERSONAS[id];
-      for (const l of [...p.pro(f), ...p.con(f)]) {
-        if (l) expect(l).not.toMatch(/null|undefined|NaN/);
-      }
-    }
-    // edge is gross points: no line may call it "after fees" or derive an EV
-    const g = { ...f, edge: 12, conf: 70, price: 40 };
-    const said = [...PERSONAS.quant.pro(g), ...PERSONAS.quant.con(g)].join(' | ');
-    expect(said).not.toMatch(/after fees|EV/);
-    expect(line([null, false, ''], 'fallback')).toBe('fallback');
-  });
-
-  it('scores WHO CALLED IT? on the rule votes, not the room-read ones', () => {
-    vi.spyOn(Math, 'random').mockReturnValue(0.5); // > OVERRULE_RATE: the room is read
-    const member = () => ({ pose: 'idle', talking: 0, set(p: string) { this.pose = p; }, climbTable() {} });
-    let view: { lines: { name: string; value: string }[] } | null = null;
-    const host = {
-      members: Object.fromEntries(MEMBER_IDS.map((id) => [id, member()])),
-      bunker: {
-        holoPulse: 0, holoColor: { set() {} }, tableShake: { v: 0 },
-        feed() {}, setVote() {}, setMood() {}, bangGavel() {},
-        setScore(v: typeof view) { view = v; },
-      },
-      say: () => true, log() {}, speaking() {}, coins() {},
-    } as unknown as CouncilHost;
-    const c = new Council(host);
-    // price 50, edge 0, conf 50, not a whale: Greed and Risk vote yes, the
-    // rest no. The bot traded it, so the room swings Quant and FOMO to yes.
-    const sig: SignalRow = {
-      id: 77, source: 'momentum', ticker: 'KXNBA-LAL', eventTicker: 'KXNBA', title: 'Will the Lakers win?',
-      category: 'Sports', direction: 'yes', priceCents: 50, confidence: 50, edgePts: 0,
-      createdAt: '2026-10-06T10:00:00Z', resolved: false, outcomeCorrect: null, pnlEstimate: null, traded: true,
-    };
-    const p = pos({ signalId: 77, confidence: 50, edgePts: 0 });
-    c.ingest({ signals: [sig], positions: [p], account: null, scannerStats: null });
-    c.update(1.5); // the debate opens
-    expect(c.debate?.votes.quant).toBe(true);
-    c.ingest({ signals: [sig], positions: [settle(p, 4)], account: null, scannerStats: null });
-    c.update(0.6);
-    const row = (id: MemberId) => c.scoreRows().find((r) => r.id === id)!;
-    expect(row('greed')).toMatchObject({ right: 1, n: 1 });
-    expect(row('risk')).toMatchObject({ right: 1, n: 1 });
-    // Quant's own rule said no (edge 0 < 10), so a win is a miss for Quant
-    expect(row('quant')).toMatchObject({ right: 0, n: 1 });
-    // and the screen shows exactly those records
-    expect(view!.lines.find((l) => l.name === 'GREED')!.value).toBe('100%');
-    expect(view!.lines.find((l) => l.name === 'THE QUANT')!.value).toBe('0%');
   });
 });
 

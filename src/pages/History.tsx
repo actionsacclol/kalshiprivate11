@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import { say } from '../utils/words';
 import { Bar, BarChart, Cell, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { History as HistoryIcon, Play, Receipt, Square, Trash2, Trophy } from 'lucide-react';
 import type { BookEnv, BotRun, Crypto15mPosition } from '@shared/types';
@@ -7,7 +8,7 @@ import { useToast } from '../state/ToastProvider';
 import { Card, ConfirmDialog, Empty, Page, ShareableStat, StatCard } from '../components/common';
 import { GlassSegmented } from '../components/glass/GlassSegmented';
 import { TickerLink } from '../components/KalshiTicker';
-import { cls, fmtPct, fmtUsd, fmtDateTime } from '../utils/format';
+import { cls, fmtPct, fmtShare, fmtUsd, fmtDateTime } from '../utils/format';
 import { resetSummaryWords } from '../utils/resetSummary';
 import { BOOK_LABEL, bookEnvOf } from '../utils/account';
 import { bragText } from '../utils/brag';
@@ -41,12 +42,14 @@ export function HistoryPage() {
   }, [tab, c15Paper]);
   const [showWipe, setShowWipe] = useState(false);
   const [wiping, setWiping] = useState(false);
+  const [copyFailed, setCopyFailed] = useState<string | null>(null);
 
-  const wipeHistory = async (): Promise<void> => {
+  const wipeHistory = async (withoutCopy = false): Promise<void> => {
     setShowWipe(false);
+    setCopyFailed(null);
     setWiping(true);
     try {
-      const r = await window.krypt.app.factoryReset();
+      const r = await window.krypt.app.factoryReset({ withoutCopy });
       if (r.ok) {
         const summary = (r.data as { deleted?: Record<string, number> })?.deleted || {};
         const n = Object.entries(summary)
@@ -54,6 +57,8 @@ export function HistoryPage() {
           .reduce((acc, [, v]) => acc + (Number(v) > 0 ? Number(v) : 0), 0);
         setRuns([]);
         toast.success(n > 0 ? `History cleared — ${resetSummaryWords(summary)} removed` : (r.message || 'History was already empty'));
+      } else if (r.data?.copyFailed) {
+        setCopyFailed(r.message || 'The copy could not be saved.');
       } else {
         toast.error(r.message || 'Wipe failed');
       }
@@ -107,7 +112,7 @@ export function HistoryPage() {
           onClick={() => setShowWipe(true)}
           disabled={wiping}
           className="inline-flex items-center gap-2 rounded-md border border-rose-500/40 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-300 transition-colors hover:bg-rose-500/20 disabled:opacity-50"
-          title="Delete all local trade history — settings, profiles, and API keys are kept"
+          title="Delete all local trade history — settings, strategies, and API keys are kept"
         >
           <Trash2 className="h-3.5 w-3.5" />
           {wiping ? 'Wiping…' : 'Wipe History'}
@@ -122,12 +127,12 @@ export function HistoryPage() {
           {
             value: 'runs',
             icon: <HistoryIcon className="h-3.5 w-3.5" />,
-            label: <>Run history<span className="ml-1.5 rounded-md bg-white/[0.08] px-1.5 py-0.5 font-mono text-[10px]">{runs.length}</span></>,
+            label: <>Run history<span className="ml-1.5 rounded-md bg-white/[0.08] px-1.5 py-0.5 font-mono text-xs">{runs.length}</span></>,
           },
           {
             value: 'trades',
             icon: <Receipt className="h-3.5 w-3.5" />,
-            label: <>Trade history<span className="ml-1.5 rounded-md bg-white/[0.08] px-1.5 py-0.5 font-mono text-[10px]">{resolved.length}</span></>,
+            label: <>Trade history<span className="ml-1.5 rounded-md bg-white/[0.08] px-1.5 py-0.5 font-mono text-xs">{resolved.length}</span></>,
           },
           { value: 'crypto15m', icon: <Receipt className="h-3.5 w-3.5" />, label: '15m trades' },
         ]}
@@ -146,7 +151,7 @@ export function HistoryPage() {
                 'rounded-md border px-2.5 py-1 transition-colors',
                 scope === s
                   ? s === 'production' ? 'border-krypt-loss/50 bg-krypt-loss/10 text-white'
-                    : 'border-krypt-purple/50 bg-krypt-purple/10 text-white'
+                    : 'border-krypt-accent/50 bg-krypt-accent/10 text-white'
                   : 'border-krypt-border text-krypt-muted hover:text-white',
               )}
             >
@@ -164,6 +169,15 @@ export function HistoryPage() {
       {tab === 'crypto15m' && <Crypto15mHistory rows={c15Rows} showPaper={c15Paper} onTogglePaper={setC15Paper} />}
 
       <ConfirmDialog
+        open={copyFailed !== null}
+        title="Wipe without a copy?"
+        danger
+        confirmLabel="Wipe without a copy"
+        onClose={() => setCopyFailed(null)}
+        onConfirm={() => void wipeHistory(true)}
+        body={<>{copyFailed}<br /><br />Without a copy there is no way back.</>}
+      />
+      <ConfirmDialog
         open={showWipe}
         title="Wipe trade history?"
         danger
@@ -175,7 +189,7 @@ export function HistoryPage() {
             Permanently deletes all locally stored <b>positions, run history,
             P&amp;L snapshots, daily stats, and signals</b> (Paper and Live alike).
             <br /><br />
-            Your <b>settings, profiles, and API keys are kept.</b> Any positions
+            Your <b>settings, strategies, and API keys are kept.</b> Any positions
             still live on Kalshi are re-imported on the next sync.
           </>
         }
@@ -197,7 +211,9 @@ function RunHistory({ runs, env, live }: { runs: BotRun[]; env?: string; live: b
       losses += r.tradesLost;
     }
     const wr = winRatePct(wins, losses);
-    const completed = runs.filter((r) => !r.isActive);
+    // A run that opened nothing is no win and no loss: three idle sessions
+    // read "0 green of 3 finished" and a red 0% run win rate.
+    const completed = runs.filter((r) => !r.isActive && r.tradesOpened > 0);
     const winningRuns = completed.filter((r) => r.pnlUsd > 0).length;
     return { pnl, trades, wins, losses, wr, completed, winningRuns };
   }, [runs]);
@@ -205,13 +221,18 @@ function RunHistory({ runs, env, live }: { runs: BotRun[]; env?: string; live: b
   // `runs` arrives newest-first; the chart reads left-to-right in time.
   const chronological = useMemo(() => [...runs].reverse(), [runs]);
 
+  // Best and worst need two runs that traded: with one, or with idle runs
+  // only, both cards showed the same run.
+  const traded = useMemo(() => runs.filter((r) => r.tradesOpened > 0), [runs]);
   const bestRun = useMemo(
-    () => runs.reduce((m, r) => (r.pnlUsd > (m?.pnlUsd ?? -Infinity) ? r : m), runs[0]),
-    [runs],
+    () => (traded.length < 2 ? undefined
+      : traded.reduce((m, r) => (r.pnlUsd > m.pnlUsd ? r : m), traded[0])),
+    [traded],
   );
   const worstRun = useMemo(
-    () => runs.reduce((m, r) => (r.pnlUsd < (m?.pnlUsd ?? Infinity) ? r : m), runs[0]),
-    [runs],
+    () => (traded.length < 2 ? undefined
+      : traded.reduce((m, r) => (r.pnlUsd < m.pnlUsd ? r : m), traded[0])),
+    [traded],
   );
 
   return (
@@ -220,7 +241,7 @@ function RunHistory({ runs, env, live }: { runs: BotRun[]; env?: string; live: b
         <ShareableStat
           label="P&L across all runs"
           value={fmtUsd(totals.pnl, { sign: true })}
-          accent={totals.pnl >= 0 ? 'good' : 'bad'}
+          accent={runs.length === 0 ? 'neutral' : totals.pnl >= 0 ? 'good' : 'bad'}
           hint={`${runs.length} run${runs.length === 1 ? '' : 's'} · ${env ?? 'all envs'}`}
           shareText={bragText(`Krypt Trader has run ${runs.length}× and netted ${fmtUsd(totals.pnl, { sign: true })} `
             + `(${totals.wins}W / ${totals.losses}L). `
@@ -229,24 +250,24 @@ function RunHistory({ runs, env, live }: { runs: BotRun[]; env?: string; live: b
         {totals.completed.length > 0 ? (
           <ShareableStat
             label="Run win rate"
-            value={fmtPct((totals.winningRuns / totals.completed.length) * 100)}
-            hint={`${totals.winningRuns} green of ${totals.completed.length} finished`}
+            value={fmtShare((totals.winningRuns / totals.completed.length) * 100)}
+            hint={`${totals.winningRuns} green of ${totals.completed.length} finished runs that traded`}
             accent={totals.winningRuns >= totals.completed.length / 2 ? 'good' : 'warn'}
-            shareText={bragText(`${totals.winningRuns} out of ${totals.completed.length} Krypt Trader sessions ended green. `
+            shareText={bragText(`${totals.winningRuns} out of ${totals.completed.length} Krypt Trader sessions that traded ended green. `
               + `Free Kalshi auto-trader by @YuhgoSlavia · krypt.cc/tools/trader`, live)}
           />
         ) : (
-          <StatCard label="Run win rate" value="—" hint="No finished runs yet." />
+          <StatCard label="Run win rate" value="—" hint="No finished run has traded yet." />
         )}
         <StatCard
           label="Trades opened (total)"
           value={`${totals.trades}`}
-          hint={`${totals.wins}W · ${totals.losses}L · ${totals.wr === null ? 'no settled trades' : `${fmtPct(totals.wr)} hit rate`}`}
+          hint={`${totals.wins}W · ${totals.losses}L · ${totals.wr === null ? 'no settled trades' : `${fmtShare(totals.wr)} hit rate`}`}
         />
         <StatCard
           label="Avg run P&L"
-          value={fmtUsd(runs.length ? totals.pnl / runs.length : 0, { sign: true })}
-          accent={(runs.length ? totals.pnl / runs.length : 0) >= 0 ? 'good' : 'bad'}
+          value={runs.length ? fmtUsd(totals.pnl / runs.length, { sign: true }) : '—'}
+          accent={runs.length === 0 ? 'neutral' : totals.pnl >= 0 ? 'good' : 'bad'}
           hint={runs.length ? `${runs.length} runs averaged` : 'no completed runs yet'}
         />
       </div>
@@ -271,15 +292,15 @@ function RunHistory({ runs, env, live }: { runs: BotRun[]; env?: string; live: b
                   pnl: r.pnlUsd,
                   ...r,
                 }))}>
-                  <XAxis dataKey="label" tick={{ fill: '#71717A', fontSize: 10 }} axisLine={false} tickLine={false} />
-                  <YAxis tickFormatter={(v) => `$${v}`} tick={{ fill: '#71717A', fontSize: 11 }} axisLine={false} tickLine={false} width={40} />
+                  <XAxis dataKey="label" tick={{ fill: '#7C818A', fontSize: 10 }} axisLine={false} tickLine={false} />
+                  <YAxis tickFormatter={(v) => `$${v}`} tick={{ fill: '#7C818A', fontSize: 11 }} axisLine={false} tickLine={false} width={40} />
                   <Tooltip
-                    labelStyle={{ color: '#A1A1AA' }} itemStyle={{ color: '#FFFFFF' }} contentStyle={{ background: '#171722', border: '1px solid rgba(255,255,255,0.1)', borderRadius: 8 }}
+                    labelStyle={{ color: '#A0A4AB' }} itemStyle={{ color: '#FFFFFF' }} contentStyle={{ background: '#1A1C20', border: '1px solid rgba(255,255,255,0.1)', borderRadius: 8 }}
                     formatter={(v: number) => [fmtUsd(v, { sign: true }), 'P&L']}
                   />
                   <Bar dataKey="pnl">
                     {chronological.map((r) => (
-                      <Cell key={r.id} fill={r.pnlUsd >= 0 ? '#22C55E' : '#EF4444'} />
+                      <Cell key={r.id} fill={r.pnlUsd >= 0 ? '#2EBD85' : '#F6465D'} />
                     ))}
                   </Bar>
                 </BarChart>
@@ -299,7 +320,7 @@ function RunHistory({ runs, env, live }: { runs: BotRun[]; env?: string; live: b
         </Card>
       </div>
 
-      <div className="mt-6 overflow-hidden rounded-xl border border-krypt-border">
+      <div className="mt-6 overflow-hidden rounded-lg border border-krypt-border">
         <table className="krypt-table">
           <thead>
             <tr>
@@ -314,25 +335,25 @@ function RunHistory({ runs, env, live }: { runs: BotRun[]; env?: string; live: b
           </thead>
           <tbody>
             {runs.map((r) => (
-              <tr key={r.id} className={cls(r.isActive && 'bg-krypt-purple/5')}>
+              <tr key={r.id} className={cls(r.isActive && 'bg-krypt-accent/5')}>
                 <td className="text-xs text-krypt-muted">
                   <span className="inline-flex items-center gap-1.5">
                     {r.isActive
-                      ? <Play className="h-3 w-3 text-krypt-purple" />
+                      ? <Play className="h-3 w-3 text-krypt-accent" />
                       : <Square className="h-3 w-3 text-krypt-muted" />}
                     {fmtDateTime(r.startedAt)}
                   </span>
                 </td>
                 <td className="text-xs text-krypt-muted">
                   {r.isActive
-                    ? <span className="text-krypt-purple">running</span>
+                    ? <span className="text-krypt-accent">running</span>
                     : fmtDateTime(r.endedAt || '')}
                 </td>
                 <td>
                   <span className={cls(
-                    'rounded-md px-1.5 py-0.5 text-[10px] font-semibold uppercase',
+                    'rounded-md px-1.5 py-0.5 text-xs font-semibold capitalize',
                     r.kalshiEnv === 'production' ? 'bg-krypt-loss/15 text-krypt-loss'
-                      : r.kalshiEnv === 'paper' ? 'bg-krypt-purple/15 text-krypt-purple' : 'bg-krypt-surface2 text-krypt-muted',
+                      : r.kalshiEnv === 'paper' ? 'bg-krypt-accent/15 text-krypt-accent' : 'bg-krypt-surface2 text-krypt-muted',
                   )}>
                     {r.kalshiEnv === 'production' ? 'live' : r.kalshiEnv === 'paper' ? 'paper' : 'retired demo'}
                   </span>
@@ -378,7 +399,7 @@ function RunStandout({
   }
   return (
     <div className="rounded-lg border border-krypt-border bg-krypt-surface2 p-2">
-      <div className="text-[11px] uppercase tracking-wider text-krypt-muted">{label}</div>
+      <div className="text-xs first-letter:uppercase text-krypt-muted">{label}</div>
       <div className="mt-1 flex items-baseline justify-between">
         <span className="font-mono text-sm">{shortDate(run.startedAt)}</span>
         <span className={cls(
@@ -388,7 +409,7 @@ function RunStandout({
           {fmtUsd(run.pnlUsd, { sign: true })}
         </span>
       </div>
-      <div className="mt-0.5 text-[11px] text-krypt-dim">
+      <div className="mt-0.5 text-xs text-krypt-dim">
         {run.tradesOpened} trades · {run.tradesWon}W/{run.tradesLost}L
       </div>
     </div>
@@ -447,16 +468,16 @@ function TradeHistory({ resolved, account, live }: {
           hint={`${resolved.length} resolved trades`}
           shareText={bragText(`My Krypt Trader history: ${fmtUsd(totals.realized, { sign: true })} `
             + `realized over ${resolved.length} trades`
-            + (totals.wr !== null ? ` · ${fmtPct(totals.wr)} win rate` : '')
+            + (totals.wr !== null ? ` · ${fmtShare(totals.wr)} win rate` : '')
             + '. Free Kalshi auto-trader by @YuhgoSlavia · krypt.cc/tools/trader', live)}
         />
         {totals.wr !== null ? (
           <ShareableStat
             label="Win Rate"
-            value={fmtPct(totals.wr)}
+            value={fmtShare(totals.wr)}
             hint={`${totals.wins}W · ${totals.losses}L`}
             accent={totals.wr >= 50 ? 'good' : 'warn'}
-            shareText={bragText(`Krypt Trader hit rate: ${fmtPct(totals.wr)} `
+            shareText={bragText(`Krypt Trader hit rate: ${fmtShare(totals.wr)} `
               + `(${totals.wins}W / ${totals.losses}L). `
               + `Free Kalshi auto-trader by @YuhgoSlavia · krypt.cc/tools/trader`, live)}
           />
@@ -492,15 +513,15 @@ function TradeHistory({ resolved, account, live }: {
             <div className="h-56">
               <ResponsiveContainer>
                 <BarChart data={byDay}>
-                  <XAxis dataKey="day" tick={{ fill: '#71717A', fontSize: 10 }} axisLine={false} tickLine={false} />
-                  <YAxis tickFormatter={(v) => `$${v}`} tick={{ fill: '#71717A', fontSize: 11 }} axisLine={false} tickLine={false} width={40} />
+                  <XAxis dataKey="day" tick={{ fill: '#7C818A', fontSize: 10 }} axisLine={false} tickLine={false} />
+                  <YAxis tickFormatter={(v) => `$${v}`} tick={{ fill: '#7C818A', fontSize: 11 }} axisLine={false} tickLine={false} width={40} />
                   <Tooltip
-                    labelStyle={{ color: '#A1A1AA' }} itemStyle={{ color: '#FFFFFF' }} contentStyle={{ background: '#171722', border: '1px solid rgba(255,255,255,0.1)', borderRadius: 8 }}
+                    labelStyle={{ color: '#A0A4AB' }} itemStyle={{ color: '#FFFFFF' }} contentStyle={{ background: '#1A1C20', border: '1px solid rgba(255,255,255,0.1)', borderRadius: 8 }}
                     formatter={(v: number) => [fmtUsd(v, { sign: true }), 'P&L']}
                   />
                   <Bar dataKey="pnl">
                     {byDay.map((d) => (
-                      <Cell key={d.day} fill={d.pnl >= 0 ? '#22C55E' : '#EF4444'} />
+                      <Cell key={d.day} fill={d.pnl >= 0 ? '#2EBD85' : '#F6465D'} />
                     ))}
                   </Bar>
                 </BarChart>
@@ -519,7 +540,7 @@ function TradeHistory({ resolved, account, live }: {
             <Standout label="Worst day" day={worstDay} accent="bad" />
           </div>
           <div className="mt-4 border-t border-krypt-border pt-3">
-            <div className="text-[11px] uppercase tracking-wider text-krypt-muted">By book</div>
+            <div className="text-xs first-letter:uppercase text-krypt-muted">By book</div>
             <div className="mt-2 grid grid-cols-2 gap-2 text-xs">
               <EnvStat env="PAPER" v={account?.byEnv?.paper} />
               <EnvStat env="LIVE" v={account?.byEnv?.production} />
@@ -528,7 +549,7 @@ function TradeHistory({ resolved, account, live }: {
         </Card>
       </div>
 
-      <div className="mt-6 overflow-hidden rounded-xl border border-krypt-border">
+      <div className="mt-6 overflow-hidden rounded-lg border border-krypt-border">
         <table className="krypt-table">
           <thead>
             <tr>
@@ -548,19 +569,19 @@ function TradeHistory({ resolved, account, live }: {
                 <td className="text-xs text-krypt-muted">{fmtDateTime(p.resolvedAt || p.lastUpdated)}</td>
                 <td>
                   <span className={cls(
-                    'inline-flex rounded-md px-1.5 py-0.5 text-[10px] uppercase',
+                    'inline-flex rounded-md px-1.5 py-0.5 text-xs capitalize',
                     p.signalSource === 'whale'
-                      ? 'bg-krypt-purple/15 text-krypt-purple'
-                      : 'bg-krypt-pink/15 text-krypt-pink',
+                      ? 'bg-krypt-accent/15 text-krypt-accent'
+                      : 'bg-krypt-accent/15 text-krypt-accent',
                   )}>
-                    {p.signalSource}
+                    {say(p.signalSource)}
                   </span>
                 </td>
                 <td><TickerLink ticker={p.ticker} eventTicker={p.eventTicker} env={p.kalshiEnv} /></td>
                 <td className="max-w-[260px] truncate text-xs text-krypt-muted">{p.title}</td>
                 <td>
                   <span className={cls(
-                    'rounded-md px-1.5 py-0.5 text-[10px] font-semibold uppercase',
+                    'rounded-md px-1.5 py-0.5 text-xs font-semibold capitalize',
                     p.direction === 'yes' ? 'bg-krypt-win/10 text-krypt-win' : 'bg-krypt-loss/10 text-krypt-loss',
                   )}>
                     {p.direction}
@@ -608,7 +629,7 @@ function Standout({
   }
   return (
     <div className="rounded-lg border border-krypt-border bg-krypt-surface2 p-2">
-      <div className="text-[11px] uppercase tracking-wider text-krypt-muted">{label}</div>
+      <div className="text-xs first-letter:uppercase text-krypt-muted">{label}</div>
       <div className="mt-1 flex items-baseline justify-between">
         <span className="font-mono text-sm">{day.day}</span>
         <span className={cls(
@@ -618,7 +639,7 @@ function Standout({
           {fmtUsd(day.pnl, { sign: true })}
         </span>
       </div>
-      <div className="mt-0.5 text-[11px] text-krypt-dim">
+      <div className="mt-0.5 text-xs text-krypt-dim">
         {day.trades} trades · {day.wins}W/{day.losses}L
       </div>
     </div>
@@ -630,14 +651,14 @@ function EnvStat({ env, v }: { env: string; v?: { wins: number; losses: number; 
   const wr = winRatePct(v?.wins, v?.losses);
   return (
     <div className="rounded-lg border border-krypt-border bg-krypt-surface2 p-2">
-      <div className="text-[10px] uppercase tracking-wider text-krypt-dim">{env}</div>
+      <div className="text-xs first-letter:uppercase text-krypt-dim">{say(env)}</div>
       <div className={cls(
         'font-mono text-sm',
         (v?.realizedPnl ?? 0) >= 0 ? 'text-krypt-win' : 'text-krypt-loss',
       )}>
         {fmtUsd(v?.realizedPnl ?? 0, { sign: true })}
       </div>
-      <div className="text-[11px] text-krypt-muted">
+      <div className="text-xs text-krypt-muted">
         {v?.wins ?? 0}W / {v?.losses ?? 0}L · {wr === null ? '—' : `${wr.toFixed(1)}%`}
       </div>
     </div>
@@ -665,7 +686,7 @@ function Crypto15mHistory({ rows, showPaper, onTogglePaper }: {
     <button
       onClick={() => onTogglePaper(!showPaper)}
       className={cls(
-        'ml-auto rounded-md border px-2 py-1 text-[11px] font-medium transition-colors',
+        'ml-auto rounded-md border px-2 py-1 text-xs font-medium transition-colors',
         showPaper ? 'border-krypt-warn/50 bg-krypt-warn/10 text-krypt-warn' : 'border-krypt-border text-krypt-muted hover:text-white',
       )}
     >
@@ -710,20 +731,20 @@ function Crypto15mHistory({ rows, showPaper, onTogglePaper }: {
           </thead>
           <tbody>
             {rows.map((r) => (
-              <tr key={r.id} className="border-t border-krypt-border/50">
+              <tr key={r.id} className="border-t border-krypt-border">
                 <td className="py-1.5 pr-3 text-krypt-dim">{fmtDateTime(r.resolvedAt ?? r.createdAt)}</td>
                 <td className="py-1.5 pr-3 font-mono text-white">{r.asset}</td>
                 <td className="py-1.5 pr-3 text-krypt-dim">{r.side}</td>
                 {showRunner && (
                   <td className="py-1.5 pr-3">
                     <span className="text-krypt-dim">{r.runnerId ? (runnerNames[r.runnerId] ?? r.runnerId) : 'default'}</span>
-                    {r.dryRun && <span className="ml-1 rounded bg-krypt-warn/10 px-1 py-0.5 text-[9px] uppercase text-krypt-warn">paper</span>}
+                    {r.dryRun && <span className="ml-1 rounded bg-krypt-warn/10 px-1 py-0.5 text-xs capitalize text-krypt-warn">paper</span>}
                   </td>
                 )}
-                <td className="py-1.5 pr-3 text-krypt-dim">{r.strategy || 'directional'}</td>
+                <td className="py-1.5 pr-3 text-krypt-dim">{say(r.strategy || 'directional')}</td>
                 <td className="py-1.5 pr-3 font-mono text-krypt-dim">{r.filledContracts}</td>
                 <td className="py-1.5 pr-3 font-mono text-krypt-dim">{r.avgEntryCents != null ? `${Math.round(r.avgEntryCents)}¢` : '—'}</td>
-                <td className="py-1.5 pr-3 text-krypt-dim">{r.exitReason || r.status}</td>
+                <td className="py-1.5 pr-3 text-krypt-dim">{say(r.exitReason || r.status)}</td>
                 {/* An open trade has no P&L yet: a dash, not "+$0.00". */}
                 <td className={cls('py-1.5 font-mono',
                   r.pnlUsd == null ? 'text-krypt-dim' : r.pnlUsd >= 0 ? 'text-krypt-win' : 'text-krypt-loss')}>

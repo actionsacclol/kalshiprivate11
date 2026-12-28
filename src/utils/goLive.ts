@@ -102,7 +102,8 @@ export interface AgentRecord {
   headline: string;
   /** Further weaknesses, each its own plain sentence. */
   notes: string[];
-  /** The record is weak or missing: going live needs its own tick-box. */
+  /** Going live needs its own tick-box. Always true: a record of past
+   *  markets, however good, is not a promise about the next ones. */
   needsAck: boolean;
 }
 
@@ -112,11 +113,14 @@ const usd = (v: number): string => `$${Math.abs(v).toFixed(2)}`;
  * The agent record from the scoreboard and the paper book.
  *
  * Thresholds are the scoreboard's own (forecast_ledger.py): fewer than
- * `minScored` (30) settled, two-sided markets is "too few"; a Brier difference
- * inside two standard errors is "no measurable edge". Only a difference
- * beyond two standard errors in the agent's favour counts as beating the
- * market — and even then a losing paper book is reported and must be
- * acknowledged. It reads the AGENT row (`source: 'mcp'`), not the overall
+ * `minScored` (30) settled events with a tight quote is "too few"; the
+ * market counts as better from two standard errors. The agent counts as
+ * AHEAD only from three standard errors over `minScoredAhead` (100) events,
+ * and even then it is "ahead so far, could still be luck" and must be
+ * acknowledged. That verdict is recomputed after every settlement, for every
+ * agent: at two standard errors and 30 markets, one of twelve agents with
+ * exactly the market's skill was shown as beating it 82% of the time, in
+ * green, with no tick-box. It reads the AGENT row (`source: 'mcp'`), not the overall
  * one: the Analyse button's forecasts are the user's clicks, not the agent's
  * record, and must not vouch for it.
  */
@@ -137,6 +141,8 @@ export function agentRecord(board: ForecastScoreboard | null, paper: PaperBook |
     };
   }
   const row = board.bySource.find((r) => r.source === 'mcp') ?? null;
+  const wide = wideNote(row);
+  if (wide) notes.push(wide);
   // byForecaster is capped (24 forecasters), so with more than that this is a
   // floor — still a number someone counted, never an invented one.
   const forecasts = board.byForecaster
@@ -169,7 +175,9 @@ export function agentRecord(board: ForecastScoreboard | null, paper: PaperBook |
       headline: `So far it does NOT beat the market price: the market was more accurate (n=${settled}).`,
     };
   }
-  if (v === 'indistinguishable') {
+  // "Ahead" claimed on fewer events than the scoreboard itself asks for (an
+  // older backend said it from 30) is downgraded the same way.
+  if (v === 'indistinguishable' || settled < aheadNeeds(board)) {
     return {
       ...rest, verdict: 'no-edge', tone: 'warn', needsAck: true,
       headline: `So far it does NOT beat the market price: no measurable difference (n=${settled}).`,
@@ -177,8 +185,8 @@ export function agentRecord(board: ForecastScoreboard | null, paper: PaperBook |
   }
   const losing = paperPnlUsd !== null && paperPnlUsd < 0;
   return {
-    ...rest, verdict: 'beats', tone: losing ? 'warn' : 'good', needsAck: losing || paper === null || paperPnlUsd === null,
-    headline: `So far it beats the market (n=${settled}). Past markets, not a promise.`,
+    ...rest, verdict: 'beats', tone: losing ? 'warn' : 'good', needsAck: true,
+    headline: `Ahead of the market so far (n=${settled}). It could still be luck.`,
   };
 }
 
@@ -209,6 +217,8 @@ export function agentRecordFor(
     };
   }
   const row = board.byAgent.find((r) => r.agentId === agentId) ?? null;
+  const wide = wideNote(row);
+  if (wide) notes.push(wide);
   const forecasts = row?.total ?? 0;
   const settled = row?.nPaired ?? 0;
   const skill = row?.skill ?? null;
@@ -222,14 +232,29 @@ export function agentRecordFor(
   if (row.verdict === 'market-better') {
     return { ...rest, verdict: 'worse', tone: 'bad', needsAck: true, headline: `The market beat it (n=${settled}).` };
   }
-  if (row.verdict === 'indistinguishable') {
+  if (row.verdict === 'indistinguishable' || settled < aheadNeeds(board)) {
     return { ...rest, verdict: 'no-edge', tone: 'warn', needsAck: true, headline: `No measurable edge (n=${settled}).` };
   }
   const losing = paperPnlUsd !== null && paperPnlUsd < 0;
   return {
-    ...rest, verdict: 'beats', tone: losing ? 'warn' : 'good', needsAck: losing,
-    headline: `Beat the market so far (n=${settled}). Not a promise.`,
+    ...rest, verdict: 'beats', tone: losing ? 'warn' : 'good', needsAck: true,
+    headline: `Ahead of the market so far (n=${settled}). It could still be luck.`,
   };
+}
+
+/** The scoreboard's own bar for "ahead", read loosely: the field is newer
+ *  than the shared type. */
+function aheadNeeds(board: ForecastScoreboard): number {
+  const n = (board as { minScoredAhead?: unknown }).minScoredAhead;
+  return typeof n === 'number' && Number.isFinite(n) ? n : 100;
+}
+
+/** How many forecasts the head-to-head left out because the market's quote
+ *  was too wide for its middle to be a price. Said, never hidden. */
+function wideNote(row: unknown): string | null {
+  const n = (row as { nWideSpread?: unknown } | null)?.nWideSpread;
+  if (typeof n !== 'number' || !(n > 0)) return null;
+  return `Forecasts not compared with the market, because its bid and ask were too far apart to count as a price: ${n}.`;
 }
 
 function paperPnl(paper: PaperBook | null): number | null {
@@ -475,6 +500,17 @@ export function goLivePatch(config: Cfg, draft: GoLiveDraft): Partial<TraderConf
   patch.mcpLiveApproval = !(draft.approval === false && draft.approvalOffAck);
   patch.mcpAgents = agentsOf(config).map((a) => ({ ...a, mode: live.has(a.id) ? 'live' : 'paper' }));
   return patch;
+}
+
+/** What the checklist opens with when the user changes a live setup: what is in
+ *  force NOW. Approvals off stays off, and says so in its step: it had its own
+ *  red confirm when it was switched off, and flipping it back unseen would be a
+ *  change nobody chose. */
+export function liveDraft(c: Cfg): GoLiveDraft {
+  const asks = c?.mcpLiveApproval !== false;
+  return {
+    caps: currentCaps(c), approval: asks, approvalOffAck: !asks, liveAgentIds: defaultLiveSelection(c),
+  };
 }
 
 /** Names of the agents that go live with this draft, for the summary. */

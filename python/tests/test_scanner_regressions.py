@@ -119,6 +119,10 @@ def test_momentum_baseline_is_previous_scan_not_two_back(fresh_db, monkeypatch):
         db.save_snapshot(conn, "KXMOM-A", _market_row(0.40))  # previous scan
         db.upsert_market(conn, _market_row(0.45))             # current price
 
+    async def _now(tickers):
+        return {t: {"yes_bid_dollars": "0.5000", "yes_ask_dollars": "0.5300"} for t in tickers}
+    monkeypatch.setattr(kalshi_api, "fetch_markets_map", _now)
+
     # 0.45 vs the PREVIOUS scan (0.40) is a 5c drift — below the 8c threshold,
     # so no alert. The old read-rn=2-before-save baseline compared against
     # 0.36 (TWO scans back, a 9c doubled-window move) and fired.
@@ -134,6 +138,55 @@ def test_momentum_baseline_is_previous_scan_not_two_back(fresh_db, monkeypatch):
     assert alerts[0]["signal_type"] == "price_move"
     assert alerts[0]["direction"] == "yes"
     assert alerts[0]["price_change"] == pytest.approx(10.0, abs=0.01)
+    # Scored at the price the market has now, not the saved list's 0.55, and
+    # that price is kept for the backtest.
+    assert (alerts[0]["price"], alerts[0]["yes_ask"]) == (0.50, 0.53)
+
+
+def test_a_momentum_hit_nobody_can_price_waits_for_the_next_scan(fresh_db, monkeypatch):
+    monkeypatch.setattr(kalshi_ws, "recent_trades", lambda limit=1000: [])
+    with db.get_db() as conn:
+        db.save_snapshot(conn, "KXMOM-A", _market_row(0.40))
+        db.upsert_market(conn, _market_row(0.55))
+
+    async def _down(_tickers):
+        return {}
+    monkeypatch.setattr(kalshi_api, "fetch_markets_map", _down)
+    assert run_async(scanner.scan_momentum(MOM_CFG)) == (0, [])
+
+
+# ───────── Paper's full public tape ─────────────────────────────────────────
+
+
+def test_full_tape_reads_back_to_the_last_scan(fresh_db, monkeypatch):
+    import time
+    import kalshi_auth
+    monkeypatch.setattr(kalshi_auth, "is_paper", lambda: True)
+    _stub_network(monkeypatch, [])
+    now = int(time.time() * 1000)
+    monkeypatch.setattr(scanner, "_seen_to", {"whale": now - 25_000})
+    monkeypatch.setattr(scanner, "_coverage", {})
+
+    def trade(i, sec, count):
+        return {**_tape_trade(f"t{i}", "no"), "count_fp": count, "created_time": now - sec * 1000}
+    pages = [([trade(1, 0, 1), trade(2, 9, 5000)], "a"),
+             ([trade(3, 10, 1), trade(4, 19, 5000)], "b"),
+             ([trade(5, 20, 5000), trade(6, 29, 1)], "c"),
+             ([trade(7, 30, 5000)], "")]
+    asked = []
+
+    async def _page(cursor=""):
+        asked.append(cursor)
+        return pages[len(asked) - 1]
+    monkeypatch.setattr(kalshi_api, "fetch_trades_page", _page)
+
+    n, _rows = run_async(scanner.scan_whales({**WHALE_CFG, "paper_full_tape": True}))
+    assert n == 3 and asked == ["", "a", "b"]          # stops where the last scan was
+    (seen, gap), = scanner._coverage.values()
+    assert seen == gap == pytest.approx(25.0)
+
+    monkeypatch.setattr(kalshi_auth, "is_paper", lambda: False)
+    assert not scanner.full_tape_on({"paper_full_tape": True})
 
 
 # ───────── unmapped Kalshi categories land in toggleable buckets ────────────

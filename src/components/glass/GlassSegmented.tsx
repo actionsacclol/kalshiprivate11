@@ -85,7 +85,7 @@ export function GlassSegmented<T extends string>({
             onClick={() => onChange(o.value)}
             className={cls(
               'relative z-[1] flex items-center gap-1.5 whitespace-nowrap rounded-[10px] font-medium transition-colors duration-200',
-              size === 'xs' ? 'px-2.5 py-1 text-[11px]' : 'px-3 py-1.5 text-xs',
+              size === 'xs' ? 'px-2.5 py-1 text-xs' : 'px-3 py-1.5 text-xs',
               on ? 'text-white' : 'text-krypt-muted hover:bg-white/[0.04] hover:text-white',
             )}
           >

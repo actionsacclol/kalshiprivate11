@@ -7,6 +7,7 @@ import {
   GUIDE_VIDEO_URL, KALSHI_API_KEYS_URL, openKalshiReferral,
 } from '../utils/links';
 import { followYuhgo, X_PROFILE } from '../utils/share';
+import { AboutSections } from './About';
 
 export function GuidePage() {
   const open = (url: string) => () => void window.krypt.app.openExternal(url);
@@ -16,9 +17,9 @@ export function GuidePage() {
       title="Guide"
       subtitle="How Krypt Trader works, what each setting does, and the trading edge it tries to capture."
     >
-      <Card className="mb-6 border-krypt-win/30 bg-gradient-to-br from-krypt-win/10 via-transparent to-transparent">
+      <Card className="mb-6 border-krypt-win/30 bg-krypt-win/5">
         <div className="flex flex-col items-start gap-4 md:flex-row md:items-center">
-          <div className="grid h-14 w-14 shrink-0 place-items-center rounded-2xl bg-krypt-win/20">
+          <div className="grid h-14 w-14 shrink-0 place-items-center rounded-lg bg-krypt-win/20">
             <PlayCircle className="h-7 w-7 text-krypt-win" />
           </div>
           <div className="flex-1">
@@ -34,9 +35,9 @@ export function GuidePage() {
         </div>
       </Card>
 
-      <Card className="mb-6 border-krypt-purple/30 bg-gradient-to-br from-krypt-purple/15 via-krypt-glow/20 to-transparent">
+      <Card className="mb-6 border-krypt-accent/30 bg-krypt-accent/5">
         <div className="flex flex-col items-start gap-4 md:flex-row md:items-center">
-          <div className="grid h-14 w-14 shrink-0 place-items-center rounded-2xl bg-krypt-glow shadow-krypt-strong">
+          <div className="grid h-14 w-14 shrink-0 place-items-center rounded-lg bg-krypt-accent">
             <Gift className="h-6 w-6 text-white" />
           </div>
           <div className="flex-1">
@@ -69,24 +70,24 @@ export function GuidePage() {
       <Section title="Paper vs Live — the one switch that matters">
         <Card>
           <div className="grid gap-4 md:grid-cols-2" data-testid="guide-paper-live">
-            <div className="rounded-xl border border-krypt-purple/30 bg-krypt-purple/[0.05] p-4">
-              <div className="flex items-center gap-2 text-sm font-semibold text-krypt-purple">
+            <div className="rounded-lg border border-krypt-accent/30 bg-krypt-accent/[0.05] p-4">
+              <div className="flex items-center gap-2 text-sm font-semibold text-krypt-accent">
                 <FlaskConical className="h-4 w-4" /> Paper (where everyone starts)
               </div>
               <ul className="mt-2 list-disc space-y-1 pl-5 text-xs leading-relaxed text-krypt-muted">
                 <li>Real Kalshi markets and real prices — with <span className="text-white">imaginary money</span>.</li>
                 <li>No Kalshi account or key needed. Nothing can send a real order.</li>
                 <li>Every part of the app works: the bot, your AI agents, the Terminal, scripts.</li>
-                <li>A purple <span className="text-white">PAPER</span> label next to the balance says you are here.</li>
+                <li>The switch at the top of the window is on <span className="text-white">Paper</span> while you are here.</li>
               </ul>
             </div>
-            <div className="rounded-xl border border-krypt-loss/30 bg-krypt-loss/[0.05] p-4">
+            <div className="rounded-lg border border-krypt-loss/30 bg-krypt-loss/[0.05] p-4">
               <div className="flex items-center gap-2 text-sm font-semibold text-krypt-loss">
                 <AlertTriangle className="h-4 w-4" /> Live (real money)
               </div>
               <ul className="mt-2 list-disc space-y-1 pl-5 text-xs leading-relaxed text-krypt-muted">
                 <li>Orders spend the money in <span className="text-white">your own Kalshi account</span>.</li>
-                <li>Needs a Kalshi API key, then Settings → Account → Go live, which checks everything first.</li>
+                <li>Needs a Kalshi API key. Press <span className="text-white">Live</span> at the top of the window; it checks everything first.</li>
                 <li>Each engine (the bot, agents, 15-minute crypto, scripts) still has its own on/off switch.</li>
                 <li>A red <span className="text-white">LIVE</span> label says you are here. Back to Paper is one click.</li>
               </ul>
@@ -103,18 +104,21 @@ export function GuidePage() {
         <Card>
           <div className="space-y-3 text-sm leading-relaxed text-krypt-muted" data-testid="guide-ai-agents">
             <p>
-              <Bot className="mr-1.5 inline h-4 w-4 text-krypt-purple" />
+              <Bot className="mr-1.5 inline h-4 w-4 text-krypt-accent" />
               An <span className="text-white">AI agent</span> is an AI (like Claude or ChatGPT) that can
               look at Kalshi markets for you, write down what it thinks will happen, and — if you let
               it — place trades. The app keeps it inside rules it cannot change.
             </p>
             <ol className="list-decimal space-y-2 pl-5 text-xs">
               <li>
-                <span className="text-white">Connect one.</span> On the AI Agents page, the easiest
-                choice is <span className="text-white">In-app Autopilot</span>: nothing to install, the
-                app runs the agent itself with an AI key you add (or a free model on your computer). If
-                you already use Claude Desktop, there is a one-click <span className="text-white">Add
-                to Claude Desktop</span> button; Claude Code, Cursor and Codex work too.
+                <span className="text-white">Connect one.</span> On AI Agents, find your AI app (Claude,
+                ChatGPT, Cursor and many more) and press <span className="text-white">Connect</span>. No AI
+                app? <span className="text-white">Autopilot</span> runs one in here, with an AI key you add
+                or a free model on your computer. Any other AI chat can read the guide you can copy there.
+              </li>
+              <li>
+                <span className="text-white">Give it a first job.</span> Restart that AI app, then press{' '}
+                <span className="text-white">Copy the message</span> and paste it into a new chat.
               </li>
               <li>
                 <span className="text-white">Paper first.</span> Agents start on paper — real prices,
@@ -145,11 +149,10 @@ export function GuidePage() {
         <Card>
           <div className="space-y-3 text-sm leading-relaxed text-krypt-muted">
             <p>
-              The <span className="text-white">Terminal</span> (the Manual
-              group in the sidebar) is for you: browse every Kalshi market,
+              The <span className="text-white">Terminal</span> is for you: browse every Kalshi market,
               read its resolution risk, and place orders by hand. The{' '}
-              <span className="text-white">Automation</span> group below it is
-              the bot. They share one Kalshi account but not one record —
+              <span className="text-white">Bot</span> section below it in the
+              sidebar trades by itself. They share one Kalshi account but not one record —
               hand-placed trades do not count toward the bot&apos;s win rate and
               cannot trip its daily stop-loss, so a bad afternoon of your own
               trading never silently halts the engine.
@@ -299,10 +302,10 @@ export function GuidePage() {
               title="Make your own strategy"
               body={
                 <>
-                  Nothing ships pre-made — no built-in strategy has a proven
-                  edge. Tune the gates, sizing and scanners in Settings and save
-                  them on <Sparkles className="inline h-3.5 w-3.5" /> Strategies,
-                  write one as code on Scripts, or let an AI agent with
+                  The main bot ships without ready-made strategies, because
+                  none has a proven edge. Tune the gates, sizing and scanners in Settings and save
+                  them under Bot, Saved setups. Or start from an example on
+                  <Sparkles className="inline h-3.5 w-3.5" /> Strategies, or let an AI agent with
                   &ldquo;Change strategy settings&rdquo; on tune them for you.
                 </>
               }
@@ -326,7 +329,7 @@ export function GuidePage() {
                 <>
                   Sign up to Kalshi (the referral link above gives $55 after your first deposit),
                   then on{' '}
-                  <button onClick={open(KALSHI_API_KEYS_URL)} className="text-krypt-purple hover:underline">
+                  <button onClick={open(KALSHI_API_KEYS_URL)} className="text-krypt-accent hover:underline">
                     kalshi.com
                   </button>{' '}
                   go to <span className="text-white">Account → API Keys → New Key</span>. Paste the
@@ -340,10 +343,10 @@ export function GuidePage() {
               title="Go live"
               body={
                 <>
-                  Settings → Account → <span className="text-white">Go live</span> verifies the key,
+                  Press <span className="text-white">Live</span> at the top of the window. It verifies the key,
                   lists every engine that will start spending real money, and asks you to confirm.
                   Each engine&apos;s own live switch still applies on top. Paper is one click away,
-                  and the Pause button at the top right is your kill-switch.
+                  and Stop all at the top right stops every engine at once (Pause stops the main bot only).
                 </>
               }
             />
@@ -354,7 +357,7 @@ export function GuidePage() {
       <Section title="Paper mode: real prices, imaginary money">
         <Card className="border-krypt-win/25 bg-krypt-win/[0.03]">
           <div className="mb-4 flex items-start gap-3">
-            <div className="grid h-10 w-10 shrink-0 place-items-center rounded-xl bg-krypt-win/15 text-krypt-win">
+            <div className="grid h-10 w-10 shrink-0 place-items-center rounded-lg bg-krypt-win/15 text-krypt-win">
               <FlaskConical className="h-5 w-5" />
             </div>
             <p className="text-sm text-krypt-muted">
@@ -389,15 +392,16 @@ export function GuidePage() {
           <FlowDiagram />
           <div className="mt-4 grid gap-3 text-xs text-krypt-muted md:grid-cols-3">
             <div>
-              <div className="text-[11px] uppercase tracking-wider text-white">
+              <div className="text-xs first-letter:uppercase text-white">
                 1. Scan
               </div>
-              Whale tracker hits Kalshi every {`~`}2 min looking for taker fills above
-              your dollar threshold. Momentum tracker scans markets every {`~`}90s for
+              Whale tracker checks Kalshi about every 2 min looking for taker fills above
+              your dollar threshold. Momentum tracker scans markets about every 90s for
               moves that match your signal types. Both write rows into the local DB.
+              The bot trades neither until you switch it on in Settings, under Bot signals.
             </div>
             <div>
-              <div className="text-[11px] uppercase tracking-wider text-white">
+              <div className="text-xs first-letter:uppercase text-white">
                 2. Filter &amp; size
               </div>
               Trader checks confidence, edge, allowed categories, dedup, exposure
@@ -405,7 +409,7 @@ export function GuidePage() {
               edge in pts to a $ stake between your min and max fractions.
             </div>
             <div>
-              <div className="text-[11px] uppercase tracking-wider text-white">
+              <div className="text-xs first-letter:uppercase text-white">
                 3. Place &amp; track
               </div>
               Order goes in as a limit cross (or mid, depending on order style).
@@ -441,7 +445,7 @@ export function GuidePage() {
             />
             <SettingRow
               label="Daily stop-loss (Concurrency & risk)"
-              hint="If today's settled losses reach this, the bot opens nothing new until tomorrow."
+              hint="If today's result, counting open positions at their current price, falls to this loss, the bot opens nothing new until tomorrow. Typed as a loss: -50 means stop after losing $50."
             />
             <SettingRow
               label="Daily take-profit"
@@ -525,7 +529,7 @@ export function GuidePage() {
               trading engine (the background part of the app) if it&apos;s stuck.
             </li>
             <li>
-              <span className="text-white">Logs → Copy diagnostics</span> — copies a
+              <span className="text-white">Privacy &amp; logs → Copy diagnostics</span> — copies a
               report without any keys in it, to paste into a bug report.
             </li>
           </ul>
@@ -555,18 +559,19 @@ export function GuidePage() {
             />
           </div>
           <div className="mt-4 text-xs text-krypt-dim">
-            These are descriptions of three styles, not built-in presets — the app ships
+            These are descriptions of three styles, not built-in presets — the main bot ships
             none, because none has a proven edge. Set the numbers yourself in Settings, save
-            them as a Profile, and watch History for a few days on Paper before any real money.
+            them as a strategy, and watch History for a few days on Paper before any real money.
           </div>
         </Card>
       </Section>
 
-      <Section title="Write your own strategy (Scripts tab)">
+      <Section title="Write your own strategy">
         <Card>
           <p className="text-sm text-krypt-muted">
-            The <span className="text-white">Scripts</span> tab runs Python strategy
-            code you write (or AI-generate) against the 15-minute crypto markets.
+            On <span className="text-white">Strategies</span> you start from an example, write a small
+            Python script, or have an AI write it. A script can trade the 15-minute crypto markets,
+            or follow big trades and sudden moves in sports, politics and the rest.
             Scripts run <span className="text-white">sandboxed by default</span> — no
             filesystem, network, or imports — and every script, trusted or not, sits
             behind hard money rails: a max entry price, max contracts per order, max
@@ -576,9 +581,9 @@ export function GuidePage() {
           <ul className="mt-3 space-y-2 text-sm text-krypt-muted">
             <li>
               <FlaskConical className="mr-2 inline h-3.5 w-3.5" />
-              <span className="text-white">Backtest first.</span> Replay any script over
-              your recorded market data (taker fills at the recorded ask, fees included)
-              before it touches money — then paper mode, then live.
+              <span className="text-white">Backtest first.</span> Test any script on
+              past markets, with your order delay and Kalshi&apos;s fees, before it touches
+              money. Then run it on paper, then live.
             </li>
             <li>
               <AlertTriangle className="mr-2 inline h-3.5 w-3.5" />
@@ -590,8 +595,8 @@ export function GuidePage() {
             </li>
             <li>
               <Zap className="mr-2 inline h-3.5 w-3.5" />
-              <span className="text-white">Scripts have their own live switch.</span> The
-              master &quot;Scripts live&quot; toggle arms them independently of the main
+              <span className="text-white">Strategies have their own switch.</span>{' '}
+                &quot;Run my strategies&quot; starts them, apart from the main
               Auto-trading switch. Your script&apos;s P&amp;L is your own — no script,
               yours or anyone&apos;s, comes with a proven edge.
             </li>
@@ -605,7 +610,7 @@ export function GuidePage() {
             <li>
               <BookOpen className="mr-2 inline h-3.5 w-3.5" />
               Run the bot on Paper for at least a few hundred settled trades before
-              going Live. The Profiles page lets you compare settings.
+              going Live. Save settings you like under Bot, Saved setups, so you can switch back.
             </li>
             <li>
               <BookOpen className="mr-2 inline h-3.5 w-3.5" />
@@ -625,6 +630,8 @@ export function GuidePage() {
           </ul>
         </Card>
       </Section>
+
+      <AboutSections />
     </Page>
   );
 }
@@ -636,7 +643,7 @@ function FeatureCard({
   return (
     <Card>
       <div className="flex items-center gap-2">
-        <div className="grid h-8 w-8 place-items-center rounded-lg bg-krypt-purple/15 text-krypt-purple">
+        <div className="grid h-8 w-8 place-items-center rounded-lg bg-krypt-accent/15 text-krypt-accent">
           <Icon className="h-4 w-4" />
         </div>
         <div className="text-sm font-semibold text-white">{title}</div>
@@ -651,7 +658,7 @@ function Step({
 }: { n: number; title: string; body: React.ReactNode }) {
   return (
     <li className="flex items-start gap-3">
-      <div className="grid h-7 w-7 shrink-0 place-items-center rounded-full border border-krypt-purple/40 bg-krypt-purple/10 text-xs font-semibold text-krypt-purple">
+      <div className="grid h-7 w-7 shrink-0 place-items-center rounded-full border border-krypt-accent/40 bg-krypt-accent/10 text-xs font-semibold text-krypt-accent">
         {n}
       </div>
       <div>
@@ -665,7 +672,7 @@ function Step({
 function SettingRow({ label, hint }: { label: string; hint: string }) {
   return (
     <div>
-      <div className="font-mono text-[11px] text-krypt-purple">{label}</div>
+      <div className="font-mono text-xs text-krypt-accent">{label}</div>
       <div className="mt-0.5 text-xs leading-relaxed text-krypt-muted">{hint}</div>
     </div>
   );
@@ -676,7 +683,7 @@ function Row({
 }: { icon: React.ComponentType<{ className?: string }>; label: string; body: string }) {
   return (
     <li className="flex items-start gap-3">
-      <Icon className="mt-0.5 h-4 w-4 shrink-0 text-krypt-purple" />
+      <Icon className="mt-0.5 h-4 w-4 shrink-0 text-krypt-accent" />
       <div className="text-xs">
         <span className="text-white">{label}</span>
         <span className="ml-2 text-krypt-muted">{body}</span>
@@ -696,10 +703,10 @@ function StratBlock({
   const toneClasses = {
     win: 'border-krypt-win/30 bg-krypt-win/5 text-krypt-win',
     loss: 'border-krypt-loss/30 bg-krypt-loss/5 text-krypt-loss',
-    purple: 'border-krypt-purple/30 bg-krypt-purple/5 text-krypt-purple',
+    purple: 'border-krypt-accent/30 bg-krypt-accent/5 text-krypt-accent',
   }[tone];
   return (
-    <div className={`rounded-xl border p-4 ${toneClasses}`}>
+    <div className={`rounded-lg border p-4 ${toneClasses}`}>
       <div className="flex items-center gap-2">
         <Icon className="h-4 w-4" />
         <div className="text-sm font-semibold">{title}</div>
@@ -724,10 +731,10 @@ function FlowDiagram() {
             x={n.x} y={35} width={90} height={60} rx={10}
             className="fill-krypt-surface2 stroke-krypt-border" strokeWidth={1}
           />
-          <text x={n.x + 45} y={62} textAnchor="middle" className="fill-white text-[11px] font-semibold">
+          <text x={n.x + 45} y={62} textAnchor="middle" className="fill-white text-xs font-semibold">
             {n.label}
           </text>
-          <text x={n.x + 45} y={78} textAnchor="middle" className="fill-krypt-muted text-[10px]">
+          <text x={n.x + 45} y={78} textAnchor="middle" className="fill-krypt-muted text-xs">
             {n.sub}
           </text>
         </g>

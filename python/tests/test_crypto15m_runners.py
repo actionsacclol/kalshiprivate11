@@ -16,6 +16,7 @@ import crypto15m
 import crypto15m_trader as ct
 import db
 import kalshi_api
+import latency
 import trader
 from config import merge_with_defaults
 
@@ -75,6 +76,23 @@ def _no_real_orders(monkeypatch):
     async def _boom(**kw):
         raise AssertionError("paper runner must not place a real order")
     monkeypatch.setattr(kalshi_api, "place_limit_order", _boom)
+
+
+def _book_now(monkeypatch, bid, ask):
+    """Kalshi's order book reads bid/ask (cents) from here on. Paper prices its
+    fills, stops and take-profits on it, and never on the cached market page
+    (kalshi_api.fetch_market), which only says how a market settled."""
+    async def _top(_ticker, **_kw):
+        return {"yes_bid_cents": bid, "yes_ask_cents": ask, "yes_bid_size": 50.0,
+                "yes_ask_size": 50.0, "read_ms": latency.engine_now_ms()}
+
+    async def _page(_ticker):
+        raise AssertionError("a paper position was priced on the market page")
+    monkeypatch.setattr(kalshi_api, "fetch_top_of_book", _top)
+    monkeypatch.setattr(kalshi_api, "fetch_market", _page)
+    # The next pass is seconds later in real life: it reads the book again.
+    ct._paper_books.clear()
+    ct._paper_book_failed.clear()
 
 
 def runner(rid, coins, mode="paper", enabled=True, config=None):
@@ -451,11 +469,8 @@ def test_paper_fill_then_settlement_books_pnl(fresh_db, env_paper, cfg, monkeypa
     monkeypatch.setattr(crypto15m, "snapshot", _stub_snapshot([signal_asset("BTC")]))
     run_async(ct.run_tick(cfg, authed=False))  # opens the resting paper entry
 
-    # A quote whose ask (87c) is at/under the taker limit fills the paper entry.
-    async def _quote(_ticker):
-        return {"yes_bid_dollars": 0.85, "yes_ask_dollars": 0.87,
-                "status": "open", "result": ""}
-    monkeypatch.setattr(kalshi_api, "fetch_market", _quote)
+    # A book whose ask (87c) is at/under the taker limit fills the paper entry.
+    _book_now(monkeypatch, 85.0, 87.0)
     run_async(ct.run_tick(cfg, authed=False))
     with db.get_db() as conn:
         row = db.get_open_crypto15m(conn, "paper")[0]
@@ -491,15 +506,11 @@ def test_paper_stop_loss_exits_on_price_drop(fresh_db, env_paper, cfg, monkeypat
     with db.get_db() as conn:
         rid = db.get_open_crypto15m(conn, "paper")[0]["id"]
 
-    async def _fill(_ticker):
-        return {"yes_bid_dollars": 0.85, "yes_ask_dollars": 0.87}
-    monkeypatch.setattr(kalshi_api, "fetch_market", _fill)
+    _book_now(monkeypatch, 85.0, 87.0)
     run_async(ct.run_tick(cfg, authed=False))  # fills @ 87c
 
     # Held side craters to 40c → down ~54% from entry → stop-loss sells.
-    async def _drop(_ticker):
-        return {"yes_bid_dollars": 0.40, "yes_ask_dollars": 0.42}
-    monkeypatch.setattr(kalshi_api, "fetch_market", _drop)
+    _book_now(monkeypatch, 40.0, 42.0)
     run_async(ct.run_tick(cfg, authed=False))
     with db.get_db() as conn:
         row = db.fetch_crypto15m_by_id(conn, rid)

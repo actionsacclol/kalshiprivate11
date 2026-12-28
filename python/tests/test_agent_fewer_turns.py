@@ -529,3 +529,12 @@ def test_in_paper_there_is_still_nothing_to_cancel(state):
     state["cfg"].update(account_mode="paper", mcp_trade_mode="paper")
     err, res = _call("cancel_order", {"order_id": "ord-1"})
     assert err and "paper orders never rest" in res
+
+
+def test_a_forecast_is_stored_with_the_answer_it_is_about():
+    # "Where will oil end?" is shared by every range of the event.
+    import forecast_ledger
+    name = forecast_ledger._title
+    assert name({"title": "Where will oil end?", "yesSubTitle": "Below $60"}) == "Where will oil end? Below $60"
+    assert name({"title": "Will it rain?", "yesSubTitle": None}) == "Will it rain?"
+    assert name({"title": "Will BTC be above $90,000?", "yesSubTitle": "above $90,000"}) == "Will BTC be above $90,000?"

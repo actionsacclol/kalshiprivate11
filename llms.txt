@@ -1,0 +1,452 @@
+# Krypt Trader
+
+> Krypt Trader is a free, open-source desktop app (Windows, macOS, Linux) for Kalshi prediction markets. It trades on paper by default: real prices, imaginary money. An AI can connect to it, or write strategies for it from this file alone. Nothing in it has a proven edge.
+
+This file is written for an AI helping a Krypt Trader user. It is the whole guide: you do not need a connection, a login or the web to use it. The user may have pasted it into a chat, or attached it.
+
+### What to do first
+
+- If the user already asked something, answer it. If not, say in one line that you have read the guide and offer: explain the app, write a strategy, fix a script, or connect an AI.
+- Users are often beginners. Use short, plain words and give the exact page and button.
+- Answer from this file. If something is not here, say you do not know. Never invent a feature, a price, a result or a setting.
+- If you have Krypt Trader's tools (`get_status` and others), call them for live facts. If you do not, you cannot see the user's prices, positions or settings: ask for what you need.
+
+### Honesty rules
+
+- No strategy, example or AI here has a proven edge. Never promise or suggest profit. A liquid market's price is usually a better forecast than an AI's opinion, and fees eat small edges.
+- Paper first, always. Do not push the user to trade real money. If they choose to, tell them to read their paper results first and that they can lose it all.
+- A good backtest is a guess about the past, not proof. Changing a script until its backtest looks good makes it worse at telling the truth.
+- This is not financial advice. The user must check that Kalshi's terms and their local law allow automated trading for them.
+- Never ask for, or repeat, a Kalshi private key, an API key or the agent token. If one is pasted, tell the user to replace it.
+
+### Kalshi in one minute
+
+- Kalshi is a US exchange for yes/no questions ("Will it rain in New York tomorrow?"). Each contract pays $1.00 if its side is right and $0.00 if not (a few markets pay something in between).
+- Prices run from 1c to 99c and read as chances: YES at 62c means the market says about 62%. Buying YES at 62c risks 62c to win 38c. NO costs about 100 minus the YES price.
+- The bid is what buyers offer, the ask is what sellers want. Buying now costs the ask; selling now gets the bid. The gap is a cost.
+- A trade that fills at once pays a fee, usually 0.07 x P x (1 - P) dollars a contract at price P: 1.75c at 50c, 0.63c at 90c. Some markets differ, and waiting orders are often free.
+- You can sell before the end, or hold until the market settles. Each market settles on its written rules, not its title. Read the rules.
+- A series holds events, an event holds markets. A market's id is its ticker, such as `KXBTC15M-...`.
+- "Up/Down" markets ask if a coin ends a 15-minute window above its opening price. The end price is an average over the last minute, not the last tick.
+
+### The app
+
+Pages: Dashboard; AI Agents (connect an AI, limits, results); Terminal and My Book (look up any market, trade by hand); Strategies (small scripts, with examples to start from) and Backtest; Positions, Signals, History, Saved setups (the main bot); 15m Crypto; Perpetuals; Settings, API Keys, Remote (phone control), Privacy & logs; Agent Hub (a view of the agents at work); Help.
+
+- **Paper** (the default) needs no Kalshi account and cannot send a real order. It starts with $1,000 of imaginary money. Paper cannot show your place in the queue or how your own order moves the price.
+- **Live** uses the user's own Kalshi money. It needs a Kalshi key (API Keys page) and then Settings > Account > Go live. A user with no Kalshi account yet makes one from the sign-up button on the API Keys page: it is the authors' referral link (the app is free; the referral credit goes to them), and Kalshi gives the new account a bonus through it. An account made without it can still add the code, shown on that page, in Kalshi's app for 72 hours after sign-up. Each engine also has its own switch. Going back to Paper asks once: stops on real positions pause while the app is in Paper.
+- **Stop all**, in the top bar, shows while something trades by itself, and switches all of it off. It does not sell positions or cancel waiting orders, and each part must be switched on again on its own page.
+- A dash means "nobody knows this number". It never means zero.
+
+### Connect an AI to the app
+
+This lets an AI on the user's computer read markets, write down forecasts and trade on paper by itself.
+
+1. Open Krypt Trader and keep it open. Go to AI Agents.
+2. On AI Agents, find the AI app and press Connect. Krypt Trader adds one entry to that app's settings and keeps a backup of the old file.
+3. Restart that AI app, then press "Copy the message" and paste it into a new chat.
+
+One-click apps: Kip Agent, Claude Code, Claude Desktop, ChatGPT and Codex, Cursor (Grok Build), VS Code (Copilot), Google Antigravity, Qwen Code, Gemini CLI, Kilo Code, OpenCode, Devin Desktop (Windsurf), Cline, LM Studio, Zed, Kiro, JetBrains Junie, Warp, Factory Droid, Amp, Krypt Code.
+
+No AI app? Press "Set up Autopilot" on the same page. It needs an API key, or a free model on the computer (Ollama, LM Studio).
+
+ChatGPT, Claude, Gemini, Grok, Copilot and Perplexity **in a web browser or on a phone** cannot reach a program on the user's computer. There, use this file: you write, the user pastes. Do not tell the user to open the port to the internet or use a tunnel: the token can place trades.
+
+An app that is not on the list: open "Any other AI app" there and copy the config. It holds the real token. The shapes below are only for checking a file that does not work. Address: `http://127.0.0.1:47821/mcp` (streamable HTTP, header `Authorization: Bearer <TOKEN>`).
+
+Claude Code (in a terminal):
+```
+claude mcp add --scope user --transport http krypt-trader http://127.0.0.1:47821/mcp --header "Authorization: Bearer <TOKEN>"
+```
+Codex and ChatGPT desktop:
+```
+[mcp_servers.krypt-trader]
+url = 'http://127.0.0.1:47821/mcp'
+http_headers = { Authorization = 'Bearer <TOKEN>' }
+tool_timeout_sec = 180
+```
+Most other apps:
+```
+{"mcpServers": {"krypt-trader": {"type": "http", "url": "http://127.0.0.1:47821/mcp", "headers": {"Authorization": "Bearer <TOKEN>"}}}}
+```
+
+For programs without MCP there is an HTTP API at `http://127.0.0.1:47821/api/v1` with the same token (off until switched on, on AI Agents > Connection).
+
+If it does not work:
+- Cannot connect: the app is closed, or AI Agents > Connection > "Enable the MCP server" is off. "Run checks" there tests every link.
+- 401, or the row says "out of date": the token or port changed. Press Repair.
+- The user finds Krypt Trader in an AI app they did not connect: some apps read each other's settings (Devin, Grok Build and Warp do). It works as the agent of the app it was read from.
+- 403 "switched off": that agent is off on AI Agents.
+- `place_order` or `get_portfolio` is missing: agent trading is off, for example after Stop all. AI Agents > Trading and limits, set it to Paper, then restart the AI app. Another tool is missing: its permission there is off.
+- An order is refused: the reply says why. Do not split or repeat the order to get around a limit.
+
+### What a connected AI can do
+
+The order of work: `get_status`, find a market, read its rules with `get_market`, `record_forecast` with an honest number, and only then `place_order`. Most markets should end with a forecast and no trade.
+
+Default limits, enforced by the app: $25 per order, $100 a day, 10 open positions, at least 3c of edge per contract after fees, stop after $50 lost in a day. A buy needs a forecast on that market from the last 30 minutes. Live orders wait for the user's OK. An agent can only sell what it bought. It can never change its own limits, see keys or switch Paper to Live. The Results tab scores every forecast against the market's price and gives no verdict before 30 settled markets.
+
+Up to 12 named agents, each with its own guide, rules and token.
+
+- Always on: `get_status`, `get_my_agent`, `discover_markets`, `search_markets`, `get_market`, `get_orderbook`, `get_price_history`, `get_cross_venue`, `record_forecast`, `record_forecasts`, `get_scoreboard`, `get_crypto_markets`
+- When agent trading is Paper or Live: `get_portfolio`, `preview_order`, `place_order`, `get_order_status`, `close_position`, `move_funds`
+- Its own orders (when agent trading is Paper or Live, or the app is Live): `list_orders`, `cancel_order`, `cancel_all_orders`
+- The Brain (on unless switched off on the Brain page): `get_brain`, `save_brain_note`
+- Permission "Read collected data & run backtests": `get_data_inventory`, `sample_research_rows`, `summarize_research`, `backtest_crypto15m`, `backtest_signal_following`, `get_trade_history`
+- Permission "Write & backtest strategy scripts": `get_script_guide`, `list_scripts`, `get_script`, `validate_script`, `backtest_script`, `save_script`
+- Permission "Switch its own scripts on and off": `set_script_enabled`
+- Permission "Change strategy settings" (on/off switches, live mode and risk limits need one more): `get_engine_config`, `get_engine_status`, `update_engine_config`
+
+### Write or fix a strategy script
+
+A script is a small Python file the app runs in a sandbox. When the user wants a strategy:
+
+1. If the idea is unclear, ask at most two short questions (when to buy, when to get out). Otherwise start.
+2. Reply with exactly ONE fenced python code block holding the whole script, even for a small fix. The app takes the first block it finds.
+3. Under it, in two or three plain sentences: what it does, when it loses, what to change first.
+4. Tell the user: Strategies > "Make one with AI" > paste the reply at the bottom > "Add this strategy" > "Test it". If there are no past markets yet, press Download there. That brings 15-minute crypto markets only, with one price a minute, so results are rough. A script with only `decide_signal` is tested on signals this app saw itself, so a new user has nothing to test it on yet. Then, with the app in Paper, switch the strategy on, and switch on "Run my strategies". On Paper that uses imaginary money.
+
+To fix a script, ask for the full code and the red error text. The usual cause is a value that was None. Never suggest "Trusted" mode: it removes the sandbox.
+
+What scripts can trade: `decide` trades only the 15-minute crypto Up/Down markets. `decide_signal` follows big trades and fast moves the app spots in any category. Scripts cannot search Kalshi, read news or call the web. For that, connect an AI.
+
+The first lines of the script MUST be this
+metadata header (comments):
+
+    # krypt-script v1
+    # name: <short strategy name>
+    # description: <one sentence>
+
+The script must define a top-level function:
+
+    def decide(ctx):
+        ...
+
+`decide(ctx)` is called once per coin per engine tick (~every 5s live) while an
+Up/Down market is open. A backtest on the app's own recordings asks at that
+pace too, where prices were recorded that often. On downloaded history it asks
+once a minute, at the whole minute; its last look at a market is one minute
+before the close, and settlePrints is always 0 there.
+`ctx` is a plain dict of market fields (full reference below). Return None
+to do nothing, or an order-intent dict to buy one side of the market:
+
+    {"side": "up" | "down",        # REQUIRED - which side to buy
+     "price": "ask" | <int 1-99>,  # REQUIRED - "ask" = cross the book now
+                                   #   (taker). It bids 1c above the ask, and
+                                   #   that bid must be within the highest
+                                   #   price allowed. An integer rests a limit at
+                                   #   that many cents (fills only if the
+                                   #   market comes to it, in backtests too).
+     "size": <int>,                # optional contracts, 1 or more; capped by
+                                   #   the user's safety rails, defaulted from
+                                   #   settings when left out
+     "take_profit_pct": <float>,   # optional, above 0 up to 10; 0.15 = sell
+                                   #   at +15%
+     "stop_loss_cents": <int>,     # optional, 1-99; sell if our side's bid
+                                   #   <= this
+     "reason": "<short note>"}     # optional, shown in the trade history
+
+Leave an optional key out, or give None, for "not set". For take_profit_pct and
+stop_loss_cents 0 means the same: no take-profit, no stop. Any other value
+outside these ranges (size 0, a stop of 150, side "yes", price "market") is a
+malformed order: it stops a backtest and, live, switches the script off. When
+your own sizing works out to 0 contracts, return None.
+take_profit_pct is measured from the average price paid, on the middle of our
+side's bid and ask: 0.15 on a 60c entry sells once that middle is 69c. While
+nobody bids for our side there is no take-profit. A position with neither a
+take-profit nor a stop is held until the market settles, unless manage() sells.
+
+Winning contracts settle at $1.00, losing at $0.00. Kalshi taker fee per
+contract: 0.07 x P x (1 - P) dollars at price P (1.75c at 50c, 0.63c at
+90c). A resting limit order that fills pays NO fee on these markets, but
+the orders left unfilled are mostly the ones that would have won.
+At most ONE position per market window per script — after your first intent
+in a window (even one refused by the rails) that window is consumed.
+A waiting order that has not filled is cancelled shortly before the close (1
+minute before, unless the user changed it) and on_settle gets it as "canceled".
+While the script holds its maximum of open positions (waiting orders count),
+decide() is not called at all. Coins are asked in the same order on every pass,
+BTC first, so the coins asked first take the free places.
+
+ctx["portfolio"] is always present, live and in backtests: {"balanceUsd"
+(None in backtests), "openCount", "openPositions" (list of this script's
+open position dicts), "todayPnlUsd"} — use it for "stop after -$10 today" /
+"size down when busy" logic. Read only these four keys: any other is missing
+live and stops the script.
+
+Early in a market Kalshi has not published the strike yet. ctx["strikeSource"]
+is then "open": live, strikeUsd and everything worked out from it (deltaUsd,
+deltaPct, deltaSignedPct, modelProb, edgeNetCents) rest on the app's own
+guess, the first coin price it saw. In a backtest they are None while it is
+"open". Wait for "kalshi" before you use them.
+
+OPTIONAL HOOKS (define any subset; a script must define at least one of
+decide / manage / decide_signal / supervise):
+
+    def manage(position, ctx):
+        # Called every tick for EACH open position this script holds.
+        # Return None or "hold" to keep holding, "sell" to flatten NOW at
+        # the bid, or {"action": "update", "take_profit_pct": 0.2,
+        # "stop_loss_cents": 30} to retune the exit targets (0 clears one).
+        # This is how you build trailing stops, signal-reversal exits, and
+        # time-based exits. `position`: {ticker, asset, side, contracts,
+        # avgEntryCents, curBidCents, minsLeft, tpPct, slCents,
+        # unrealizedPct}. tpPct and unrealizedPct are fractions: 0.10 = +10%.
+        # curBidCents and unrealizedPct are None when there is no bid, and
+        # minsLeft can be None: check them before you compare. Live, on a
+        # pass where the app has no market data for the position (no current
+        # price, or the market has closed and its result is not booked yet),
+        # manage() is not called: there is nothing to sell on. It is also
+        # not called while an entry is only part-filled or a sale is only
+        # part-done: the stop and take-profit set on the order guard those.
+
+    def decide_signal(signal):
+        # Called for each NEW whale/momentum signal the scanner records.
+        # Return None to skip, True to follow it, or {"follow": True,
+        # "sizeUsd": 10} to size it (dollars, 1 to 100000; any other number
+        # stops the script). Follows buy the SIGNAL'S side (you filter and
+        # size; side-flipping isn't supported because it can't be
+        # backtested honestly). `signal`: {source: "whale"|"momentum",
+        # ticker, category, title, side ("yes"|"no"), price (0..1: what
+        # that side cost at the signal), costCents (the same in whole
+        # cents, 1-99), dollarValue (dollars the whale spent; None for
+        # momentum), confidence (0-100), edgePts (confidence minus that
+        # cost in cents), signalType (momentum only), hourUtc, createdAt}.
+        # Live, the order goes in at that side's ask when your script
+        # answers, which can be far from costCents; with no ask, or one
+        # above the highest price allowed, nothing is bought.
+
+    def supervise(app):
+        # Called once per engine tick. Return None or {"set": {key: value}}
+        # to change WHITELISTED app config — this is how a script switches
+        # engines/strategy posture dynamically ("volatility high -> model
+        # mode", "past 2am UTC -> disable momentum"). Whitelisted keys:
+        # enable_trading, trade_whales, trade_momentum, crypto15m_enabled
+        # (booleans, OFF-only — scripts can disarm engines, never arm them);
+        # crypto15m_direction_mode ("favorite"|"contrarian"|"model");
+        # crypto15m_entry_threshold, crypto15m_entry_max,
+        # crypto15m_min_delta_pct, crypto15m_time_delay_min (numbers).
+        # Anything else is ignored. Rate-limited to one change per 30s;
+        # every change is logged.
+        # `app`: {hourUtc, balanceUsd, scriptTodayPnlUsd, engines: {...},
+        # config: {current whitelisted values}, assets: [{asset, minsLeft,
+        # sigma1m, modelProb, favoritePrice}]}.
+        # NOTE: supervise() is NOT simulated in backtests.
+
+    def on_start(state):            # once when the script loads
+    def on_fill(position, state):   # an entry order filled
+    def on_settle(position, state): # a position exited or settled
+        # Both are for decide() orders only; signal follows call neither.
+        # on_fill is called ONCE, when the first contracts fill: an order
+        # larger than what the order book offers fills in parts (Paper
+        # books only what the book shows, as Live does), so `contracts`
+        # can be less than you asked for.
+        # `position`: {id (the same number in on_fill and on_settle for
+        # one order), ticker, asset, side, contracts (filled so far),
+        # avgEntryCents, status, pnlUsd, exitReason, won}. pnlUsd,
+        # exitReason and won are None until the position has ended.
+        # on_settle is also called for an order that never filled or that
+        # the limits refused: status is then "canceled" and pnlUsd is None,
+        # so check before adding it up.
+        # exitReason says how it ended: "settlement" (held to the result),
+        # "stop_loss", "take_profit", "script_exit" (manage() sold it), and
+        # for an order that bought nothing "unfilled_expired" or
+        # "script_refused" (live also "never_placed"). Test exitReason, not
+        # status: a position sold early is "exited" on a real order and
+        # "settled" on paper and in a backtest.
+
+Available globals (sandboxed scripts may use ONLY these — no imports):
+`math`, `statistics`, `state` (a persistent dict that survives between
+ticks — use it for cross-tick memory), and `log(msg)` (shows in the app;
+print() is aliased to it).
+Live, `state` is also saved about once a minute and given back after a
+restart, when all of it is plain JSON (numbers, text, lists, dicts with text
+keys) and under 64 KB; on_start(state) runs again then. A backtest starts with
+an empty `state`. log() lines come back with a backtest as scriptLogs: use
+them to see the values your rule gets.
+
+#### Fields in `ctx`
+
+Any of these can be None. Check before you compare: a script that crashes is switched off. Read a field, test `is None`, then compare. Do not rely on ctx.get(name, default): the default is not used when the field is there and None. Chances and asks are 0..1, not cents. A name ending in `Pct` is in percent (0.05 = 0.05%), except `deltaPct`, `deltaSignedPct` and a position's `tpPct` and `unrealizedPct`, which are fractions (0.10 = 10%).
+
+- `asset` str: coin symbol: BTC, ETH, SOL, XRP, DOGE, HYPE or BNB
+- `ticker` str: the market's unique id for this window
+- `series` str: Kalshi series id, e.g. 'KXBTC15M'
+- `hasMarket` bool: a live Up/Down market exists right now
+- `closeTime` str: ISO close time of the current window
+- `minsLeft` float: minutes until the window settles
+- `hourUtc` int: current UTC hour 0-23
+- `weekdayUtc` int: day of the week in UTC, 0 = Monday to 6 = Sunday (5 and 6 are the weekend, when the stock and futures markets are shut)
+- `inWindow` bool: inside the configured entry window (time_delay_min)
+- `signal` bool: the built-in favorite-follow signal fired this tick
+- `favorite` str: 'up' or 'down', the side priced >= 50%
+- `favoritePrice` float: favorite mid probability, 0..1
+- `entryCost` float: cost to BUY the favorite, 0..1
+- `upProb` float: up/yes mid probability, 0..1
+- `downProb` float: 1 - upProb
+- `upAsk` float: order-book best ask for UP (yes side), 0..1 (None or 1.0 = nobody offers it — you cannot buy up this tick)
+- `downAsk` float: order-book best ask for DOWN (no side), 0..1 (None or 1.0 = nobody offers it)
+- `yesBid` float: yes/up best bid, 0..1
+- `yesAsk` float: yes/up best ask, 0..1
+- `deltaUsd` float: abs(spot - strikeUsd), in USD
+- `deltaPct` float: abs(spot - window open)/open, fraction
+- `deltaSignedPct` float: (spot - open)/open, SIGNED fraction (positive = price above open)
+- `sigma1m` float: realized 1-min volatility of the underlying (fraction/sqrt-min)
+- `spotUsd` float: the coin's price now, USD: Kalshi's settlement index itself when a Live account's feed supplies it, else Coinbase's price (spotSource says which). When spotSource ends in '+index' the Coinbase price was moved onto the index by spotVsIndexBp
+- `strikeUsd` float: the window-open reference the market settles against, USD
+- `strikeSource` str: where strikeUsd comes from: 'kalshi' (the strike Kalshi published) or 'open' (not published yet: strikeUsd and what is worked out from it are the app's own guess live and None in a backtest, so wait for 'kalshi')
+- `modelProb` float: the app's model P(up), 0..1: the chance that the 60-second average Kalshi settles on ends above the strike, from spotUsd, strikeUsd and sigma1m. Where Coinbase's distance from Kalshi's index was measured (spotVsIndexBp), the model allows for it, so close to the strike it is less sure than it used to be
+- `edgeNetCents` float: the model's best fee-net edge across both sides, cents
+- `settlePrints` int: prints of the final-minute settlement average already observed (0 outside the final minute; always 0 in downloaded history)
+- `macd` float: MACD line on 1-min underlying closes
+- `macdSignal` float: MACD signal line
+- `macdHist` float: MACD histogram (macd - signal)
+- `macdCross` int: +1 bullish cross this bar, -1 bearish, 0 none
+- `rsi` float: Wilder RSI(14) on 1-min closes, 0..100
+- `vwap1h` float: 1-hour VWAP of the underlying, USD
+- `ema12` float: EMA(12) of 1-min closes, USD
+- `sma20` float: SMA(20) of 1-min closes, USD
+- `sma50` float: SMA(50) of 1-min closes, USD
+- `priceVsVwapPct` float: (spot - vwap1h)/vwap1h, percent (>0 = above VWAP)
+- `ema12VsSma20Pct` float: (ema12 - sma20)/sma20, percent
+- `ema1VsSma5Pct` float: (ema1 - sma5)/sma5, percent (fast momentum)
+- `velocity1mPct` float: 1-minute percent change of the underlying
+- `change5mPct` float: 5-minute percent change
+- `change15mPct` float: 15-minute percent change
+- `peersAgree` float: fraction of other coins whose favorite points the same way (None in backtests unless all 7 coins were recorded)
+- `marketBias` float: snapshot-wide up-bias across coins (None in backtests unless all 7 coins were recorded)
+- `arbEdgeCents` float: up+down combined-ask arb edge, cents
+- `arbSignal` bool: arbEdgeCents is at or above the user's arb threshold (None when there is no arbEdgeCents)
+- `error` str: why the app has no market for this coin right now. Always None when decide() is called: a coin with an error is skipped on that pass
+- `open15mUsd` float: the first coin price the app itself saw in this window, USD (live only, None in backtests)
+- `openMarketCount` int: open markets Kalshi lists for this coin (live only, None in backtests)
+- `quoteSource` str: where yesBid/yesAsk came from: 'feed' (Kalshi's live ticker), 'book' (the order book, read on this pass) or 'list' (Kalshi's market list, which lags the market by about 25 s). decide() is never called on 'list': the coin is skipped on that pass and no order is placed on it; manage() can still see it (live only, None in backtests)
+- `quoteMs` int: when that quote was read, epoch milliseconds (None for 'list') (live only, None in backtests)
+- `yesBidSize` float: contracts at the best yes bid (from the order book; None when quoteSource is 'feed' and the feed's own book is not there or its best price is not the ticker's) (live only, None in backtests)
+- `yesAskSize` float: contracts at the best yes ask (from the order book; None when quoteSource is 'feed' and the feed's own book is not there or its best price is not the ticker's) (live only, None in backtests)
+- `spotSource` str: where this coin's spotUsd came from: 'kalshi-cf' (the settlement index itself: a Live account, or Paper with "Live Kalshi data in Paper" switched on), 'coinbase-ws' (Coinbase's live feed), 'coinbase-ws+index' (that feed, moved onto Kalshi's index by the measured gap), or 'coinbase' / 'coingecko' (a polled price up to 10 s old) (live only, None in backtests)
+- `indexAvg60Usd` float: Kalshi's own public value of the number these markets settle on: the settlement index averaged over the last 60 seconds, USD. Read about once a quarter-hour and in the final minute of a market whose result is still open, and shown for half a minute, so it is None most of the time. A test shows it where the recording held it (None in a backtest on downloaded history)
+- `indexAgeSec` float: how old indexAvg60Usd is, seconds (None with it) (None in a backtest on downloaded history)
+- `spotVsIndexBp` float: how far Coinbase's price stood above (+) or below (-) Kalshi's index over the last minutes, both averaged over 60 seconds, in basis points (1 = 0.01%). None until it was measured, and for a coin not priced from Coinbase's feed (None in a backtest on downloaded history)
+- `perpFundingAprPct` float: the last hourly funding PAID on this coin's perpetual future (Hyperliquid), as percent a year: positive = longs paid shorts (futures were bid over the coin), negative = shorts paid. It changes once an hour and moves slowly: a measure of how crowded one side is, not a timing signal. None when it could not be read
+- `perpFundingNextAprPct` float: the funding the same perp is running at for the payment at the end of this hour, percent a year. Follows the premium through the hour (None in a backtest on downloaded history)
+- `perpPremiumBp` float: how far the perp's price stands over (+) or under (-) the coin's own price (Hyperliquid's mark against its oracle), in basis points (1 = 0.01%). Futures traders leaning one way show here first (None in a backtest on downloaded history)
+- `perpOiUsd` float: open interest of the perp in USD: the size of all positions open on it. Compare a coin with itself over time, not coins with each other (None in a backtest on downloaded history)
+- `perpOiChange15mPct` float: percent change of that open interest (in coins, so a price move alone is not a change) over the last 15 minutes. Rising with the price = new money behind the move; falling = positions closing. None until the app has run for 15 minutes (None in a backtest on downloaded history)
+- `futFlow5mPct` float: taker buying minus taker selling as a percent of everything traded (-100 to +100) on Kraken Futures' perpetual on this coin, over the last full 5-minute bucket (known 30 s after it closed, so up to 5.5 minutes old). +100 = every trade was a buyer lifting an offer. None when nothing traded: BNB and DOGE often trade nothing there for minutes
+- `futFlow15mPct` float: the same over the last three full buckets (15 minutes). None unless all three were read
+- `futVolume5mUsd` float: USD traded on that perpetual in the last full 5-minute bucket. A measure of how busy the coin is; compare a coin with itself
+- `futPremiumBp` float: how far that perpetual's mark price stood over (+) or under (-) its own index at the end of the last full 5-minute bucket, in basis points (1 = 0.01%)
+- `futOiChange15mPct` float: percent change of that perpetual's open interest (in coins) over the last three full buckets. Rising = positions being opened, falling = closed
+- `futLiq15mUsd` float: USD of positions the exchange closed by force (liquidations) on that perpetual in the last three full buckets. 0 most of the time; a jump means traders on one side were just pushed out
+- `futLongPct` float: percent of accounts with a position on that perpetual that are long (50 = even). Accounts, not money: it moves slowly
+- `kalshiPerpVolume5mUsd` float: USD traded on Kalshi's own perpetual on this coin in the last full 5-minute bucket (known 30 s after it closed). It trades on the same index these markets settle on. BTC and ETH are busy; DOGE, HYPE and BNB often trade nothing
+- `kalshiPerpOiChange15mPct` float: percent change of the open interest of Kalshi's own perpetual on this coin over the last three full 5-minute buckets
+- `ladderSigma1m` float: BTC only: the volatility Kalshi's own hourly price ladder is pricing in: the spread of prices its strikes imply for the ladder's close, scaled to one minute so it compares with sigma1m. Above sigma1m = the market expects more movement than the last minutes showed. Read every 5 minutes from Kalshi's market list, which can be half a minute behind. None with under 5 minutes to the ladder's close, with fewer than 4 strikes quoted between 5 and 95c, or when they do not line up (None in a backtest on downloaded history)
+- `ladderMinsLeft` float: minutes until that ladder closes (None with ladderSigma1m) (None in a backtest on downloaded history)
+
+#### Sandbox
+
+- No import, class, async, global, nonlocal; no name starting with `__`; no attribute starting with `_`; no `.format()` (f-strings work).
+- Allowed functions: ArithmeticError, Exception, IndexError, KeyError, RuntimeError, StopIteration, TypeError, ValueError, ZeroDivisionError, abs, all, any, bool, dict, divmod, enumerate, filter, float, int, isinstance, len, list, map, max, min, pow, print, range, repr, reversed, round, set, sorted, str, sum, tuple, zip. Also `math` and `statistics`.
+- About 50 ms a call. Keep running values in `state`, and keep lists short.
+
+#### Limits on every script (defaults; the user can change them)
+
+Highest entry price 97c (an "ask" order bids 1c more, so the highest ask that works is 96c). 1 contract an order unless the script says more, 20 at most. 2 open positions a script. Switched off after losing $25 in a day. 10 scripts at once.
+
+#### Keep in mind
+
+- upAsk/downAsk are the executable order book. When they are None there is no quote and returning an intent does nothing useful — check them.
+- These markets are efficiently priced most of the time; blindly buying the favorite loses the fee. An edge needs a reason: spot has moved and the book lags, momentum persistence, model-vs-book divergence (modelProb vs the ask), timing (minsLeft), regime filters (sigma1m, RSI).
+- Backtests fill at the recorded price after the user's own order delay, apply the open-position and daily-loss limits, and are in-sample — a green backtest is a hypothesis, not a promise.
+- Positions hold to settlement unless you set take_profit_pct / stop_loss_cents; these markets can gap to zero, so size for full loss.
+
+#### Examples
+
+These work as they are. They are lessons, not tips. 9 starters come with the app: Late Favorite Follow, Early Underdog, Momentum Confirm, Model Against Price, Patient Buyer, Trailing Exit, Big Sports Trades, Fast Moves In The News, Night Shift.
+
+```python
+# krypt-script v1
+# name: Model Against Price
+# description: Buys a side when the app's own estimate is at least 8c above what it costs.
+
+GAP = 0.08                   # change this first: a bigger gap trades less often
+
+def decide(ctx):
+    if ctx["strikeSource"] != "kalshi":
+        return None          # no published strike yet: the estimate would rest on a guess
+    up = ctx["modelProb"]    # the app's estimate that the price ends up
+    ml = ctx["minsLeft"]
+    if up is None or ml is None or not (1.5 <= ml <= 10.0):
+        return None
+    for side, chance, ask in (("up", up, ctx["upAsk"]),
+                              ("down", 1.0 - up, ctx["downAsk"])):
+        if ask is not None and 0.20 <= ask <= 0.85 and chance - ask >= GAP:
+            return {"side": side, "price": "ask", "reason": "model above price"}
+    return None
+```
+
+```python
+# krypt-script v1
+# name: Trailing Exit
+# description: Buys cheap momentum, then trails a stop up behind the bid instead of holding to settlement.
+
+def decide(ctx):
+    ml = ctx["minsLeft"]
+    ch = ctx["change5mPct"]
+    if ml is None or ch is None or ml > 10.0 or ml < 4.0:
+        return None
+    direction = "up" if ch > 0.1 else ("down" if ch < -0.1 else None)
+    if direction is None:
+        return None
+    ask = ctx["upAsk"] if direction == "up" else ctx["downAsk"]
+    if ask is None or ask > 0.55:
+        return None
+    return {"side": direction, "price": "ask",
+            "stop_loss_cents": 25, "reason": "cheap momentum"}
+
+def manage(position, ctx):
+    bid = position["curBidCents"]
+    if bid is None:
+        return None
+    sl = position["slCents"] or 0
+    trail = int(bid) - 12            # keep the stop ~12c under the bid
+    if trail > sl:
+        return {"action": "update", "stop_loss_cents": trail}
+    if position["minsLeft"] is not None and position["minsLeft"] < 1.0 and bid >= 85:
+        return "sell"                # bank a near-certain win before the wire
+    return None
+```
+
+```python
+# krypt-script v1
+# name: Big Sports Trades
+# description: When somebody puts $5,000 or more on a sports market at 40-75c, buys the same side for $5.
+
+def decide_signal(signal):
+    if signal["source"] != "whale" or signal["category"] != "sports":
+        return None
+    cost = signal["costCents"]
+    size = signal["dollarValue"]
+    if cost is None or size is None:
+        return None
+    if size >= 5000 and 40 <= cost <= 75:
+        return {"follow": True, "sizeUsd": 5}
+    return None
+```
+
+## Krypt Trader
+
+- [Source code and README](https://github.com/scripflipped/krypt-trader): what the app is, how to build it
+- [Download](https://github.com/scripflipped/krypt-trader/releases/latest): installers for Windows, macOS and Linux
+- [Disclaimer](https://github.com/scripflipped/krypt-trader/blob/main/DISCLAIMER.md): the risks, in full
+- [Community and support](https://discord.gg/muzFKR657F): Discord
+
+## Kalshi
+
+- [Kalshi docs for AIs](https://docs.kalshi.com/llms.txt): index of Kalshi's own API docs
+- [Kalshi's own AI connector](https://docs.kalshi.com/getting_started/mcp.md): reads markets and, after sign-in, the user's REAL account. It works in web chats and cannot place orders
+- [How markets settle](https://docs.kalshi.com/getting_started/market_settlement.md): payouts and timing
+- [Kalshi fees](https://kalshi.com/fee-schedule): the current fee for each market
+- [Kalshi help](https://help.kalshi.com/): accounts, deposits, who can join

@@ -134,7 +134,7 @@ export function TerminalPortfolioPage() {
       )}
 
       {data?.note && (
-        <div className="mb-3 flex items-start gap-2 rounded-lg border border-krypt-warn/40 bg-krypt-warn/[0.06] px-3 py-2 text-[11px] leading-relaxed text-krypt-warn">
+        <div className="mb-3 flex items-start gap-2 rounded-lg border border-krypt-warn/40 bg-krypt-warn/[0.06] px-3 py-2 text-xs leading-relaxed text-krypt-warn">
           <AlertTriangle className="mt-px h-3.5 w-3.5 shrink-0" />
           <span>
             {data.note}
@@ -144,7 +144,7 @@ export function TerminalPortfolioPage() {
             {starvedShard && data.shardTransferUrl && (
               <button
                 onClick={() => void window.krypt.app.openExternal(data.shardTransferUrl)}
-                className="ml-2 inline-flex items-center gap-1 rounded border border-krypt-warn/50 px-1.5 py-0.5 align-middle text-[10px] font-medium hover:bg-krypt-warn/10"
+                className="ml-2 inline-flex items-center gap-1 rounded border border-krypt-warn/50 px-1.5 py-0.5 align-middle text-xs font-medium hover:bg-krypt-warn/10"
               >
                 Move funds between exchanges
                 <ExternalLink className="h-3 w-3" />
@@ -194,7 +194,7 @@ export function TerminalPortfolioPage() {
       <Card
         className="mb-4"
         header={
-          <span className="text-[11px] font-semibold uppercase tracking-[0.16em] text-krypt-muted">
+          <span className="text-xs font-semibold first-letter:uppercase text-krypt-muted">
             Positions
           </span>
         }
@@ -235,11 +235,11 @@ export function TerminalPortfolioPage() {
                   >
                     <td className="krypt-td max-w-[340px]">
                       <div className="truncate text-white/90">{p.title ?? p.ticker}</div>
-                      <div className="flex items-center gap-1.5 font-mono text-[10px] text-krypt-dim">
+                      <div className="flex items-center gap-1.5 font-mono text-xs text-krypt-dim">
                         {p.ticker}
                         {!p.reconciled && (
                           <span
-                            className="rounded bg-krypt-warn/15 px-1 py-px text-[9px] uppercase tracking-wider text-krypt-warn"
+                            className="rounded bg-krypt-warn/15 px-1 py-px text-xs capitalize text-krypt-warn"
                             title={p.reconcileNote ?? undefined}
                           >
                             unreconciled
@@ -248,7 +248,9 @@ export function TerminalPortfolioPage() {
                       </div>
                     </td>
                     <td className="krypt-td"><SidePill side={p.side} /></td>
-                    <td className="krypt-td text-right"><Count value={p.contracts} /></td>
+                    <td className="krypt-td text-right" title={p.partNote ?? undefined}>
+                      <Count value={p.contractsExact ?? p.contracts} />
+                    </td>
                     <td className="krypt-td text-right">
                       <Cents value={p.avgCostCents} why={p.reconcileNote ?? undefined} />
                     </td>
@@ -269,10 +271,10 @@ export function TerminalPortfolioPage() {
         className="mb-4"
         header={
           <div className="flex items-baseline justify-between gap-3">
-            <span className="text-[11px] font-semibold uppercase tracking-[0.16em] text-krypt-muted">
+            <span className="text-xs font-semibold first-letter:uppercase text-krypt-muted">
               Standing instructions
             </span>
-            <span className="text-[10px] text-krypt-dim">
+            <span className="text-xs text-krypt-dim">
               {rules.data
                 ? `${rules.data.armedCount} armed`
                 : 'loading…'}
@@ -285,7 +287,7 @@ export function TerminalPortfolioPage() {
         ) : (
           <>
             <RuleList rules={rules.data?.rules ?? []} onChanged={rules.reload} />
-            <p className="mt-3 text-[10px] leading-relaxed text-krypt-dim">
+            <p className="mt-3 text-xs leading-relaxed text-krypt-dim">
               These are the only things in the app that can act without another
               click, and every one of them is a sentence you typed. They run the
               same order path and the same caps as trading by hand, and a rule
@@ -298,7 +300,7 @@ export function TerminalPortfolioPage() {
 
       <Card
         header={
-          <span className="text-[11px] font-semibold uppercase tracking-[0.16em] text-krypt-muted">
+          <span className="text-xs font-semibold first-letter:uppercase text-krypt-muted">
             Resting orders
           </span>
         }
@@ -333,7 +335,7 @@ export function TerminalPortfolioPage() {
                     <td className="krypt-td">
                       <button
                         onClick={() => openMarket(o.ticker)}
-                        className="font-mono text-[11px] text-white/90 underline-offset-2 hover:underline"
+                        className="font-mono text-xs text-white/90 underline-offset-2 hover:underline"
                       >
                         {o.ticker}
                       </button>
@@ -346,7 +348,7 @@ export function TerminalPortfolioPage() {
                     <td className="krypt-td text-right"><Cents value={o.priceCents} /></td>
                     <td className="krypt-td">
                       <span
-                        className="text-[10px] uppercase tracking-wider text-krypt-dim"
+                        className="text-xs first-letter:uppercase text-krypt-dim"
                         title={o.manual
                           ? 'Placed from this terminal.'
                           : 'Placed by the bot or on kalshi.com. Listed, not hidden — it is your money either way.'}
@@ -378,10 +380,10 @@ export function TerminalPortfolioPage() {
             className="mt-4"
             header={
               <div className="flex items-baseline justify-between gap-3">
-                <span className="text-[11px] font-semibold uppercase tracking-[0.16em] text-krypt-muted">
+                <span className="text-xs font-semibold first-letter:uppercase text-krypt-muted">
                   How you have done — by hand
                 </span>
-                <span className="text-[10px] text-krypt-dim">
+                <span className="text-xs text-krypt-dim">
                   hand-placed trades only; the bot&apos;s record is on History
                 </span>
               </div>
@@ -389,7 +391,7 @@ export function TerminalPortfolioPage() {
           >
             <ManualScorecard history={hist.data} />
             <div className="mt-5 border-t border-krypt-border pt-4">
-              <div className="mb-2 text-[11px] font-semibold uppercase tracking-[0.16em] text-krypt-muted">
+              <div className="mb-2 text-xs font-semibold first-letter:uppercase text-krypt-muted">
                 Calibration
               </div>
               <Calibration history={hist.data} />
@@ -400,7 +402,7 @@ export function TerminalPortfolioPage() {
             <Card
               className="mt-4"
               header={
-                <span className="text-[11px] font-semibold uppercase tracking-[0.16em] text-krypt-muted">
+                <span className="text-xs font-semibold first-letter:uppercase text-krypt-muted">
                   Settled trades
                 </span>
               }
@@ -427,7 +429,7 @@ export function TerminalPortfolioPage() {
                       >
                         <td className="krypt-td max-w-[300px]">
                           <div className="truncate text-white/90">{t.title ?? t.ticker}</div>
-                          <div className="font-mono text-[10px] text-krypt-dim">{t.ticker}</div>
+                          <div className="font-mono text-xs text-krypt-dim">{t.ticker}</div>
                         </td>
                         <td className="krypt-td"><SidePill side={t.side} /></td>
                         <td className="krypt-td text-right"><Count value={t.contracts} /></td>
@@ -435,7 +437,7 @@ export function TerminalPortfolioPage() {
                         <td className="krypt-td">
                           {t.closedEarly ? (
                             <span
-                              className="text-[10px] uppercase tracking-wider text-krypt-muted"
+                              className="text-xs first-letter:uppercase text-krypt-muted"
                               title="Sold before settlement — it has a P&L but no yes/no outcome, so it is excluded from calibration."
                             >
                               sold out
@@ -444,7 +446,7 @@ export function TerminalPortfolioPage() {
                             <Unknown why="Settled, but Kalshi reported no outcome for this row." />
                           ) : (
                             <span className={cls(
-                              'text-[10px] font-semibold uppercase tracking-wider',
+                              'text-xs font-semibold first-letter:uppercase',
                               t.outcomeCorrect ? 'text-krypt-win' : 'text-krypt-loss',
                             )}>
                               {t.outcomeCorrect ? 'won' : 'lost'}
@@ -452,7 +454,7 @@ export function TerminalPortfolioPage() {
                           )}
                         </td>
                         <td className="krypt-td text-right"><Pnl value={t.pnlUsd} /></td>
-                        <td className="krypt-td text-right text-[10px] text-krypt-dim">
+                        <td className="krypt-td text-right text-xs text-krypt-dim">
                           {t.resolvedAt
                             ? new Date(t.resolvedAt).toLocaleDateString()
                             : <Unknown />}
@@ -467,7 +469,7 @@ export function TerminalPortfolioPage() {
         </>
       )}
 
-      <p className="mt-4 text-[11px] leading-relaxed text-krypt-dim">
+      <p className="mt-4 text-xs leading-relaxed text-krypt-dim">
         Cash is summed across Kalshi’s exchange shards. Since August 2026 Kalshi
         runs several matching engines — crypto and sports live on their own —
         and collateral is held per shard, so a funded account can still be

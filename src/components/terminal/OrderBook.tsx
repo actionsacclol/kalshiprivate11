@@ -54,12 +54,12 @@ export function OrderBook({
         />
       </div>
 
-      <div className="mt-3 flex flex-wrap items-center gap-2 text-[10px] text-krypt-dim">
+      <div className="mt-3 flex flex-wrap items-center gap-2 text-xs text-krypt-dim">
         <span
           className={cls(
-            'rounded px-1.5 py-0.5 font-medium uppercase tracking-wider',
+            'rounded px-1.5 py-0.5 font-medium capitalize',
             book.source === 'kalshi-ws'
-              ? 'bg-krypt-purple/20 text-krypt-purple'
+              ? 'bg-krypt-accent/20 text-krypt-accent'
               : 'bg-white/5 text-krypt-dim',
           )}
           title={
@@ -81,7 +81,7 @@ export function OrderBook({
 function Stat({ label, value }: { label: string; value: React.ReactNode }) {
   return (
     <div className="rounded-lg border border-krypt-border bg-krypt-surface2/50 px-2 py-1.5">
-      <div className="text-[9px] uppercase tracking-wider text-krypt-dim">{label}</div>
+      <div className="text-xs first-letter:uppercase text-krypt-dim">{label}</div>
       <div className="text-sm text-white">{value}</div>
     </div>
   );
@@ -100,17 +100,17 @@ function Ladder({
   return (
     <div>
       <div className="mb-1 flex items-baseline justify-between">
-        <span className="text-[10px] font-semibold uppercase tracking-wider text-krypt-muted">
+        <span className="text-xs font-semibold first-letter:uppercase text-krypt-muted">
           {title}
         </span>
-        <span className="text-[10px] text-krypt-dim">
+        <span className="text-xs text-krypt-dim">
           {depth === null
             ? <Unknown why="No resting orders on this side." />
             : <>{depth.toLocaleString()} total</>}
         </span>
       </div>
       {levels.length === 0 ? (
-        <div className="rounded-lg border border-dashed border-krypt-border px-3 py-6 text-center text-[11px] text-krypt-dim">
+        <div className="rounded-lg border border-dashed border-krypt-border px-3 py-6 text-center text-xs text-krypt-dim">
           Nothing resting on this side
         </div>
       ) : (
@@ -122,7 +122,7 @@ function Ladder({
               disabled={!onPick}
               title={onPick ? `Load ${lv.priceCents}¢ into the ticket` : undefined}
               className={cls(
-                'relative flex w-full items-center justify-between overflow-hidden rounded px-2 py-1 text-[11px]',
+                'relative flex w-full items-center justify-between overflow-hidden rounded px-2 py-1 text-xs',
                 onPick && 'cursor-pointer hover:ring-1 hover:ring-krypt-borderHi',
               )}
             >

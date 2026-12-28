@@ -1,13 +1,15 @@
 import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  AlertTriangle, BookOpen, Bot, CheckCircle2, ClipboardCopy, Code2, FileDown,
-  FlaskConical, Play, Plus, ShieldAlert, ShieldCheck, Trash2, X,
-} from 'lucide-react';
-import type { ScriptApiDocs, ScriptBacktest, TraderConfig, UserScript } from '@shared/types';
-import { Page, Card } from '../components/common';
+import { AlertTriangle, ArrowLeft, Bot, FlaskConical, Plus, ShieldAlert, ShieldCheck, Trash2 } from 'lucide-react';
+import type { ScriptApiDocs, ScriptBacktest, ScriptExample, UserScript } from '@shared/types';
+import { DialogShell, Page } from '../components/common';
+import { AiPack } from '../components/scripts/AiPack';
+import { RunCard, Toggle } from '../components/scripts/RunCard';
+import { ScriptDocs } from '../components/scripts/ScriptDocs';
+import { ScriptTest, has } from '../components/scripts/ScriptTest';
+import { StrategyList } from '../components/scripts/StrategyList';
 import { useApp } from '../state/AppStateProvider';
 import { useToast } from '../state/ToastProvider';
-import { cls, fmtUsd } from '../utils/format';
+import { cls } from '../utils/format';
 import { backtestEvent, publishActivity } from '../state/activity';
 import { userMessage } from '../utils/errors';
 
@@ -35,10 +37,12 @@ def decide(ctx):
 
 const BT_WINDOWS = [7, 14, 30, 60];
 
-type PanelTab = 'backtest' | 'log' | 'docs' | 'ai';
+type PanelTab = 'backtest' | 'log' | 'docs';
 
+/** The Strategies page: every strategy is a script. It opens on a list (yours, then
+ *  starter examples); one of them open is the editor with its test underneath. */
 export function ScriptsPage() {
-  const { config } = useApp();
+  const { config, backend } = useApp();
   const toast = useToast();
   const [scripts, setScripts] = useState<UserScript[]>([]);
   const [selId, setSelId] = useState<string | null>(null);
@@ -50,13 +54,13 @@ export function ScriptsPage() {
   const [tab, setTab] = useState<PanelTab>('backtest');
   const [btDays, setBtDays] = useState(30);
   const [btRes, setBtRes] = useState<ScriptBacktest | null>(null);
+  // The same script on the held-back part of the data, asked for on its own.
+  const [btHeld, setBtHeld] = useState<ScriptBacktest | null>(null);
   const [logs, setLogs] = useState<Record<string, string[]>>({});
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [trustModal, setTrustModal] = useState(false);
-  const [packText, setPackText] = useState<string | null>(null);
   const [showPack, setShowPack] = useState(false);
   const [docs, setDocs] = useState<ScriptApiDocs | null>(null);
-  const [pasteText, setPasteText] = useState('');
   const codeRef = useRef(code);
   codeRef.current = code;
 
@@ -65,19 +69,20 @@ export function ScriptsPage() {
     [scripts, selId],
   );
 
-  const refresh = async (keepSel = true) => {
+  const refresh = async () => {
     try {
       const r = await window.krypt.scripts.list();
       setScripts(r.scripts);
-      if (!keepSel || !r.scripts.some((s) => s.id === selId)) {
-        setSelId(r.scripts[0]?.id ?? null);
-      }
     } catch {
       /* backend not up yet */
     }
   };
 
-  useEffect(() => { void refresh(false); }, []);
+  // Again when the engine comes up: opened during a start, the page stayed empty.
+  useEffect(() => {
+    void refresh();
+    window.krypt.scripts.docs().then(setDocs).catch(() => {});
+  }, [backend.status]);
 
   // Backend push: auto-disables (script error / daily loss) + live log lines.
   useEffect(() => {
@@ -85,7 +90,7 @@ export function ScriptsPage() {
       setScripts((cur) => cur.map((s) => (
         s.id === d.id ? { ...s, enabled: d.enabled, lastError: d.lastError ?? s.lastError } : s
       )));
-      if (!d.enabled && d.lastError) toast.warn(`Script disabled: ${d.lastError.slice(0, 140)}`);
+      if (!d.enabled && d.lastError) toast.warn(`A strategy was switched off: ${d.lastError.slice(0, 140)}`);
     });
     const offLog = window.krypt.scripts.onLog((d) => {
       setLogs((cur) => {
@@ -96,17 +101,21 @@ export function ScriptsPage() {
     return () => { offStatus(); offLog(); };
   }, [toast]);
 
-  // Selecting a script loads its code into the editor.
-  useEffect(() => {
-    if (sel) {
-      setCode(sel.code);
-      setDirty(false);
-      setErrors([]);
-      setWarnings([]);
-      setBtRes(null);
-      setConfirmDelete(false);
-    }
-  }, [selId]); // eslint-disable-line react-hooks/exhaustive-deps
+  const open = (s: UserScript) => {
+    setSelId(s.id);
+    setCode(s.code);
+    setDirty(false);
+    setErrors([]);
+    setWarnings([]);
+    setBtRes(null);
+    setConfirmDelete(false);
+    setTab('backtest');
+  };
+
+  const close = () => {
+    if (dirty && !window.confirm('Go back without saving your changes?')) return;
+    setSelId(null);
+  };
 
   const save = async (): Promise<UserScript | null> => {
     if (!sel) return null;
@@ -132,7 +141,7 @@ export function ScriptsPage() {
     }
   };
 
-  const createScript = async (initialCode: string, name?: string) => {
+  const createScript = async (initialCode: string, name?: string): Promise<UserScript | null> => {
     setBusy('create');
     try {
       const r = await window.krypt.scripts.save({ code: initialCode, name });
@@ -140,16 +149,23 @@ export function ScriptsPage() {
         kind: 'script', op: 'created', name: r.script?.name ?? name ?? null, id: r.script?.id ?? null,
         ok: r.errors.length === 0, errors: r.errors.length, detail: null,
       }));
-      await refresh(false);
-      setSelId(r.script.id);
+      await refresh();
+      open(r.script);
       setErrors(r.errors);
       setWarnings(r.warnings);
-      if (r.errors.length) toast.warn('Imported with validation errors — fix before enabling.');
+      if (r.errors.length) toast.warn('Added, but it has mistakes. Fix them before you turn it on.');
+      return r.script;
     } catch (e: any) {
       toast.error(userMessage(e));
+      return null;
     } finally {
       setBusy(null);
     }
+  };
+
+  const fromExample = async (ex: ScriptExample) => {
+    const s = await createScript(ex.code, ex.name);
+    if (s && ex.group !== 'app') await runBacktest(s);
   };
 
   const validate = async () => {
@@ -170,16 +186,38 @@ export function ScriptsPage() {
     }
   };
 
-  const runBacktest = async () => {
-    if (!sel) return;
+  const runBacktest = async (script = sel) => {
+    if (!script) return;
     setBusy('backtest');
     setTab('backtest');
     try {
       // Always test what's in the editor (saving first if dirty).
-      if (dirty) await save();
-      const r = await window.krypt.scripts.backtest({ id: sel.id, sinceDays: btDays });
+      if (dirty && script === sel) await save();
+      const r = await window.krypt.scripts.backtest({ id: script.id, sinceDays: btDays });
       setBtRes(r);
-      publishActivity(() => backtestEvent('script', sel.name, btDays, r));
+      setBtHeld(null);
+      // A script with no decide() has its trades in signalResult; the top level is empty.
+      publishActivity(() => backtestEvent('script', script.name, btDays, r?.note && r.signalResult ? r.signalResult : r));
+      if (!r) toast.error('Engine not running — start the backend first.');
+    } catch (e: any) {
+      toast.error(userMessage(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const runHeldBack = async () => {
+    if (!sel) return;
+    setBusy('heldback');
+    try {
+      // Of the code that was just tested. An edit since then is another
+      // version: test it first, then check that one.
+      if (dirty) {
+        toast.info('Test your changes first, then check that version.');
+        return;
+      }
+      const r = await window.krypt.scripts.backtest({ id: sel.id, sinceDays: btDays, heldBack: true });
+      setBtHeld(r);
       if (!r) toast.error('Engine not running — start the backend first.');
     } catch (e: any) {
       toast.error(userMessage(e));
@@ -197,7 +235,7 @@ export function ScriptsPage() {
       }));
       setScripts((cur) => cur.map((x) => (x.id === s.id ? r.script : x)));
       if (enabled && !config?.scriptsLiveEnabled) {
-        toast.info('Script enabled — flip the master "Scripts live" switch to let it trade.');
+        toast.info('Turned on. Switch on “Run my strategies” to let it trade.');
       }
     } catch (e: any) {
       toast.error(userMessage(e));
@@ -222,290 +260,190 @@ export function ScriptsPage() {
     if (!sel) return;
     try {
       await window.krypt.scripts.delete(sel.id);
-      setConfirmDelete(false);
-      await refresh(false);
-      toast.success('Script deleted.');
+      setSelId(null);
+      await refresh();
+      toast.success('Strategy deleted.');
     } catch (e: any) {
       toast.error(userMessage(e));
     }
   };
 
-  const openPack = async () => {
-    setShowPack(true);
-    if (!packText) {
-      try {
-        const r = await window.krypt.scripts.contextPack();
-        setPackText(r.text);
-      } catch (e: any) {
-        toast.error(userMessage(e));
-      }
-    }
-  };
-
-  const copyPack = async () => {
-    if (!packText) return;
-    await navigator.clipboard.writeText(packText);
-    toast.success('Context pack copied — paste it into any AI chat.');
-  };
-
-  const importPaste = async () => {
-    const m = pasteText.match(/```(?:python)?\s*([\s\S]*?)```/);
-    const extracted = (m ? m[1] : pasteText).trim();
-    if (!extracted) return;
-    await createScript(extracted + '\n');
-    setPasteText('');
-    setShowPack(false);
-    setTab('backtest');
+  const importPaste = async (pasted: string) => {
+    if (await createScript(pasted)) setShowPack(false);
   };
 
   const selLogs = sel ? (logs[sel.id] ?? []) : [];
 
   return (
     <Page
-      title="Scripts"
-      subtitle="Write (or AI-generate) your own strategies, backtest them on your recorded data, then let them trade under hard safety rails."
+      title="Strategies"
+      subtitle="A strategy is a small script that decides when to buy. Start from an example, test it on past markets, then let it run on paper."
       actions={(
         <>
-          <button onClick={() => void openPack()} className="krypt-btn-default inline-flex items-center gap-2">
-            <Bot className="h-4 w-4" /> AI Context Pack
+          <button onClick={() => setShowPack(true)} className="krypt-btn-default inline-flex items-center gap-2">
+            <Bot className="h-4 w-4" /> Make one with AI
           </button>
           <button
             onClick={() => void createScript(NEW_SCRIPT_TEMPLATE)}
-            className="krypt-btn-primary inline-flex items-center gap-2"
+            disabled={busy !== null}
+            className="krypt-btn-default inline-flex items-center gap-2"
           >
-            <Plus className="h-4 w-4" /> New script
+            <Plus className="h-4 w-4" /> Blank script
           </button>
         </>
       )}
     >
-      {/* master switch + rails */}
-      <Card className="mb-4">
-        <div className="flex flex-wrap items-center gap-x-6 gap-y-2">
-          <div className="flex items-center gap-3">
-            <Toggle
-              checked={!!config?.scriptsLiveEnabled}
-              onChange={(v) => {
-                // In Paper the app places no real order, so there is nothing
-                // to confirm: every script entry is simulated there.
-                if (v && !config?.scriptsPaperMode && config?.accountMode === 'live' && !window.confirm(
-                  'Arm scripts? Every ENABLED script will start placing REAL orders on your '
-                  + 'Kalshi account (turn on Paper mode first to simulate instead).',
-                )) return;
-                void window.krypt.config.update({ scriptsLiveEnabled: v });
-              }}
-            />
-            <div>
-              <div className="text-sm font-semibold text-white">Scripts live</div>
-              <div className="text-[11px] text-krypt-dim">
-                Master switch — off = no script places orders; on = enabled scripts place real orders (unless Paper mode)
+      {!sel ? (
+        <>
+          <RunCard config={config} />
+          <StrategyList
+            scripts={scripts}
+            examples={docs?.examples ?? null}
+            busy={busy !== null}
+            onOpen={(id) => { const s = scripts.find((x) => x.id === id); if (s) open(s); }}
+            onEnable={(s, on) => void setEnabled(s, on)}
+            onUse={(ex) => void fromExample(ex)}
+          />
+        </>
+      ) : (
+        <div className="flex min-w-0 flex-col gap-3">
+          <button onClick={close} className="inline-flex items-center gap-1.5 self-start text-xs text-krypt-muted hover:text-white">
+            <ArrowLeft className="h-3.5 w-3.5" /> All strategies
+          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="mr-auto min-w-0">
+              <div className="truncate text-sm font-semibold text-white">
+                {sel.name}{dirty && <span className="text-krypt-warn"> •</span>}
               </div>
+              {sel.description && (
+                <div className="truncate text-xs text-krypt-dim">{sel.description}</div>
+              )}
             </div>
-          </div>
-          <div className="flex items-center gap-3">
-            <Toggle
-              checked={!!config?.scriptsPaperMode}
-              onChange={(v) => {
-                if (!v && !confirmLeavePaperMode(config)) return;
-                void window.krypt.config.update({ scriptsPaperMode: v });
-              }}
-            />
-            <div>
-              <div className="text-sm font-semibold text-white">Paper mode</div>
-              <div className="text-[11px] text-krypt-dim">Simulate entries against live quotes — no real orders</div>
+            <div className="flex items-center gap-1.5 text-xs text-krypt-muted">
+              <Toggle label={sel.name} checked={sel.enabled} onChange={(v) => void setEnabled(sel, v)} />
+              {!sel.enabled ? 'Off' : config?.scriptsLiveEnabled ? 'On' : 'On, but “Run my strategies” is off'}
             </div>
+            <button
+              onClick={() => (sel.trusted ? void applyTrusted(false) : setTrustModal(true))}
+              className={cls(
+                'inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs transition-colors',
+                sel.trusted
+                  ? 'border-krypt-warn/50 bg-krypt-warn/10 text-krypt-warn'
+                  : 'border-krypt-border text-krypt-muted hover:text-white',
+              )}
+              title={sel.trusted ? 'Full Python — click to return to the sandbox' : 'Sandboxed — click to unlock full Python (dangerous)'}
+            >
+              {sel.trusted ? <ShieldAlert className="h-3.5 w-3.5" /> : <ShieldCheck className="h-3.5 w-3.5" />}
+              {sel.trusted ? 'Trusted' : 'Sandboxed'}
+            </button>
+            <button onClick={() => void validate()} disabled={busy !== null} className="krypt-btn-default text-xs">
+              Validate
+            </button>
+            <button onClick={() => void save()} disabled={busy !== null || !dirty} className="krypt-btn-primary text-xs">
+              {busy === 'save' ? 'Saving…' : 'Save'}
+            </button>
+            {confirmDelete ? (
+              <button onClick={() => void doDelete()} className="inline-flex items-center gap-1 rounded-md border border-krypt-loss/60 bg-krypt-loss/10 px-2.5 py-1.5 text-xs text-krypt-loss">
+                <Trash2 className="h-3.5 w-3.5" /> Confirm delete
+              </button>
+            ) : (
+              <button onClick={() => setConfirmDelete(true)} className="rounded-md border border-krypt-border p-1.5 text-krypt-dim hover:text-krypt-loss" title="Delete script">
+                <Trash2 className="h-3.5 w-3.5" />
+              </button>
+            )}
           </div>
-          <div className="flex flex-wrap items-center gap-4 text-[11px] text-krypt-muted">
-            <Rail label="Max entry" suffix="¢" value={config?.scriptMaxEntryCents ?? 97} onCommit={(v) => void window.krypt.config.update({ scriptMaxEntryCents: v })} />
-            <Rail label="Max size" suffix=" lots" value={config?.scriptMaxContracts ?? 20} onCommit={(v) => void window.krypt.config.update({ scriptMaxContracts: v })} />
-            <Rail label="Max open/script" value={config?.scriptMaxOpen ?? 2} onCommit={(v) => void window.krypt.config.update({ scriptMaxOpen: v })} />
-            <Rail label="Daily loss stop $" value={config?.scriptDailyLossUsd ?? 25} onCommit={(v) => void window.krypt.config.update({ scriptDailyLossUsd: v })} />
-            <span className="text-krypt-dim">(rails apply to every script — trusted included)</span>
-          </div>
-        </div>
-      </Card>
 
-      <div className="flex min-h-[560px] gap-4">
-        {/* ── script list ── */}
-        <div className="w-64 shrink-0 space-y-2">
-          {scripts.length === 0 && (
-            <div className="rounded-xl border border-dashed border-krypt-border p-4 text-xs leading-relaxed text-krypt-dim">
-              No scripts yet. Create one, or open the <b className="text-white">AI Context Pack</b>,
-              paste it into ChatGPT/Claude/any AI, describe a strategy, and paste the result back.
+          {config?.accountMode === 'live' && config.scriptsPaperMode && has(code, 'decide_signal') && (
+            <div className="rounded-lg border border-krypt-warn/40 bg-krypt-warn/10 px-3 py-2 text-xs text-krypt-warn">
+              Paper mode cannot follow big trades in a Live account, so that part waits. Switch the app to Paper to practice it.
             </div>
           )}
-          {scripts.map((s) => (
-            <button
-              key={s.id}
-              onClick={() => setSelId(s.id)}
-              className={cls(
-                'w-full rounded-xl border p-3 text-left transition-colors',
-                s.id === selId
-                  ? 'border-krypt-purple/60 bg-krypt-purple/10'
-                  : 'border-krypt-border bg-krypt-surface hover:border-krypt-purple/30',
-              )}
-            >
-              <div className="flex items-center gap-2">
-                <Code2 className="h-3.5 w-3.5 shrink-0 text-krypt-purple" />
-                <span className="truncate text-sm text-white">{s.name}</span>
-                {s.trusted && <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-krypt-warn" />}
-                {s.lastError && <span className="ml-auto h-2 w-2 shrink-0 rounded-full bg-krypt-loss shadow-[0_0_6px_currentColor]" />}
-              </div>
-              <div className="mt-1 flex items-center justify-between text-[11px]">
-                <span className={s.enabled ? 'text-krypt-win' : 'text-krypt-dim'}>
-                  {s.enabled ? 'ENABLED' : 'off'}
-                </span>
-                {s.stats && (
-                  <span className="font-mono text-krypt-dim">
-                    {s.stats.wins}W/{s.stats.losses}L{' '}
-                    <span className={s.stats.pnlUsd >= 0 ? 'text-krypt-win' : 'text-krypt-loss'}>
-                      {fmtUsd(s.stats.pnlUsd, { sign: true })}
-                    </span>
-                  </span>
-                )}
-              </div>
-            </button>
+          {sel.lastError && (
+            <div className="flex items-start gap-2 rounded-lg border border-krypt-loss/40 bg-krypt-loss/10 px-3 py-2 text-xs text-krypt-loss">
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              <span className="min-w-0 break-words">Last error: {sel.lastError}</span>
+            </div>
+          )}
+          {errors.map((e, i) => (
+            <div key={i} className="rounded-lg border border-krypt-loss/40 bg-krypt-loss/10 px-3 py-1.5 text-xs text-krypt-loss">{e}</div>
           ))}
-        </div>
+          {warnings.map((w, i) => (
+            <div key={i} className="rounded-lg border border-krypt-warn/40 bg-krypt-warn/10 px-3 py-1.5 text-xs text-krypt-warn">{w}</div>
+          ))}
 
-        {/* ── editor + panels ── */}
-        <div className="flex min-w-0 flex-1 flex-col gap-3">
-          {sel ? (
-            <>
-              <div className="flex flex-wrap items-center gap-2">
-                <div className="mr-auto min-w-0">
-                  <div className="truncate text-sm font-semibold text-white">
-                    {sel.name}{dirty && <span className="text-krypt-warn"> •</span>}
-                  </div>
-                  {sel.description && (
-                    <div className="truncate text-[11px] text-krypt-dim">{sel.description}</div>
-                  )}
-                </div>
-                <label className="flex items-center gap-1.5 text-[11px] text-krypt-muted">
-                  <Toggle checked={sel.enabled} onChange={(v) => void setEnabled(sel, v)} />
-                  Enabled
-                </label>
-                <button
-                  onClick={() => (sel.trusted ? void applyTrusted(false) : setTrustModal(true))}
-                  className={cls(
-                    'inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs transition-colors',
-                    sel.trusted
-                      ? 'border-krypt-warn/50 bg-krypt-warn/10 text-krypt-warn'
-                      : 'border-krypt-border text-krypt-muted hover:text-white',
-                  )}
-                  title={sel.trusted ? 'Full Python — click to return to the sandbox' : 'Sandboxed — click to unlock full Python (dangerous)'}
-                >
-                  {sel.trusted ? <ShieldAlert className="h-3.5 w-3.5" /> : <ShieldCheck className="h-3.5 w-3.5" />}
-                  {sel.trusted ? 'Trusted' : 'Sandboxed'}
-                </button>
-                <button onClick={() => void validate()} disabled={busy !== null} className="krypt-btn-default text-xs">
-                  Validate
-                </button>
-                <button onClick={() => void save()} disabled={busy !== null || !dirty} className="krypt-btn-primary text-xs">
-                  {busy === 'save' ? 'Saving…' : 'Save'}
-                </button>
-                {confirmDelete ? (
-                  <button onClick={() => void doDelete()} className="inline-flex items-center gap-1 rounded-md border border-krypt-loss/60 bg-krypt-loss/10 px-2.5 py-1.5 text-xs text-krypt-loss">
-                    <Trash2 className="h-3.5 w-3.5" /> Confirm delete
-                  </button>
-                ) : (
-                  <button onClick={() => setConfirmDelete(true)} className="rounded-md border border-krypt-border p-1.5 text-krypt-dim hover:text-krypt-loss" title="Delete script">
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
+          <div className="h-[300px]">
+            <Suspense fallback={<div className="grid h-full place-items-center text-xs text-krypt-dim">Loading editor…</div>}>
+              <ScriptEditor
+                value={code}
+                onChange={(c) => { setCode(c); setDirty(true); }}
+              />
+            </Suspense>
+          </div>
+
+          {/* panel tabs */}
+          <div className="flex items-center gap-1.5">
+            {(['backtest', 'log', 'docs'] as PanelTab[]).map((t) => (
+              <button
+                key={t}
+                onClick={() => setTab(t)}
+                className={cls(
+                  'rounded-md px-3 py-1.5 text-xs transition-colors',
+                  tab === t ? 'bg-white/[0.08] text-white' : 'text-krypt-muted hover:text-white',
                 )}
-              </div>
-
-              {sel.lastError && (
-                <div className="flex items-start gap-2 rounded-lg border border-krypt-loss/40 bg-krypt-loss/10 px-3 py-2 text-[11px] text-krypt-loss">
-                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                  <span className="min-w-0 break-words">Last error: {sel.lastError}</span>
-                </div>
-              )}
-              {errors.map((e, i) => (
-                <div key={i} className="rounded-lg border border-krypt-loss/40 bg-krypt-loss/10 px-3 py-1.5 text-[11px] text-krypt-loss">{e}</div>
-              ))}
-              {warnings.map((w, i) => (
-                <div key={i} className="rounded-lg border border-krypt-warn/40 bg-krypt-warn/10 px-3 py-1.5 text-[11px] text-krypt-warn">{w}</div>
-              ))}
-
-              <div className="h-[340px]">
-                <Suspense fallback={<div className="grid h-full place-items-center text-xs text-krypt-dim">Loading editor…</div>}>
-                  <ScriptEditor
-                    value={code}
-                    onChange={(c) => { setCode(c); setDirty(true); }}
-                  />
-                </Suspense>
-              </div>
-
-              {/* panel tabs */}
-              <div className="flex items-center gap-1.5">
-                {(['backtest', 'log', 'docs', 'ai'] as PanelTab[]).map((t) => (
+              >
+                {t === 'backtest' ? 'Test'
+                  : t === 'log' ? `Log${selLogs.length ? ` (${selLogs.length})` : ''}`
+                    : 'What a script can use'}
+              </button>
+            ))}
+            {tab === 'backtest' && (
+              <div className="ml-auto flex items-center gap-1.5">
+                {BT_WINDOWS.map((d) => (
                   <button
-                    key={t}
-                    onClick={() => {
-                      if (t === 'ai') { void openPack(); return; }
-                      setTab(t);
-                      if (t === 'docs' && !docs) {
-                        window.krypt.scripts.docs().then(setDocs).catch(() => {});
-                      }
-                    }}
+                    key={d}
+                    onClick={() => setBtDays(d)}
                     className={cls(
-                      'rounded-md px-3 py-1.5 text-xs transition-colors',
-                      tab === t ? 'bg-white/[0.08] text-white' : 'text-krypt-muted hover:text-white',
+                      'rounded px-2 py-1 text-xs',
+                      btDays === d ? 'bg-krypt-accent/20 text-krypt-accent' : 'text-krypt-dim hover:text-white',
                     )}
                   >
-                    {t === 'backtest' ? 'Backtest'
-                      : t === 'log' ? `Script log${selLogs.length ? ` (${selLogs.length})` : ''}`
-                        : t === 'docs' ? 'API Reference' : 'AI Context Pack'}
+                    {d}d
                   </button>
                 ))}
-                {tab === 'backtest' && (
-                  <div className="ml-auto flex items-center gap-1.5">
-                    {BT_WINDOWS.map((d) => (
-                      <button
-                        key={d}
-                        onClick={() => setBtDays(d)}
-                        className={cls(
-                          'rounded px-2 py-1 text-[11px]',
-                          btDays === d ? 'bg-krypt-purple/20 text-krypt-purple' : 'text-krypt-dim hover:text-white',
-                        )}
-                      >
-                        {d}d
-                      </button>
-                    ))}
-                    <button
-                      onClick={() => void runBacktest()}
-                      disabled={busy !== null}
-                      className="inline-flex items-center gap-1.5 rounded-md border border-krypt-purple/40 bg-krypt-purple/10 px-3 py-1.5 text-xs text-krypt-purple hover:bg-krypt-purple/20 disabled:opacity-50"
-                    >
-                      <FlaskConical className="h-3.5 w-3.5" />
-                      {busy === 'backtest' ? 'Replaying…' : 'Run backtest'}
-                    </button>
-                  </div>
-                )}
+                <button
+                  onClick={() => void runBacktest()}
+                  disabled={busy !== null}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-krypt-accent/40 bg-krypt-accent/10 px-3 py-1.5 text-xs text-krypt-accent hover:bg-krypt-accent/20 disabled:opacity-50"
+                >
+                  <FlaskConical className="h-3.5 w-3.5" />
+                  {busy === 'backtest' ? 'Testing…' : 'Test it'}
+                </button>
               </div>
+            )}
+          </div>
 
-              {tab === 'backtest' && <BacktestResult res={btRes} busy={busy === 'backtest'} />}
-              {tab === 'docs' && <DocsPanel docs={docs} />}
-              {tab === 'log' && (
-                <div className="max-h-56 overflow-y-auto rounded-lg border border-krypt-border bg-krypt-void/50 p-3 font-mono text-[11px] leading-relaxed text-krypt-muted">
-                  {selLogs.length === 0
-                    ? <span className="text-krypt-dim">No log lines yet — call log("…") in your script; lines appear here while it runs live.</span>
-                    : selLogs.map((l, i) => <div key={i}>{l}</div>)}
-                </div>
-              )}
-            </>
-          ) : (
-            <div className="grid flex-1 place-items-center rounded-xl border border-dashed border-krypt-border text-sm text-krypt-dim">
-              Select or create a script
+          {tab === 'backtest' && (
+            <ScriptTest
+              res={btRes} busy={busy === 'backtest'} code={code} days={btDays}
+              config={() => config ?? {}} onDownloaded={() => void runBacktest()}
+              held={btHeld} heldBusy={busy === 'heldback'} onHeldBack={() => void runHeldBack()}
+            />
+          )}
+          {tab === 'docs' && <ScriptDocs docs={docs} />}
+          {tab === 'log' && (
+            <div className="max-h-56 overflow-y-auto rounded-lg border border-krypt-border bg-krypt-void/50 p-3 font-mono text-xs leading-relaxed text-krypt-muted">
+              {selLogs.length === 0
+                ? <span className="text-krypt-dim">No log lines yet — call log("…") in your script; lines appear here while it runs live.</span>
+                : selLogs.map((l, i) => <div key={i}>{l}</div>)}
             </div>
           )}
         </div>
-      </div>
+      )}
 
       {/* ── trusted-mode scary modal ── */}
       {trustModal && sel && (
-        <div className="fixed inset-0 z-50 grid place-items-center bg-black/60 p-4" onMouseDown={() => setTrustModal(false)}>
-          <div className="w-full max-w-md rounded-xl border border-krypt-warn/50 bg-krypt-surface p-5" onMouseDown={(e) => e.stopPropagation()}>
+        <DialogShell onClose={() => setTrustModal(false)} maxWidth="max-w-md">
+          <div>
             <div className="flex items-center gap-2 text-krypt-warn">
               <ShieldAlert className="h-5 w-5" />
               <h3 className="text-sm font-semibold">Unlock full Python for “{sel.name}”?</h3>
@@ -533,290 +471,10 @@ export function ScriptsPage() {
               </button>
             </div>
           </div>
-        </div>
+        </DialogShell>
       )}
 
-      {/* ── AI context pack modal ── */}
-      {showPack && (
-        <div className="fixed inset-0 z-50 grid place-items-center bg-black/60 p-4" onMouseDown={() => setShowPack(false)}>
-          <div className="flex max-h-[85vh] w-full max-w-2xl flex-col rounded-xl border border-krypt-border bg-krypt-surface p-5" onMouseDown={(e) => e.stopPropagation()}>
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <Bot className="h-4 w-4 text-krypt-purple" />
-                <h3 className="text-sm font-semibold text-white">AI Context Pack</h3>
-              </div>
-              <button onClick={() => setShowPack(false)} className="text-krypt-dim hover:text-white"><X className="h-4 w-4" /></button>
-            </div>
-            <p className="mt-2 text-[11px] leading-relaxed text-krypt-dim">
-              1. Copy the pack. 2. Paste it into <b className="text-white">any</b> AI chat (ChatGPT, Claude, Gemini…)
-              and describe the strategy you want. 3. Paste the AI's reply below — the script is imported,
-              validated, and ready to backtest. It includes your live script API, field docs, safety rails,
-              and your actual recorded-data inventory.
-            </p>
-            <div className="mt-3 flex items-center gap-2">
-              <button
-                onClick={() => void copyPack()}
-                disabled={!packText}
-                className="krypt-btn-primary inline-flex items-center gap-2 text-xs disabled:opacity-50"
-              >
-                <ClipboardCopy className="h-3.5 w-3.5" />
-                {packText ? 'Copy context pack' : 'Generating…'}
-              </button>
-              <button
-                onClick={() => {
-                  void window.krypt.scripts.exportPack().then((r) => {
-                    if (r.ok) toast.success('Saved — the file window should pop up.');
-                    else if (r.message !== 'canceled') toast.error(r.message || 'Export failed');
-                  });
-                }}
-                disabled={!packText}
-                className="krypt-btn-default inline-flex items-center gap-2 text-xs disabled:opacity-50"
-                title="Save the full pack as a .txt (handy for AI apps that take file uploads)"
-              >
-                <FileDown className="h-3.5 w-3.5" /> Export .txt
-              </button>
-              {packText && (
-                <span className="inline-flex items-center gap-1 text-[11px] text-krypt-win">
-                  <CheckCircle2 className="h-3.5 w-3.5" /> {Math.round(packText.length / 1000)}k chars, built from your live config + data
-                </span>
-              )}
-            </div>
-            <div className="mt-3 min-h-0 flex-1 overflow-y-auto rounded-lg border border-krypt-border bg-krypt-void/50 p-3 font-mono text-[10px] leading-relaxed text-krypt-dim whitespace-pre-wrap">
-              {packText ? `${packText.slice(0, 2500)}\n…` : 'Building the pack from your config, sandbox and recorded data…'}
-            </div>
-            <div className="mt-3">
-              <div className="text-[11px] font-semibold uppercase tracking-wide text-krypt-muted">Paste the AI's reply</div>
-              <textarea
-                value={pasteText}
-                onChange={(e) => setPasteText(e.target.value)}
-                placeholder={'Paste the AI response here (the ```python block is extracted automatically)…'}
-                className="krypt-input mt-1.5 h-24 w-full resize-none font-mono text-[11px]"
-              />
-              <div className="mt-2 flex justify-end">
-                <button
-                  onClick={() => void importPaste()}
-                  disabled={!pasteText.trim() || busy !== null}
-                  className="krypt-btn-primary inline-flex items-center gap-2 text-xs disabled:opacity-50"
-                >
-                  <Play className="h-3.5 w-3.5" /> Import as script
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
+      {showPack && <AiPack busy={busy !== null} onCode={importPaste} onClose={() => setShowPack(false)} />}
     </Page>
-  );
-}
-
-function BacktestResult({ res, busy }: { res: ScriptBacktest | null; busy: boolean }) {
-  if (busy) {
-    return <div className="rounded-lg border border-krypt-border p-6 text-center text-xs text-krypt-dim">Replaying your script over every recorded window…</div>;
-  }
-  if (!res) {
-    return (
-      <div className="rounded-lg border border-dashed border-krypt-border p-6 text-center text-xs leading-relaxed text-krypt-dim">
-        Run a backtest to replay this script over the app's recorded ticks —
-        taker fills at the recorded ask, Kalshi fees included, same safety rails as live.
-      </div>
-    );
-  }
-  return (
-    <div className="space-y-2">
-      {res.scriptError && (
-        <div className="rounded-lg border border-krypt-loss/40 bg-krypt-loss/10 px-3 py-2 text-[11px] text-krypt-loss">
-          Script died mid-run: {res.scriptError}
-        </div>
-      )}
-      <div className="grid grid-cols-2 gap-2 text-xs sm:grid-cols-6">
-        <Stat label="Trades" value={`${res.n}`} sub={`${res.windowsScanned} windows`} />
-        <Stat label="Win rate" value={res.n ? `${(res.winRate * 100).toFixed(1)}%` : '—'} />
-        <Stat label="Edge / contract" value={`${res.netEvCentsPerContract.toFixed(2)}¢`} tone={res.netEvCentsPerContract >= 0 ? 'good' : 'bad'} />
-        <Stat label="Total P&L" value={fmtUsd(res.totalPnlUsd, { sign: true })} tone={res.totalPnlUsd >= 0 ? 'good' : 'bad'} />
-        <Stat label="t-stat" value={res.tStat != null ? res.tStat.toFixed(2) : '—'} sub={res.tStat != null && Math.abs(res.tStat) >= 2 ? 'significant-ish' : 'noise-level'} />
-        <Stat label="Max drawdown" value={fmtUsd(res.maxDrawdownUsd)} tone="bad" />
-      </div>
-      {Object.keys(res.byAsset).length > 0 && (
-        <div className="flex flex-wrap gap-1.5">
-          {Object.entries(res.byAsset).map(([a, st]) => (
-            <span key={a} className="rounded bg-krypt-surface2 px-1.5 py-0.5 font-mono text-[10px] text-krypt-dim">
-              {a} {st.wins}/{st.n}{' '}
-              <span className={st.pnlUsd >= 0 ? 'text-krypt-win' : 'text-krypt-loss'}>{fmtUsd(st.pnlUsd, { sign: true })}</span>
-            </span>
-          ))}
-        </div>
-      )}
-      {res.signalResult && (
-        <div className="rounded-lg border border-krypt-border/70 bg-krypt-surface2/30 p-2">
-          <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-wide text-krypt-muted">
-            Whale / momentum signal replay (decide_signal)
-          </div>
-          <div className="grid grid-cols-2 gap-2 text-xs sm:grid-cols-5">
-            <Stat label="Follows" value={`${res.signalResult.n}`} sub={`${res.signalResult.windowsScanned} signals scanned`} />
-            <Stat label="Win rate" value={res.signalResult.n ? `${(res.signalResult.winRate * 100).toFixed(1)}%` : '—'} />
-            <Stat label="Edge / contract" value={`${res.signalResult.netEvCentsPerContract.toFixed(2)}¢`} tone={res.signalResult.netEvCentsPerContract >= 0 ? 'good' : 'bad'} />
-            <Stat label="Total P&L" value={fmtUsd(res.signalResult.totalPnlUsd, { sign: true })} tone={res.signalResult.totalPnlUsd >= 0 ? 'good' : 'bad'} />
-            <Stat label="t-stat" value={res.signalResult.tStat != null ? res.signalResult.tStat.toFixed(2) : '—'} />
-          </div>
-          <ul className="mt-1.5 space-y-0.5">
-            {(res.signalResult.caveats ?? []).map((c, i) => (
-              <li key={i} className="text-[10px] leading-relaxed text-krypt-warn/70">⚠ {c}</li>
-            ))}
-          </ul>
-        </div>
-      )}
-      {(res.scriptLogs?.length ?? 0) > 0 && (
-        <div className="max-h-32 overflow-y-auto rounded-lg border border-krypt-border bg-krypt-void/50 p-2 font-mono text-[10px] text-krypt-muted">
-          {res.scriptLogs!.map((l, i) => <div key={i}>{l}</div>)}
-        </div>
-      )}
-      <ul className="space-y-0.5">
-        {res.caveats.map((c, i) => (
-          <li key={i} className="text-[10px] leading-relaxed text-krypt-warn/80">⚠ {c}</li>
-        ))}
-      </ul>
-    </div>
-  );
-}
-
-function DocsPanel({ docs }: { docs: ScriptApiDocs | null }) {
-  const [showExamples, setShowExamples] = useState(false);
-  if (!docs) {
-    return <div className="rounded-lg border border-krypt-border p-6 text-center text-xs text-krypt-dim">Loading the API reference…</div>;
-  }
-  return (
-    <div className="max-h-[420px] space-y-3 overflow-y-auto rounded-lg border border-krypt-border bg-krypt-void/40 p-4">
-      <div className="flex items-center gap-2 text-sm font-semibold text-white">
-        <BookOpen className="h-4 w-4 text-krypt-purple" /> Script API
-        <span className="text-[10px] font-normal text-krypt-dim">
-          — generated live from the engine; always current
-        </span>
-      </div>
-      <pre className="whitespace-pre-wrap rounded-lg bg-krypt-surface2/50 p-3 font-mono text-[10.5px] leading-relaxed text-krypt-muted">
-        {docs.contract}
-      </pre>
-
-      <div className="text-xs font-semibold uppercase tracking-wide text-krypt-muted">
-        ctx fields ({docs.fields.length})
-      </div>
-      <table className="w-full text-left text-[11px]">
-        <tbody>
-          {docs.fields.map((f) => (
-            <tr key={f.name} className="border-t border-krypt-border/50 align-top">
-              <td className="whitespace-nowrap py-1 pr-3 font-mono text-krypt-purple">ctx["{f.name}"]</td>
-              <td className="py-1 pr-3 text-krypt-muted">{f.doc}</td>
-              <td className="py-1">
-                {f.backtestable
-                  ? <span className="rounded bg-krypt-win/10 px-1.5 py-0.5 text-[9px] uppercase text-krypt-win">backtestable</span>
-                  : <span className="rounded bg-krypt-warn/10 px-1.5 py-0.5 text-[9px] uppercase text-krypt-warn">live-only</span>}
-              </td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-
-      <div className="text-xs font-semibold uppercase tracking-wide text-krypt-muted">Allowed builtins (sandboxed)</div>
-      <div className="flex flex-wrap gap-1">
-        {docs.builtins.map((b) => (
-          <span key={b} className="rounded bg-krypt-surface2 px-1.5 py-0.5 font-mono text-[10px] text-krypt-dim">{b}</span>
-        ))}
-      </div>
-
-      <div className="text-xs font-semibold uppercase tracking-wide text-krypt-muted">Safety rails (current values)</div>
-      <div className="text-[11px] text-krypt-muted">
-        Max entry <b className="text-white">{docs.rails.maxEntryCents}¢</b> · max order{' '}
-        <b className="text-white">{docs.rails.maxContracts}</b> contracts · max open/script{' '}
-        <b className="text-white">{docs.rails.maxOpen}</b> · daily loss stop{' '}
-        <b className="text-white">${docs.rails.dailyLossUsd}</b> · default size{' '}
-        <b className="text-white">{docs.rails.defaultOrderSize}</b> contracts.
-        Rails apply to every script, trusted included.
-      </div>
-
-      <button onClick={() => setShowExamples(!showExamples)} className="text-[11px] text-krypt-purple underline-offset-2 hover:underline">
-        {showExamples ? 'Hide' : 'Show'} example scripts ({docs.examples.length})
-      </button>
-      {showExamples && docs.examples.map((ex) => (
-        <div key={ex.name}>
-          <div className="mb-1 text-[11px] font-semibold text-white">{ex.name}</div>
-          <pre className="overflow-x-auto rounded-lg bg-krypt-surface2/50 p-3 font-mono text-[10.5px] leading-relaxed text-krypt-muted">{ex.code}</pre>
-        </div>
-      ))}
-    </div>
-  );
-}
-
-function Rail({ label, value, suffix, onCommit }: {
-  label: string; value: number; suffix?: string; onCommit: (v: number) => void;
-}) {
-  const [draft, setDraft] = useState(String(value));
-  useEffect(() => { setDraft(String(value)); }, [value]);
-  const commit = () => {
-    // All money rails are non-negative; the backend clamps negatives to 0
-    // (= OFF), so clamp here too or the UI would keep showing a negative while
-    // the rail is silently disabled.
-    const v = Math.max(0, Number(draft));
-    if (Number.isFinite(v) && v !== value) { onCommit(v); setDraft(String(v)); }
-    else setDraft(String(value));
-  };
-  return (
-    <label className="flex items-center gap-1">
-      <span>{label}</span>
-      <input
-        value={draft}
-        onChange={(e) => setDraft(e.target.value)}
-        onBlur={commit}
-        onKeyDown={(e) => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur(); }}
-        className="w-14 rounded border border-krypt-border bg-krypt-void/60 px-1.5 py-0.5 text-center font-mono text-[11px] text-white outline-none focus:border-krypt-purple/60"
-      />
-      {suffix && <span>{suffix}</span>}
-    </label>
-  );
-}
-
-/**
- * May Paper mode be turned off? Paper first, then live, is the path this page
- * teaches, and the master switch skips its "Arm scripts?" confirm while Paper
- * mode is on. So with Scripts live armed, turning Paper off is the click that
- * starts real orders, and it went straight through with no confirm at all.
- * It gets the master switch's confirm, worded the same way.
- */
-export function confirmLeavePaperMode(config: Partial<TraderConfig> | null | undefined): boolean {
-  if (!config?.scriptsLiveEnabled) return true; // nothing armed: paper off places no orders
-  // The app in Paper places no real order whatever this switch says.
-  if (config.accountMode !== 'live') return true;
-  return window.confirm(
-    'Leave Paper mode? Scripts live is ON: every ENABLED script will start placing REAL orders on your '
-    + 'Kalshi account.',
-  );
-}
-
-function Toggle({ checked, onChange }: { checked: boolean; onChange: (v: boolean) => void }) {
-  return (
-    <button
-      role="switch"
-      aria-checked={checked}
-      onClick={() => onChange(!checked)}
-      className={cls(
-        'relative h-5 w-9 shrink-0 rounded-full border transition-colors',
-        checked ? 'border-krypt-purple/60 bg-krypt-purple/40' : 'border-krypt-border bg-krypt-surface2',
-      )}
-    >
-      <span
-        className={cls(
-          'absolute top-0.5 h-3.5 w-3.5 rounded-full bg-white transition-all',
-          checked ? 'left-[18px]' : 'left-0.5',
-        )}
-      />
-    </button>
-  );
-}
-
-function Stat({ label, value, sub, tone }: { label: string; value: string; sub?: string; tone?: 'good' | 'bad' }) {
-  return (
-    <div className="rounded-lg bg-krypt-surface2/60 p-2">
-      <div className="text-[10px] uppercase tracking-wide text-krypt-dim">{label}</div>
-      <div className={cls('font-mono text-sm', tone === 'good' ? 'text-krypt-win' : tone === 'bad' ? 'text-krypt-loss' : 'text-white')}>{value}</div>
-      {sub && <div className="text-[10px] text-krypt-dim">{sub}</div>}
-    </div>
   );
 }

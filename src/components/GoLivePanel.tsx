@@ -4,6 +4,7 @@ import {
 } from 'lucide-react';
 import type { AgentPaperSummary, ForecastScoreboard, PaperBook } from '@shared/market';
 import type { TraderConfig } from '@shared/types';
+import { agentsOf } from '@shared/agents';
 import type { PageId } from '../App';
 import { ConfirmDialog, DialogShell, NumberInput, Switch } from './common';
 import { useApp } from '../state/AppStateProvider';
@@ -13,10 +14,11 @@ import { liveSwitchMessage } from '../utils/liveEngines';
 import {
   agentRecord, agentRecordFor, agentsLiveOnProduction, backToPaperPatch, currentCaps,
   defaultLiveSelection, goLiveAgentNames, goLiveChecklist, goLivePatch, goLiveSummary,
-  liveAgents, liveCandidates, noAgentReachable, STARTER_CAPS,
+  liveAgents, liveDraft, liveCandidates, noAgentReachable, STARTER_CAPS,
   type AgentCaps, type GoLiveStep, type KeyVerify, type StepState,
 } from '../utils/goLive';
-import { userMessage } from '../utils/errors';
+import { UNCONFIRMED } from '@shared/errors';
+import { errorCode, userMessage } from '../utils/errors';
 
 /**
  * One screen for putting an AI agent on real money.
@@ -33,8 +35,8 @@ import { userMessage } from '../utils/errors';
 
 const STATE_ICON: Record<StepState, { Icon: typeof CheckCircle2; tone: string; label: string }> = {
   ok: { Icon: CheckCircle2, tone: 'text-krypt-win', label: 'Ready' },
-  warn: { Icon: AlertTriangle, tone: 'text-krypt-warn', label: 'Acknowledged' },
-  apply: { Icon: CircleDot, tone: 'text-krypt-purple', label: 'Applied by Go live' },
+  warn: { Icon: AlertTriangle, tone: 'text-krypt-warn', label: 'Read this' },
+  apply: { Icon: CircleDot, tone: 'text-krypt-accent', label: 'Applied by Go live' },
   block: { Icon: XCircle, tone: 'text-krypt-loss', label: 'Needs you' },
 };
 
@@ -119,6 +121,15 @@ export function GoLivePanel({
       setStage('done');
       toast.warn('Agents are LIVE on your real Kalshi account.');
     } catch (e) {
+      if (errorCode(e) === UNCONFIRMED) {
+        // Stored, and the engine may well have it: "failed" would leave someone
+        // with live agents they think are off.
+        setApplied(patch);
+        setStage('done');
+        toast.push('Agents may be LIVE now: the engine has not confirmed it yet. To undo it, press Back to paper.', 'error', 20_000);
+        await Promise.allSettled([refresh.state(), refresh.credentials(), refresh.account(), refresh.backend()]);
+        return;
+      }
       toast.error(`Go live failed: ${userMessage(e)}`);
     } finally {
       setApplying(false);
@@ -136,6 +147,19 @@ export function GoLivePanel({
     }
   };
 
+  // Changing a live setup goes through the same checklist, from what is live
+  // now. The tick for a weak record starts empty again: it was given for the
+  // agents that were live then, not for the one being added.
+  const change = (): void => {
+    const now = liveDraft(config);
+    setCaps(now.caps);
+    setApproval(now.approval);
+    setApprovalOffAck(now.approvalOffAck);
+    setLiveAgentIds(now.liveAgentIds);
+    setRecordAck(false);
+    setStage('checklist');
+  };
+
   // What going Live would arm, from the SAME message the account's own Go
   // live confirms with — evaluated on the config as it will be, so the
   // agents' own arm is in the list.
@@ -150,7 +174,7 @@ export function GoLivePanel({
           <ShieldCheck className="mt-0.5 h-5 w-5 shrink-0 text-krypt-loss" />
           <div className="flex-1">
             <h3 className="text-sm font-semibold text-white">Go live</h3>
-            <p className="mt-0.5 text-[11px] text-krypt-muted">
+            <p className="mt-0.5 text-xs text-krypt-muted">
               Everything that decides whether an agent can spend real money, with its real state.
               Nothing is changed until the last button.
             </p>
@@ -165,6 +189,7 @@ export function GoLivePanel({
             config={config}
             applied={applied}
             authOk={backend.authOk}
+            onChange={change}
             onBackToPaper={() => void backToPaper()}
             onClose={onClose}
           />
@@ -222,20 +247,20 @@ export function GoLivePanel({
                           <span className="text-base leading-none">{a.emoji}</span>
                           <span className="min-w-0 flex-1">
                             <span className="block text-xs font-medium text-white">{a.name}</span>
-                            <span className="block text-[11px] text-krypt-muted">
+                            <span className="block text-xs text-krypt-muted">
                               {r.forecasts === null ? '—' : r.forecasts} forecasts · {r.settled}/{r.minScored} settled
                               {' '}· skill {r.skill === null ? '—' : `${(r.skill * 100).toFixed(1)}%`}
                               {' '}· paper {fmtUsd(r.paperPnlUsd, { sign: true })}
                             </span>
-                            <span className={cls('block text-[11px]', TONE[r.tone])}>{r.headline}</span>
+                            <span className={cls('block text-xs', TONE[r.tone])}>{r.headline}</span>
                           </span>
                         </label>
                       );
                     })}
                     {candidates.length === 0 && (
-                      <p className="text-[11px] text-krypt-loss">Every agent is switched off. Switch one on first.</p>
+                      <p className="text-xs text-krypt-loss">Every agent is switched off. Switch one on first.</p>
                     )}
-                    <p className="text-[11px] text-krypt-dim">
+                    <p className="text-xs text-krypt-dim">
                       Unticked agents trade paper. Each live agent&apos;s own rules and caps apply on top of the caps below.
                     </p>
                   </div>
@@ -260,7 +285,7 @@ export function GoLivePanel({
                       >
                         Use starter caps
                       </button>
-                      <span className="text-[11px] text-krypt-dim">
+                      <span className="text-xs text-krypt-dim">
                         $5/order, $20/day, 3 positions, $10 daily loss. Written when you press Go live.
                       </span>
                     </div>
@@ -268,7 +293,7 @@ export function GoLivePanel({
                 )}
                 {step.id === 'approval' && (
                   <div className="mt-2">
-                    <p className="mb-2 text-[11px] text-krypt-muted">
+                    <p className="mb-2 text-xs text-krypt-muted">
                       Each live order waits for you to approve it (here, or by phone if remote
                       trading is on), is re-checked against the market when you approve, and
                       expires after 10 minutes.
@@ -283,7 +308,7 @@ export function GoLivePanel({
                   </div>
                 )}
                 {step.id === 'env' && envMessage && (
-                  <pre className="mt-2 whitespace-pre-wrap rounded-lg border border-krypt-loss/30 bg-krypt-loss/5 p-3 font-sans text-[11px] leading-relaxed text-white/80">
+                  <pre className="mt-2 whitespace-pre-wrap rounded-lg border border-krypt-loss/30 bg-krypt-loss/5 p-3 font-sans text-xs leading-relaxed text-white/80">
                     {envMessage}
                   </pre>
                 )}
@@ -292,7 +317,7 @@ export function GoLivePanel({
 
             <div className="flex items-center justify-end gap-2 pt-1">
               {!list.ready && (
-                <span className="mr-auto text-[11px] text-krypt-loss" data-qa="golive-blocked">
+                <span className="mr-auto text-xs text-krypt-loss" data-qa="golive-blocked">
                   {list.steps.filter((s) => s.state === 'block').map((s) => s.title).join(', ')} still
                   {list.steps.filter((s) => s.state === 'block').length === 1 ? ' needs' : ' need'} you.
                 </span>
@@ -315,12 +340,12 @@ export function GoLivePanel({
             <p className="rounded-lg border border-krypt-loss/40 bg-krypt-loss/10 p-3 text-sm text-white" data-qa="golive-summary">
               {goLiveSummary(draft, liveNames)}
             </p>
-            <ul className="list-disc space-y-1 pl-5 text-[11px] text-krypt-muted">
+            <ul className="list-disc space-y-1 pl-5 text-xs text-krypt-muted">
               {patch.accountMode && <li>Switch the whole app from Paper to <span className="text-krypt-loss">Live</span> (real money).</li>}
               <li>Set agent trade mode to <span className="text-krypt-loss">Live</span>.</li>
               <li>
                 Live: <span className="text-krypt-loss">{liveNames.join(', ')}</span>.
-                {candidates.length > liveNames.length && ' Every other agent is set to paper.'}
+                {agentsOf(config).length > liveNames.length && ' Every other agent is set to paper.'}
               </li>
               {(['mcpMaxOrderUsd', 'mcpDailySpendUsd', 'mcpMaxPositions', 'mcpDailyLossUsd'] as const)
                 .filter((k) => k in patch)
@@ -333,17 +358,17 @@ export function GoLivePanel({
               <li>Nothing else: the forecast-before-buy rule, minimum edge, terminal caps and permissions stay as they are.</li>
             </ul>
             {record.needsAck && (
-              <p className={cls('text-[11px]', TONE[record.tone])}>
+              <p className={cls('text-xs', TONE[record.tone])}>
                 You acknowledged: {record.headline}
               </p>
             )}
             {envMessage && (
-              <pre className="whitespace-pre-wrap rounded-lg border border-krypt-loss/30 bg-krypt-loss/5 p-3 font-sans text-[11px] leading-relaxed text-white/80">
+              <pre className="whitespace-pre-wrap rounded-lg border border-krypt-loss/30 bg-krypt-loss/5 p-3 font-sans text-xs leading-relaxed text-white/80">
                 {envMessage}
               </pre>
             )}
             {noAgentReachable(config) && (
-              <p className="text-[11px] text-krypt-warn">
+              <p className="text-xs text-krypt-warn">
                 No agent can reach the app yet: the MCP server and Autopilot are both off. Live mode
                 waits until you connect one, and that one will be able to spend.
               </p>
@@ -404,7 +429,7 @@ export function StepRow({
   return (
     <div
       className={cls(
-        'rounded-xl border p-3',
+        'rounded-lg border p-3',
         step.state === 'block' ? 'border-krypt-loss/30 bg-krypt-loss/[0.04]' : 'border-white/[0.07] bg-white/[0.025]',
       )}
       data-qa={`golive-step-${step.id}`}
@@ -415,9 +440,9 @@ export function StepRow({
         <div className="min-w-0 flex-1">
           <div className="flex items-baseline gap-2">
             <span className="text-sm text-white">{n}. {step.title}</span>
-            <span className={cls('text-[10px] uppercase tracking-wider', tone)}>{label}</span>
+            <span className={cls('text-xs first-letter:uppercase', tone)}>{label}</span>
           </div>
-          {!hideDetail && <p className="mt-0.5 text-[11px] text-krypt-muted">{step.detail}</p>}
+          {!hideDetail && <p className="mt-0.5 text-xs text-krypt-muted">{step.detail}</p>}
           {children}
         </div>
       </div>
@@ -430,7 +455,7 @@ function RecordBlock({
 }: { record: ReturnType<typeof agentRecord>; ack: boolean; onAck: (v: boolean) => void }) {
   const stat = (label: string, value: string, tone?: string) => (
     <div className="rounded-lg border border-white/[0.06] bg-white/[0.02] px-2 py-1.5">
-      <div className="text-[10px] uppercase tracking-wider text-krypt-dim">{label}</div>
+      <div className="text-xs first-letter:uppercase text-krypt-dim">{label}</div>
       <div className={cls('font-mono text-sm', tone ?? 'text-white')}>{value}</div>
     </div>
   );
@@ -448,7 +473,7 @@ function RecordBlock({
         {record.headline}
       </p>
       {record.notes.map((n) => (
-        <p key={n} className="mt-1 text-[11px] text-krypt-warn">{n}</p>
+        <p key={n} className="mt-1 text-xs text-krypt-warn">{n}</p>
       ))}
       {record.needsAck && (
         <label
@@ -465,8 +490,9 @@ function RecordBlock({
             data-qa="golive-record-ack"
           />
           <span className="text-xs text-white/90">
-            I understand nothing here shows my agent beats the market price, and I am choosing to
-            let it trade real money anyway.
+            {record.verdict === 'beats'
+              ? 'I understand a record of past markets can be luck, and I am choosing to let it trade real money.'
+              : 'I understand nothing here shows my agent beats the market price, and I am choosing to let it trade real money anyway.'}
           </span>
         </label>
       )}
@@ -486,11 +512,12 @@ function CapInput({
 }
 
 function DoneView({
-  config, applied, authOk, onBackToPaper, onClose,
+  config, applied, authOk, onChange, onBackToPaper, onClose,
 }: {
   config: Partial<TraderConfig> | null;
   applied: Partial<TraderConfig> | null;
   authOk: boolean;
+  onChange: () => void;
   onBackToPaper: () => void;
   onClose: () => void;
 }) {
@@ -506,17 +533,17 @@ function DoneView({
           {live ? 'Agents are LIVE on your real Kalshi account.' : 'Applied, but agents are not live on real money yet.'}
         </p>
         {live && (
-          <p className="mt-1 text-[11px] text-krypt-loss">
+          <p className="mt-1 text-xs text-krypt-loss">
             Live: {liveAgents(config).map((a) => a.name).join(', ')}. Every other agent trades paper.
           </p>
         )}
-        <p className="mt-1 text-[11px] text-krypt-muted">
+        <p className="mt-1 text-xs text-krypt-muted">
           Up to {fmtUsd(caps.mcpDailySpendUsd)}/day, {fmtUsd(caps.mcpMaxOrderUsd)} per order,{' '}
           {caps.mcpMaxPositions} open positions, buys stop after {fmtUsd(caps.mcpDailyLossUsd)} lost in a day.
           Approvals are {config?.mcpLiveApproval === false ? <span className="text-krypt-loss">OFF</span> : 'ON'}.
         </p>
         {applied?.accountMode && (
-          <p className={cls('mt-1 text-[11px]', authOk ? 'text-krypt-win' : 'text-krypt-warn')}>
+          <p className={cls('mt-1 text-xs', authOk ? 'text-krypt-win' : 'text-krypt-warn')}>
             {authOk
               ? 'Switched the app to Live and connected.'
               : 'Switched the app to Live, but the backend has not confirmed the key yet. Check the API Keys page.'}
@@ -525,6 +552,7 @@ function DoneView({
       </div>
       <div className="flex justify-end gap-2">
         <button onClick={onClose} className="krypt-btn-default text-xs">Close</button>
+        <button onClick={onChange} className="krypt-btn-default text-xs" data-qa="golive-change">Change</button>
         <button onClick={onBackToPaper} className="krypt-btn-primary text-xs" data-qa="golive-back-to-paper">
           Back to paper
         </button>

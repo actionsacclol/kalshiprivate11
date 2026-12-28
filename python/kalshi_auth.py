@@ -8,6 +8,7 @@ import os
 import sys
 import threading
 import time
+from collections import deque
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Optional, Union
@@ -231,7 +232,33 @@ _ENVS = (PRODUCTION, PAPER)
 class PaperModeError(RuntimeError):
     """A signed Kalshi request was attempted while the app is in Paper mode.
     Raised before any key is read, so a paper session can never reach the
-    user's real account by any path that signs."""
+    user's real account by any path that signs.
+
+    One thing is signed in Paper, and only when the user switched it on
+    (`paper_live_data`): the opening of Kalshi's market-data connection, by
+    sign_data_feed_handshake. No request is signed, ever."""
+
+
+# The one string Paper may sign: the opening of Kalshi's websocket. A constant
+# here and never an argument, so no caller can turn this into the signature of
+# an order. Kalshi's websocket takes subscribe / unsubscribe /
+# list_subscriptions / update_subscription and nothing else (its AsyncAPI
+# reference, read 2026-12-27): no order can be created, changed or cancelled
+# over it and no money moved. Those are REST calls, each signed over its own
+# method and path by sign_headers, which refuses in Paper.
+_DATA_FEED_METHOD = "GET"
+_DATA_FEED_PATH = "/trade-api/ws/v2"
+# The user's switch "Live Kalshi data in Paper". Off until their settings say so.
+_paper_data_feed = False
+
+
+def set_paper_data_feed(on: bool) -> None:
+    global _paper_data_feed
+    _paper_data_feed = on is True
+
+
+def paper_data_feed() -> bool:
+    return _paper_data_feed
 
 
 def _env_api_key_file(env: str) -> Path:
@@ -545,6 +572,44 @@ def sync_server_time(force: bool = False) -> int:
     return _server_offset_ms
 
 
+# What each fresh HTTP answer proves about Kalshi's clock: (our monotonic time,
+# lowest and highest possible offset in seconds).
+_date_bounds: deque = deque(maxlen=600)
+_DATE_MAX_AGE = 600.0
+_DATE_MAX_ROUND = 1.0
+
+
+def note_date(t_send: float, t_recv: float, date_header: Optional[str]) -> None:
+    """One public answer's Date header, with our time.time() around the call.
+    Never raises. It only names a second, but Kalshi stamped it between our
+    sending and receiving, and many answers together narrow that down."""
+    if not date_header or not 0.0 <= t_recv - t_send <= _DATE_MAX_ROUND:
+        return
+    try:
+        at = parsedate_to_datetime(date_header).timestamp()
+    except (TypeError, ValueError, IndexError):
+        return
+    _date_bounds.append((time.monotonic(), at - t_recv, at + 1.0 - t_send))
+
+
+def date_offset() -> Optional[tuple[float, float]]:
+    """(Kalshi's clock minus ours, how wide the guess is), both in seconds, or
+    None when nothing was seen. For lining up recorded data only: signing and
+    the close guards keep server_now()."""
+    since = time.monotonic() - _DATE_MAX_AGE
+    lo = hi = None
+    for seen, a, b in reversed(_date_bounds):
+        if seen < since:
+            break
+        if lo is None:
+            lo, hi = a, b
+        elif max(lo, a) > min(hi, b):
+            break              # this PC's clock was changed; older answers are void
+        else:
+            lo, hi = max(lo, a), min(hi, b)
+    return None if lo is None else ((lo + hi) / 2.0, hi - lo)
+
+
 def _bg_sync() -> None:
     global _sync_in_progress
     try:
@@ -610,9 +675,27 @@ def sign_headers_with(api_key: str, private_key: SigningKey,
     }
 
 
+def sign_data_feed_handshake() -> dict[str, str]:
+    """The headers that open Kalshi's market-data websocket. It takes no
+    method and no path: what it signs is fixed above.
+
+    Live: the same signature as always. Paper: only with the user's switch on,
+    and with the pair read straight from disk (load_env_credentials), so the
+    cache sign_headers uses stays empty and the global env stays Paper. The
+    connection it opens is used for market data alone (kalshi_ws subscribes to
+    nothing of the account's in Paper and drops what it did not ask for)."""
+    if _current_env != PAPER:
+        return sign_headers(_DATA_FEED_METHOD, _DATA_FEED_PATH)
+    if not _paper_data_feed:
+        raise PaperModeError("Paper mode: live Kalshi data is switched off, so nothing is signed")
+    key_id, key = load_env_credentials(PRODUCTION)
+    return sign_headers_with(key_id, key, _DATA_FEED_METHOD, _DATA_FEED_PATH)
+
+
 def sign_headers(method: str, path: str) -> dict[str, str]:
-    # The structural Paper guarantee: every signed REST call and both
-    # websockets sign here, and in Paper this refuses before a key is read.
+    # The structural Paper guarantee: every signed REST call signs here, and in
+    # Paper this refuses before a key is read. The websockets' opening goes
+    # through sign_data_feed_handshake, which can sign that one string only.
     if _current_env == PAPER:
         raise PaperModeError("Paper mode: nothing is signed with your Kalshi key")
     ts = str(now_ms())

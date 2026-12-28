@@ -5,7 +5,7 @@ import {
   AGENT_CATEGORIES, AGENT_COLORS, AGENT_GUIDE_MAX, effectiveCaps, type AgentCategory,
   type McpAgent,
 } from '@shared/agents';
-import { ConfirmDialog, Modal } from '../common';
+import { Modal } from '../common';
 import { GlassButton } from '../glass/GlassButton';
 import { GlassSegmented } from '../glass/GlassSegmented';
 import {
@@ -17,13 +17,15 @@ import { cls, fmtUsd } from '../../utils/format';
  * Make or edit one of the user's AI traders.
  *
  * Three sections, in the order a beginner thinks about it: who it is (the
- * guide), what it may trade (rules), and how much it may spend (money, mode).
+ * guide), what it may trade (rules), and how much it may spend (money).
  * The page says plainly which is which: the guide is advice to the model and
  * can be ignored by it; the rules and caps are enforced by the app on every
  * order THIS AGENT places — not on scripts it writes or settings it changes,
- * if the user granted those permissions. Nothing is saved until Save;
- * switching to live has its own confirm and says that it does nothing while
- * the app or the global trade mode isn't live.
+ * if the user granted those permissions. Nothing is saved until Save.
+ *
+ * Paper or Live is only shown here. It is changed in Go live, where the caps,
+ * the approvals and the agent's record are on the same screen: a second switch
+ * in an editor armed an agent with none of them in view.
  */
 
 const EMOJIS = ['🤖', '🔎', '🏀', '📈', '🔄', '⏳', '🧠', '🦉', '🎯', '⚖️', '🗳️', '🌦️'];
@@ -47,16 +49,11 @@ export function AgentEditor({
 }) {
   const [form, setForm] = useState<AgentForm>(() => agentToForm(agent));
   const [touched, setTouched] = useState(false);
-  const [armLive, setArmLive] = useState(false);
   const [saving, setSaving] = useState(false);
   const errors = useMemo(() => validateAgentForm(form, otherNames), [form, otherNames]);
   const show = (k: keyof AgentForm): string | undefined => (touched || form[k] !== agentToForm(agent)[k] ? errors[k] : undefined);
   const set = <K extends keyof AgentForm>(k: K, v: AgentForm[K]): void => setForm((f) => ({ ...f, [k]: v }));
 
-  // Live only when BOTH the app (account mode) and agent trading are Live:
-  // in Paper no agent order is real, whatever the agent says.
-  const appLive = config?.accountMode === 'live';
-  const globalLive = config?.mcpTradeMode === 'live' && appLive;
   const caps = useMemo(() => {
     const n = (v: string): number | null => {
       const x = parseField(v);
@@ -94,7 +91,7 @@ export function AgentEditor({
       <div className="max-h-[80vh] overflow-y-auto pr-1" data-qa="agent-editor">
         <div className="mb-4 flex items-start gap-3">
           <span
-            className="grid h-10 w-10 shrink-0 place-items-center rounded-xl text-xl"
+            className="grid h-10 w-10 shrink-0 place-items-center rounded-lg text-xl"
             style={{ background: `${form.color}26`, boxShadow: `inset 0 0 0 1px ${form.color}66` }}
           >
             {form.emoji || '🤖'}
@@ -103,7 +100,7 @@ export function AgentEditor({
             <h3 className="text-base font-semibold text-white">
               {isNew ? 'New agent' : `Edit ${agent.name}`}
             </h3>
-            <p className="text-[11px] text-krypt-muted">
+            <p className="text-xs text-krypt-muted">
               Your own AI trader: a personality and a way of deciding, inside rails it cannot change.
             </p>
           </div>
@@ -112,7 +109,7 @@ export function AgentEditor({
           </button>
         </div>
 
-        <Block icon={<Sparkles className="h-4 w-4 text-krypt-purple" />} title="1. Personality"
+        <Block icon={<Sparkles className="h-4 w-4 text-krypt-accent" />} title="1. Personality"
           note="Who it is and how it should think. Advice to the model: it reads this, but the app does not enforce it.">
           <div className="grid gap-3 sm:grid-cols-[1fr,auto]">
             <Field label="Name" error={show('name')}>
@@ -141,7 +138,7 @@ export function AgentEditor({
                 <button
                   key={e} type="button" onClick={() => set('emoji', e)}
                   className={cls('grid h-8 w-8 place-items-center rounded-lg border text-base transition',
-                    form.emoji === e ? 'border-krypt-purple/70 bg-krypt-purple/15' : 'border-white/[0.07] bg-white/[0.03] hover:border-white/20')}
+                    form.emoji === e ? 'border-krypt-accent/70 bg-krypt-accent/15' : 'border-white/[0.07] bg-white/[0.03] hover:border-white/20')}
                 >
                   {e}
                 </button>
@@ -160,7 +157,7 @@ export function AgentEditor({
               placeholder={'You are a patient sports trader.\n- Only NBA games settling within two days.\n- Read the rules, form your own number, then compare with the price.\n- Record a forecast on every game you study; trade only when the edge after fees clears your minimum.'}
             />
           </Field>
-          <ul className="mt-2 space-y-1 text-[11px] text-krypt-muted">
+          <ul className="mt-2 space-y-1 text-xs text-krypt-muted">
             {GUIDE_TIPS.map((t) => <li key={t}>• {t}</li>)}
           </ul>
         </Block>
@@ -173,7 +170,7 @@ export function AgentEditor({
           <Field label="Never these categories" error={show('categoriesDeny')}>
             <Chips selected={form.categoriesDeny} onToggle={(c) => toggleCat('categoriesDeny', c)} tone="loss" qa="deny" />
           </Field>
-          <p className="-mt-1 mb-2 text-[11px] text-krypt-dim">
+          <p className="-mt-1 mb-2 text-xs text-krypt-dim">
             A market whose category Kalshi doesn&apos;t publish is refused while either list is set — a guess is not a category.
           </p>
           <div className="grid gap-3 sm:grid-cols-2">
@@ -224,27 +221,21 @@ export function AgentEditor({
               <Num value={form.dailySpendUsd} onChange={(v) => set('dailySpendUsd', v)} placeholder={`global ${caps.global.dailySpendUsd}`} />
             </Field>
           </div>
-          <div className="mt-3">
-            <span className="krypt-label">Mode</span>
-            <GlassSegmented
-              value={form.mode}
-              onChange={(m) => { if (m === 'live' && form.mode !== 'live') setArmLive(true); else set('mode', m); }}
-              options={[{ value: 'paper', label: 'Paper' }, { value: 'live', label: 'Live' }]}
-            />
-            <p className={cls('mt-1.5 text-[11px]', form.mode === 'live' ? 'text-krypt-loss' : 'text-krypt-muted')}>
-              {form.mode === 'paper'
-                ? 'Real order books, imaginary money. Its record builds without risking anything.'
-                : globalLive
-                  ? 'LIVE: its orders spend your real balance, inside every cap and approval.'
-                  : !appLive
-                    ? `Set to live, but the app is in Paper, so it trades ${config?.mcpTradeMode === 'off' ? 'nothing' : 'paper'}. It only spends real money once the app is Live (Settings → Account → Go live) and agent trading is Live.`
-                    : `Set to live, but agent trading is ${config?.mcpTradeMode ?? 'paper'} right now, so it trades ${config?.mcpTradeMode === 'off' ? 'nothing' : 'paper'}. It only goes live when agent trading is Live (use Go live on the AI Agents page).`}
-            </p>
-          </div>
+          <p className={cls('mt-1 text-xs', form.mode === 'live' ? 'text-krypt-loss' : 'text-krypt-muted')} data-qa="agent-mode">
+            {form.mode === 'live'
+              ? 'This agent is set to Live: it can spend real money when agent trading is live.'
+              : 'This agent uses practice money. To use real money, press Go live on AI Agents.'}
+          </p>
+          {/* One way only: taking real money away needs no checklist. */}
+          {form.mode === 'live' && (
+            <button type="button" className="krypt-btn-default mt-2 text-xs" onClick={() => set('mode', 'paper')} data-qa="agent-to-paper">
+              Use practice money
+            </button>
+          )}
         </Block>
 
         {touched && !formIsValid(errors) && (
-          <p className="mb-2 flex items-center gap-1.5 text-[11px] text-krypt-loss">
+          <p className="mb-2 flex items-center gap-1.5 text-xs text-krypt-loss">
             <AlertTriangle className="h-3.5 w-3.5" /> Fix the fields marked in red.
           </p>
         )}
@@ -255,41 +246,15 @@ export function AgentEditor({
           </GlassButton>
         </div>
       </div>
-
-      <ConfirmDialog
-        open={armLive}
-        title={`Let ${form.name.trim() || 'this agent'} trade real money?`}
-        danger
-        confirmLabel="Set to live"
-        onClose={() => setArmLive(false)}
-        onConfirm={() => { setArmLive(false); set('mode', 'live'); }}
-        body={
-          <div className="space-y-2">
-            <p>
-              When agent trading is <span className="text-white">Live</span>, this agent&apos;s orders
-              spend your real Kalshi balance — every one still needs a forecast that clears its
-              minimum edge after fees, stays inside its caps and the global ones, and waits for your
-              approval unless you turned approvals off.
-            </p>
-            <p className="text-krypt-warn">
-              {globalLive
-                ? 'Agent trading is Live right now, so this applies as soon as you save.'
-                : appLive
-                  ? 'Agent trading is not Live right now: nothing changes until you use Go live.'
-                  : 'The app is in Paper right now: nothing changes until you switch the app to Live and use Go live.'}
-            </p>
-          </div>
-        }
-      />
     </Modal>
   );
 }
 
 function Block({ icon, title, note, children }: { icon: ReactNode; title: string; note: string; children: ReactNode }) {
   return (
-    <section className="mb-4 rounded-xl border border-white/[0.07] bg-white/[0.025] p-4">
+    <section className="mb-4 rounded-lg border border-white/[0.07] bg-white/[0.025] p-4">
       <div className="mb-1 flex items-center gap-2 text-sm font-semibold text-white">{icon}{title}</div>
-      <p className="mb-3 text-[11px] text-krypt-muted">{note}</p>
+      <p className="mb-3 text-xs text-krypt-muted">{note}</p>
       {children}
     </section>
   );
@@ -302,7 +267,7 @@ function Field({ label, hint, error, children }: { label: string; hint?: string;
     <div className="mb-3 block">
       <span className="krypt-label">{label}</span>
       {children}
-      {error ? <span className="mt-1 block text-[11px] text-krypt-loss" role="alert">{error}</span>
+      {error ? <span className="mt-1 block text-xs text-krypt-loss" role="alert">{error}</span>
         : hint ? <span className="krypt-help block">{hint}</span> : null}
     </div>
   );
@@ -333,7 +298,7 @@ function Chips({ selected, onToggle, tone, qa }: {
           <button
             key={c.id} type="button" onClick={() => onToggle(c.id)} data-qa={`cat-${qa}-${c.id}`}
             aria-pressed={on}
-            className={cls('rounded-full border px-2.5 py-1 text-[11px] transition',
+            className={cls('rounded-full border px-2.5 py-1 text-xs transition',
               on
                 ? tone === 'win' ? 'border-krypt-win/60 bg-krypt-win/15 text-white' : 'border-krypt-loss/60 bg-krypt-loss/15 text-white'
                 : 'border-white/[0.08] bg-white/[0.03] text-krypt-muted hover:border-white/20 hover:text-white')}

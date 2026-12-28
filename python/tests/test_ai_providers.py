@@ -510,13 +510,13 @@ def _billed(net) -> list:
 def test_check_openrouter_ok_lists_models_and_tool_support(net):
     net.on("GET", "/api/v1/key", J(200, {"data": {"label": "x", "limit_remaining": 4.2}}))
     net.on("GET", "/api/v1/models", J(200, {"data": [
-        {"id": "google/gemini-2.5-flash", "supported_parameters": ["tools", "max_tokens"],
+        {"id": "google/gemini-3.8-flash", "supported_parameters": ["tools", "max_tokens"],
          "context_length": 1048576},
         {"id": "some/no-tools-model", "supported_parameters": ["max_tokens"]},
     ]}))
     res = ai.check_provider("openrouter", _cfg("openrouter"))
     assert res["ok"] is True and res["tools"] is True
-    assert res["models"] == ["google/gemini-2.5-flash", "some/no-tools-model"]
+    assert res["models"] == ["google/gemini-3.8-flash", "some/no-tools-model"]
     assert "accepted the key" in res["message"]
     assert _billed(net) == []
     # The listing is cached for the Settings dropdown, without a network call.
@@ -642,9 +642,9 @@ def test_check_anthropic_uses_the_free_listing(net, monkeypatch):
     res = ai.check_provider("anthropic", _cfg("anthropic"))
     assert res["ok"] is False and "That Anthropic API key was rejected" in res["message"]
     assert net.requests[0].headers["x-api-key"] == "sk-test"
-    net.on("GET", "/v1/models", J(200, {"data": [{"id": "claude-opus-5"}, {"id": "x"}]}))
+    net.on("GET", "/v1/models", J(200, {"data": [{"id": "claude-opus-5-6"}, {"id": "x"}]}))
     res = ai.check_provider("anthropic", _cfg("anthropic"))
-    assert res["ok"] is True and res["models"] == ["claude-opus-5"]
+    assert res["ok"] is True and res["models"] == ["claude-opus-5-6"]
     assert _billed(net) == []
 
 
@@ -725,7 +725,7 @@ def _final_turn(provider, text="Nothing worth trading.", usage=True):
 def _tools_ok(net):
     net.on("POST", "/api/show", J(200, {"capabilities": ["completion", "tools"]}))
     net.on("GET", "/api/v1/models", J(200, {"data": [
-        {"id": "google/gemini-2.5-flash", "supported_parameters": ["tools"],
+        {"id": "google/gemini-3.8-flash", "supported_parameters": ["tools"],
          "context_length": 1048576},
         {"id": "some/no-tools-model", "supported_parameters": ["max_tokens"]}]}))
 

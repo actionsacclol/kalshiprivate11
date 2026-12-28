@@ -1,12 +1,14 @@
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
+import { GlassBackdrop } from './components/glass/GlassBackdrop';
 import { TitleBar } from './components/TitleBar';
 import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
-import { GlassBackdrop } from './components/glass/GlassBackdrop';
+import { SectionTabs } from './components/SectionTabs';
 import { Crypto15mLiveBanner } from './components/Crypto15mLiveBanner';
 import { AppStateProvider, useApp } from './state/AppStateProvider';
 import { ToastProvider, useToast } from './state/ToastProvider';
 import { GuideHost } from './components/tour/GuideHost';
+import { KalshiAccountGate } from './components/KalshiSignup';
 import { autoOnboarding } from '@shared/onboarding';
 import { DashboardPage } from './pages/Dashboard';
 import { StrategiesPage } from './pages/Strategies';
@@ -14,15 +16,13 @@ import { SettingsPage } from './pages/Settings';
 import { PositionsPage } from './pages/Positions';
 import { SignalsPage } from './pages/Signals';
 import { HistoryPage } from './pages/History';
-import { ProfilesPage } from './pages/Profiles';
-import { LogsPage } from './pages/Logs';
 import { ApiKeysPage } from './pages/ApiKeys';
-import { AboutPage } from './pages/About';
 import { GuidePage } from './pages/Guide';
 import { VisualizerPage } from './pages/Visualizer';
 import { Crypto15mPage } from './pages/Crypto15m';
 import { PerpsPage } from './pages/Perps';
 import { BacktestPage } from './pages/Backtest';
+import { BrainPage } from './pages/Brain';
 import { ScriptsPage } from './pages/Scripts';
 import { TerminalPage } from './pages/Terminal';
 import { TerminalPortfolioPage } from './pages/TerminalPortfolio';
@@ -52,13 +52,41 @@ export default function App() {
   );
 }
 
+/** Real agent orders are heard of on every page. One that waits for the user's
+ *  OK expires after 10 minutes; AI Agents shows the order itself. */
+export function useReviewToast(page: PageId, setPage: (p: PageId) => void): void {
+  const toast = useToast();
+  // Read when the event comes: subscribing again on every page change could
+  // miss an order in between.
+  const pageRef = useRef(page);
+  useEffect(() => { pageRef.current = page; }, [page]);
+  const told = useRef(new Set<number>());
+  useEffect(() => window.krypt.terminal.onMcpOrder((d) => {
+    // The backend adds the id only to an order it queued, never to a sent one.
+    const id = d.approvalId;
+    // A real order that was sent, or a setting an agent changed: the dialog that
+    // turns approvals off promises "You will still be told about every order".
+    if (typeof id !== 'number') {
+      if (d.mode === 'live' || d.mode === 'action') toast.push(d.message, 'info', 10_000);
+      return;
+    }
+    if (d.mode !== 'live' || told.current.has(id)) return;
+    told.current.add(id);
+    if (pageRef.current === 'aiAgents') return;
+    toast.push('Your AI wants to place a real order.', 'warn', 60_000, {
+      label: 'Review', onClick: () => setPage('aiAgents'),
+    });
+  }), [setPage, toast]);
+}
+
 function Shell() {
   const [page, setPage, onPageCrash] = usePersistedPage();
-  // Minimized or in the tray: pause the aurora (and, via the same signal, the
-  // Agent Hub's render loop). See state/visibility.ts.
+  // Minimized or in the tray: pause every animation and the Agent
+  // Hub's render loop. See state/visibility.ts.
   useWindowVisibility();
   const { state } = useApp();
   const toast = useToast();
+  useReviewToast(page, setPage);
 
   // A standing instruction firing is a money moment and can happen while the
   // user is on any page — so it surfaces app-wide, not only on the Terminal.
@@ -105,18 +133,19 @@ function Shell() {
   const auto = autoOnboarding(state);
 
   return (
-    <GuideHost needsOnboarding={auto === 'first'} needsUpdateOnboarding={auto === 'update'} setPage={setPage}>
+    <GuideHost needsOnboarding={auto === 'first'} needsUpdateOnboarding={auto === 'update'} page={page} setPage={setPage}>
     <div className="flex h-full w-full flex-col">
       {/* Fixed z-0 and FIRST, so the positioned-but-z-auto row below paints
           over it without becoming a stacking context — page modals at z-50
-          must still outrank the title bar's z-30, as they did before. */}
+          must still outrank the title bar's z-30. */}
       <GlassBackdrop />
       <TitleBar />
       <div className="relative flex h-[calc(100%-2.25rem)] w-full">
         <Sidebar page={page} setPage={setPage} />
         <main className="relative flex flex-1 flex-col overflow-hidden">
-          <TopBar />
+          <TopBar page={page} />
           <Crypto15mLiveBanner />
+          <SectionTabs page={page} setPage={setPage} />
           {/* Only the page is guarded: the TopBar's Pause and the 15m kill
               banner above must survive any page crashing. */}
           <div className="flex-1 overflow-hidden">
@@ -127,6 +156,7 @@ function Shell() {
         </main>
       </div>
     </div>
+    <KalshiAccountGate />
     </GuideHost>
   );
 }
@@ -138,16 +168,14 @@ function PageRouter({ page, setPage }: { page: PageId; setPage: (p: PageId) => v
     case 'positions': return <PositionsPage />;
     case 'signals': return <SignalsPage />;
     case 'history': return <HistoryPage />;
-    case 'profiles': return <ProfilesPage />;
     case 'settings': return <SettingsPage />;
     case 'api': return <ApiKeysPage />;
-    case 'logs': return <LogsPage />;
     case 'guide': return <GuidePage />;
-    case 'about': return <AboutPage />;
     case 'visualizer': return <VisualizerPage />;
     case 'crypto15m': return <Crypto15mPage />;
     case 'perps': return <PerpsPage />;
     case 'backtest': return <BacktestPage />;
+    case 'brain': return <BrainPage onNav={setPage} />;
     case 'scripts': return <ScriptsPage />;
     case 'terminal': return <TerminalPage onNav={setPage} />;
     case 'terminalPortfolio': return <TerminalPortfolioPage />;

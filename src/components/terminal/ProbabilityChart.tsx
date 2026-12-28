@@ -80,9 +80,9 @@ export function ProbabilityChart({
               key={r.label}
               onClick={() => setRangeIdx(i)}
               className={cls(
-                'rounded px-2 py-1 text-[11px] font-medium transition-colors',
+                'rounded px-2 py-1 text-xs font-medium transition-colors',
                 i === rangeIdx
-                  ? 'bg-krypt-purple/15 text-white'
+                  ? 'bg-krypt-accent/15 text-white'
                   : 'text-krypt-dim hover:bg-white/5 hover:text-white',
               )}
             >
@@ -90,9 +90,9 @@ export function ProbabilityChart({
             </button>
           ))}
         </div>
-        <div className="ml-auto flex items-center gap-3 text-[10px] text-krypt-dim">
+        <div className="ml-auto flex items-center gap-3 text-xs text-krypt-dim">
           <span className="flex items-center gap-1">
-            <span className="h-0.5 w-4 rounded bg-krypt-purple" /> traded
+            <span className="h-0.5 w-4 rounded bg-krypt-accent" /> traded
           </span>
           <span className="flex items-center gap-1">
             <span className="h-0.5 w-4 rounded bg-krypt-win/60" /> bid
@@ -147,11 +147,11 @@ export function ProbabilityChart({
               )}
               <Tooltip content={<ChartTooltip intervalMin={range.intervalMin} />} />
               <Line
-                type="linear" dataKey="bid" stroke="#22C55E" strokeOpacity={0.45}
+                type="linear" dataKey="bid" stroke="#2EBD85" strokeOpacity={0.45}
                 strokeWidth={1} dot={false} isAnimationActive={false} connectNulls
               />
               <Line
-                type="linear" dataKey="ask" stroke="#EF4444" strokeOpacity={0.45}
+                type="linear" dataKey="ask" stroke="#F6465D" strokeOpacity={0.45}
                 strokeWidth={1} dot={false} isAnimationActive={false} connectNulls
               />
               {/* connectNulls is OFF here on purpose: a period with no trades
@@ -167,7 +167,7 @@ export function ProbabilityChart({
 
       {data && (
         <div className="mt-2 space-y-2">
-          <div className="text-[11px] text-krypt-dim">
+          <div className="text-xs text-krypt-dim">
             {traded} of {points.length} periods traded
             {data.emptyPeriods > 0 && ` · ${data.emptyPeriods} gaps left as gaps`}
             {' · '}prices are YES cents, which is the market’s probability
@@ -183,7 +183,7 @@ function ChartTooltip({ active, payload, label, intervalMin }: any) {
   if (!active || !payload?.length) return null;
   const p = payload[0].payload;
   return (
-    <div className="rounded-lg border border-krypt-border bg-krypt-surface/95 px-3 py-2 text-[11px] shadow-krypt-soft backdrop-blur">
+    <div className="rounded-lg border border-krypt-border bg-krypt-surface/95 px-3 py-2 text-xs">
       <div className="mb-1 text-krypt-dim">{fmtTs(Number(label), intervalMin)}</div>
       <Row label="Traded" value={p.close} empty="no trades this period" />
       <Row label="Bid" value={p.bid} empty="no bid" />

@@ -3,7 +3,7 @@
 // ("autopilot (claude-opus-5)"), the model it named in record_forecast, and —
 // for the Analyse button — the model that answered. One pure mapping, used by
 // onboarding (did THIS client connect?), the AI Agents page, the Agent Hub's
-// crew and the Council's seats, so the same agent has the same name and
+// crew, so the same agent has the same name and
 // colour everywhere.
 //
 // Every input string already passed the backend's shape and secret checks
@@ -14,7 +14,6 @@ import {
   AGENT_COLORS, DEFAULT_AGENT_COLOR, DEFAULT_AGENT_ID, agentsOf, cleanAgentName, isValidAgentId,
   type McpAgent,
 } from '@shared/agents';
-import type { McpClient } from '@shared/market';
 
 export type AgentKind =
   | 'claude-code' | 'cursor' | 'claude-desktop' | 'codex' | 'chatgpt' | 'windsurf' | 'gemini-cli'
@@ -23,7 +22,7 @@ export type AgentKind =
 export interface AgentIdentity {
   /** One per client: a crew member. */
   id: string;
-  /** One per client AND model: a Council seat ("each distinct client/model"). */
+  /** One per client AND model: one forecaster on the scoreboard. */
   seatId: string;
   kind: AgentKind;
   /** "Claude Code", "Cursor", "Autopilot", "Analyse". */
@@ -35,9 +34,6 @@ export interface AgentIdentity {
   color: string;
   /** A named agent's own emoji; absent for a client identity. */
   emoji?: string;
-  /** A short phrase from a named agent's guide — the USER's words, never a
-   *  number (guideMotto) — or null when none fits. */
-  motto?: string | null;
 }
 
 const NAME: Record<AgentKind, string> = {
@@ -151,11 +147,9 @@ export function agentIdentity(src: {
 
 // ── the user's NAMED agents (shared/agents.ts) ──────────────────────────────
 
-/** A name tag over a 30px figure and a Council plate have room for this many
+/** A name tag over a 30px figure has room for this many
  *  code points; the stored cap (AGENT_NAME_MAX, 40) is for the agent card. */
 export const HUB_NAME_MAX = 20;
-/** A guide phrase on a Council seat: a few words, not the guide. */
-export const MOTTO_MAX = 32;
 const COLOR_RE = /^#[0-9A-Fa-f]{6}$/;
 // What shared/agents strips from a name, for the emoji too (ZWJ stays: it
 // holds a family or a flag together).
@@ -177,32 +171,6 @@ function hubEmoji(raw: unknown): string | undefined {
 }
 
 /**
- * A few words of the agent's guide for its Council seat: the user's own
- * description of it ("You are a patient researcher." → "I'm a patient
- * researcher"). Never a number — a seat's only number is its forecast, and a
- * guide line like "buy under 30¢" read out beside it would look like one —
- * so a phrase with a digit is skipped. null when nothing fits.
- */
-export function guideMotto(guide: unknown): string | null {
-  const text = String(guide ?? '').replace(CTRL, '\n');
-  for (const part of text.split(/[\n.!?;:]+/).slice(0, 4)) {
-    let p = part.replace(/^[\s\-*•>#]+/, '').replace(/["“”‘’`*_]/g, '').replace(/\s+/g, ' ').trim();
-    if (Array.from(p).length < 4 || /\d/.test(p)) continue;
-    // the guide talks TO the agent; its seat speaks as itself
-    p = p.replace(/^you are\b/i, "I'm").replace(/^you're\b/i, "I'm").replace(/^you\b/i, 'I');
-    let out = '';
-    for (const w of p.split(' ')) {
-      const next = out ? `${out} ${w}` : w;
-      if (Array.from(next).length > MOTTO_MAX) break;
-      out = next;
-    }
-    if (!out) continue; // one enormous word: nothing readable to quote
-    return out.length < p.length ? `${out.replace(/[,\s]+$/, '')}…` : out;
-  }
-  return null;
-}
-
-/**
  * A named agent's identity, keyed by agent id — the identity its TOKEN
  * resolved to, which the tool-call stream carries as `agentId`. One crew
  * member per agent (`id`, whatever model drives it); `seatId` keeps the model
@@ -211,7 +179,7 @@ export function guideMotto(guide: unknown): string | null {
  * whichever door they came through.
  */
 export function namedAgentIdentity(
-  agent: { id: string; name: string; color: string; emoji?: string; guide?: string },
+  agent: { id: string; name: string; color: string; emoji?: string },
   model?: string | null,
 ): AgentIdentity {
   const short = shortModel(model);
@@ -225,7 +193,6 @@ export function namedAgentIdentity(
     label: short ? `${name} · ${short}` : name,
     color: COLOR_RE.test(agent.color) ? agent.color : AGENT_COLORS[hashIdx(agent.id, AGENT_COLORS.length)],
     emoji: hubEmoji(agent.emoji),
-    motto: guideMotto(agent.guide),
   };
 }
 
@@ -242,7 +209,7 @@ export function configuredAgents(config: Parameters<typeof agentsOf>[0]): McpAge
 /**
  * Who did it, for the Agent Hub: the user's named agent when the event (or
  * forecast row) says which, else the client/model identity. Used for the
- * Spaceship's crew, the Council's seats and the AI Agents page's lists, so a
+ * Spaceship's crew and the AI Agents page's lists, so a
  * named agent reads the same everywhere.
  *
  *  - No agent id (an older backend, the Analyse button) → agentIdentity.
@@ -266,7 +233,7 @@ export function hubAgentIdentity(
     const name = a ? a.name : (src.agentName ?? null);
     if (!name || name === 'Default') return agentIdentity(src);
     return namedAgentIdentity({
-      id: aid, name, color: a?.color ?? DEFAULT_AGENT_COLOR, emoji: a?.emoji, guide: a?.guide,
+      id: aid, name, color: a?.color ?? DEFAULT_AGENT_COLOR, emoji: a?.emoji,
     }, src.model);
   }
   if (a) return namedAgentIdentity(a, src.model);
@@ -279,9 +246,3 @@ export function hubAgentIdentity(
 export function tagLabel(who: AgentIdentity): string {
   return who.emoji ? `${who.emoji} ${who.label}` : who.label;
 }
-
-/** The onboarding picker's ids → the kind its handshake reports. */
-export const PICKER_KIND = {
-  'claude-code': 'claude-code', cursor: 'cursor', 'claude-desktop': 'claude-desktop', codex: 'codex',
-  chatgpt: 'chatgpt', windsurf: 'windsurf', 'gemini-cli': 'gemini-cli', vscode: 'vscode', opencode: 'opencode',
-} as const satisfies Record<McpClient, AgentKind>;

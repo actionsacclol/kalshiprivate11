@@ -236,7 +236,8 @@ def test_run_permission_is_separate_and_only_covers_its_own_scripts(state):
     err, body = _call("set_script_enabled", {"id": "mcp-own", "enabled": True})
     assert not err, body
     assert wb._script("mcp-own")["enabled"] == 1
-    assert "signal-only" in body["scriptsMode"]
+    # "Run my strategies" is off, so nothing runs (script_engine.run_tick).
+    assert body["scriptsMode"] == "off" and "Run my strategies" in body["note"]
 
 
 def test_a_trusted_script_is_never_backtested_unsandboxed_by_an_agent(state):
@@ -278,10 +279,10 @@ def test_signal_prices_are_normalised_and_zero_is_absent(state):
         conn.execute("INSERT INTO alerts (ticker, category, price, resolved, "
                      "outcome_correct) VALUES ('Z','sports',62,1,1)")
     _, whales = _call("summarize_research", {"dataset": "whale_trades", "group_by": "category"})
-    assert whales["buckets"][0]["avg_price_cents"] == 62.0      # not 31
+    assert whales["buckets"][0]["avg_side_cost_cents"] == 62.0  # not 31
     assert whales["buckets"][0]["hit_rate"] == 0.5
     _, alerts = _call("summarize_research", {"dataset": "momentum_alerts", "group_by": "category"})
-    assert alerts["buckets"][0]["avg_price_cents"] == 62.0      # not 6200
+    assert alerts["buckets"][0]["avg_side_cost_cents"] == 62.0  # not 6200
 
 
 def test_group_by_is_a_closed_set():

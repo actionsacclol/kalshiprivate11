@@ -10,7 +10,6 @@ import {
 } from '../src/hub/engine/jobs';
 import { Director, type Stage } from '../src/hub/engine/director';
 import type { Worker, Step } from '../src/hub/engine/crew';
-import { Council, type CouncilHost } from '../src/hub/council/debate';
 
 /**
  * The Agent Hub is wired to real events. Pinned here:
@@ -113,7 +112,7 @@ describe('payload builders keep absent values absent', () => {
   it('optimizer: only buckets that elected a winner become slots', () => {
     const ev = optimizerEvent({
       coin: 'BTC', granularityH: 4, sinceDays: 30, holdoutDays: 7, strategiesSwept: 40, caveat: '',
-      coinWinner: { name: 'BTC 15m Settlement Sniper', score: 1, n: 0, wins: 0, winRate: null, netCents: 0, t: null, pnlUsd: 0 },
+      coinWinner: { name: 'BTC 15m Settlement Sniper', score: 1, n: 0, wins: 0, winRate: null, netCents: 9, t: null, pnlUsd: 0 },
       assembled: { n: 10, wins: 6, winRate: 0.6, netCents: 1, t: 1, pnlUsd: 1 },
       schedule: [
         { bucket: '00:00', start: 0, end: 4, winner: 'Fade', config: {}, train: null, holdout: null },
@@ -314,7 +313,7 @@ describe('director: no timers create work', () => {
     expect(ship.startBacktest).not.toHaveBeenCalled();
     expect(say).not.toHaveBeenCalled();
     expect(ship.setHoloIdle).toHaveBeenLastCalledWith('SAVED · BEST', 'Sniper +1.8¢ ✓');
-    expect(d.backtestSign).toBe('1/1 edge');
+    expect(d.backtestSign).toBe('1 saved test');
   });
 
   it('a real backtest plays its real curve and says its real numbers', () => {
@@ -383,16 +382,5 @@ describe('director: no timers create work', () => {
     d.ingest({ ...EMPTY, signals: [sig(2, true), sig(1, false)] });
     run(d, 0.5);
     expect(say.mock.calls.some((c) => c[1] === 'WHALE → desk')).toBe(true);
-  });
-});
-
-describe('council: the Quant cites only a real AI read', () => {
-  it('quotes the analysis for that ticker, and nothing for another', () => {
-    const c = new Council({} as CouncilHost);
-    const now = Date.UTC(2026, 9, 6, 12, 0);
-    c.noteAnalysis({ kind: 'aiAnalysis', ticker: 'KXFED', title: null, provider: 'anthropic', verdict: 'cheap', fairCents: 58, confidence: 'medium' }, now - 12 * 60_000);
-    expect(c.aiCite('KXFED', now)).toBe('Claude, 12m ago: fair 58¢ · cheap');
-    expect(c.aiCite('KXOTHER', now)).toBeNull();
-    expect(c.aiCite('KXFED', now + 2 * 24 * 3600_000)).toBeNull();
   });
 });

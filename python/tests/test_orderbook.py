@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import asyncio
+
+import pytest
+
 import kalshi_api
 import trader
 
@@ -27,14 +31,34 @@ def test_fp_orderbook_restores_cross_pricing():
     assert trader._best_cross_price_cents(book, "yes") == 62
 
 
-def test_cross_pricing_rounds_decicent_levels_not_truncates():
-    """Main-engine regression: book levels are deci-cent floats now. int(5.7)
-    truncated to 5 -> cross 95c, a 1c overbid vs the historical round(5.7)=6 ->
-    cross 94c behavior."""
+def test_a_cross_price_reaches_a_seller_in_tenths_of_a_cent():
+    """The seller asks 94.3c. This was 94c for a while, to avoid "overbidding" by
+    a cent, and such an order waits below the seller. A limit is only the most we
+    pay: the fill is at the seller's 94.3c."""
     raw = {"orderbook_fp": {"no_dollars": [["0.0570", "100.00"]], "yes_dollars": []}}
     book = kalshi_api._normalize_orderbook(raw)
     assert book["no"] == [[5.7, 100.0]]
-    assert trader._best_cross_price_cents(book, "yes") == 94
+    assert trader._best_cross_price_cents(book, "yes") == 95
+
+
+@pytest.mark.parametrize("bid, cross", [(41.6, 59), (41.5, 59), (41.4, 59), (42.0, 58), (0.8, 99), (0.3, 99), (99.0, 1)])
+def test_the_order_price_is_never_below_the_seller(bid, cross):
+    assert trader._best_cross_price_cents({"yes": [], "no": [[bid, 5.0]]}, "yes") == cross
+
+
+def test_halfway_waits_below_the_seller_at_every_spread(monkeypatch):
+    async def price(bid, ask):
+        async def book(_t):
+            return {"yes": [[bid, 9.0]], "no": [[round(100 - ask, 1), 9.0]]}
+        monkeypatch.setattr(trader, "get_orderbook", book)
+        return await trader._compute_limit_price_cents("T", "yes", 50, {"order_style": "limit_mid"})
+
+    async def every():
+        for tenths in range(1, 60):
+            for start in range(500, 510):
+                bid, ask = start / 10, (start + tenths) / 10
+                assert await price(bid, ask) < ask, (bid, ask)
+    asyncio.run(every())
 
 
 def test_normalize_preserves_decicent_levels():

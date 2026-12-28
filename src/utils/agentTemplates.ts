@@ -87,7 +87,7 @@ export const AGENT_TEMPLATES: readonly AgentTemplate[] = [
     blurb: 'Looks at sharp moves and asks whether they overshot. Small size.',
     name: 'Contrarian',
     emoji: '🔄',
-    color: '#EF4444',
+    color: '#F6465D',
     guide: [
       'You look at markets that moved sharply and ask whether the move overshot.',
       '- Use discover_markets (trending) to find big recent moves, then read the rules and what the move was about.',
@@ -107,7 +107,7 @@ export const AGENT_TEMPLATES: readonly AgentTemplate[] = [
     blurb: 'Markets closing within 24 hours, mid-priced, many small positions.',
     name: 'Closing-Soon Grinder',
     emoji: '⏳',
-    color: '#22C55E',
+    color: '#2EBD85',
     guide: [
       'You work markets that close within a day, at middle prices.',
       '- Use discover_markets with the closing column.',

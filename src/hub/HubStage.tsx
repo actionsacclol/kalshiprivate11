@@ -15,7 +15,7 @@ import { GlassButton } from '../components/glass/GlassButton';
 import { GlassPanel } from '../components/glass/GlassPanel';
 import { userMessage } from '../utils/errors';
 
-// The frame every Agent Hub scene lives in: the page canvas, the control bar,
+// The frame the Agent Hub scene lives in: the page canvas, the control bar,
 // and Fullscreen. There is deliberately no recorder (one was built and
 // dropped), so Fullscreen's only job is a clean, chrome-free frame: controls
 // fade out after a moment of stillness, and so does the cursor.
@@ -29,8 +29,6 @@ import { userMessage } from '../utils/errors';
 //   turbine.library()           2 local JSON files, worker thread  once / 10 min, cached
 //   terminal.autopilotStatus()  in-memory + local SQLite + a       every 20 s, Spaceship
 //                               key-file exists check; no network  only, while mounted
-//   terminal.aiScoreboard()     one local SQLite read (ai_forecasts) on mount + every 60 s,
-//    (CouncilView, via `extra`) + pure scoring; no network         Council only, mounted
 //   scripts.onLog (push)        none: the backend pushes it anyway listener only
 //   activity bus                none: renderer memory              listener only
 //    (incl. agent tool calls — `mcp:toolCall`, pushed anyway, mirrored by App.tsx)
@@ -43,7 +41,7 @@ import { userMessage } from '../utils/errors';
 // quota: a visualiser that quietly ran the Coin Optimizer every 20 s (as the
 // simulation build's did) is a background cost the user never asked for.
 
-/** What a scene engine must offer the stage. Both scenes composite their
+/** What a scene engine must offer the stage. The scene composites its
  *  HUD into one 2D canvas, so the stage only ever hands them a canvas. */
 export interface HubSceneEngine {
   fps: number;
@@ -82,11 +80,6 @@ interface Props {
   frameBg: string;
   /** Read Autopilot's status (cheap, see above) for the bridge. */
   wantsAutopilot?: boolean;
-  /** Scene-specific inputs a view reads itself (cheap, listed above), merged
-   *  into every ingest. */
-  extra?: Partial<HubData>;
-  /** Scene-specific controls, in the bar above the frame. */
-  controls?: ReactNode;
 }
 
 const AUTOPILOT_POLL_MS = 20_000;
@@ -107,7 +100,7 @@ function dpr(): number {
   return Math.min(2, window.devicePixelRatio || 1);
 }
 
-export function HubStage({ create, hint, loading, tourLabel, tourTitle, frameBg, wantsAutopilot, extra, controls: sceneControls }: Props) {
+export function HubStage({ create, hint, loading, tourLabel, tourTitle, frameBg, wantsAutopilot }: Props) {
   const { signals, positions, account, scannerStats, config } = useApp();
   const createRef = useRef(create);
   const paydayRef = useRef(new PaydayTracker());
@@ -219,8 +212,8 @@ export function HubStage({ create, hint, loading, tourLabel, tourTitle, frameBg,
 
   // Every app-state change goes in; the engine diffs, samples and queues.
   useEffect(() => {
-    engineRef.current?.ingest({ signals, positions, account, scannerStats, config, library, autopilot, ...extra });
-  }, [signals, positions, account, scannerStats, config, library, autopilot, extra, ready]);
+    engineRef.current?.ingest({ signals, positions, account, scannerStats, config, library, autopilot });
+  }, [signals, positions, account, scannerStats, config, library, autopilot, ready]);
 
   // The activity bus: what just happened elsewhere in the app, replayed as
   // quick beats (oldest first) so opening the hub after a backtest shows the
@@ -343,7 +336,7 @@ export function HubStage({ create, hint, loading, tourLabel, tourTitle, frameBg,
     <div className="flex flex-col gap-2">
       {/* Controls sit above the frame, not on it: the frame is the shot. */}
       <div className="flex flex-wrap items-center gap-2">
-        <span className="font-mono text-[11px] text-krypt-dim">
+        <span className="font-mono text-xs text-krypt-dim">
           {walk ? 'walking · click to look · WASD move · ← → turn · E talk · Shift run · wheel zoom · EXIT door or Esc' : hint}{ready ? ` · ${fps} fps` : ''}
         </span>
         {focused && (
@@ -357,7 +350,6 @@ export function HubStage({ create, hint, loading, tourLabel, tourTitle, frameBg,
           </GlassButton>
         )}
         <div className="ml-auto flex items-center gap-2">
-          {sceneControls}
           {canWalk && <WalkBtn walk={walk} setWalk={setWalk} />}
           <Controls tour={tour} setTour={setTour} tourLabel={tourLabel} tourTitle={tourTitle} />
           <ToolBtn onClick={() => setFull(true)} title="Fill the window with the scene (Esc to exit)">
@@ -367,7 +359,7 @@ export function HubStage({ create, hint, loading, tourLabel, tourTitle, frameBg,
       </div>
       <div
         ref={wrapRef}
-        className="relative h-[calc(100vh-292px)] min-h-[440px] overflow-hidden rounded-2xl border border-white/10 shadow-[0_30px_60px_-30px_rgba(0,0,0,0.9),0_0_0_1px_rgba(168,85,247,0.08)]"
+        className="relative h-[calc(100vh-292px)] min-h-[440px] overflow-hidden rounded-lg border border-white/10"
         style={{ background: frameBg }}
       >
         <canvas
@@ -378,7 +370,7 @@ export function HubStage({ create, hint, loading, tourLabel, tourTitle, frameBg,
         {!full && <WalkHint show={walkHint} />}
         {!ready && !error && (
           <div className="pointer-events-none absolute inset-0 grid place-items-center">
-            <div className="animate-pulse font-pixel text-xs text-krypt-purple">{loading}</div>
+            <div className="animate-pulse font-semibold text-xs text-krypt-accent">{loading}</div>
           </div>
         )}
         {error && (
@@ -396,19 +388,11 @@ export function HubStage({ create, hint, loading, tourLabel, tourTitle, frameBg,
         >
           <canvas ref={fullCanvas} className="absolute inset-0 h-full w-full touch-none" />
           <WalkHint show={walkHint} />
-          {/* The money shot: one live-glass bar bending the running three.js
-              scene beneath it (Chromium's backdrop-filter reads a WebGL
-              canvas like any other pixels). Its buttons are bare, so the
-              bar is a single lens rather than lenses nested in a lens. The
-              fade runs on the glass element itself — opacity on an ancestor
-              would make that ancestor the backdrop root and blank the bend. */}
           <div className="absolute bottom-5 left-1/2 -translate-x-1/2" {...hover}>
             <GlassPanel
               preset="modal"
               display="flex"
               tint="linear-gradient(180deg, rgba(20,16,36,0.34), rgba(8,8,16,0.44))"
-              optics={FULL_BAR_OPTICS}
-              bendPx={18}
               className={`items-center gap-1 rounded-[22px] p-2 transition-all duration-300 ${controls ? 'translate-y-0 opacity-100' : 'pointer-events-none translate-y-4 opacity-0'}`}
             >
               {canWalk && <WalkBtn bare walk={walk} setWalk={setWalk} />}
@@ -416,7 +400,7 @@ export function HubStage({ create, hint, loading, tourLabel, tourTitle, frameBg,
               <ToolBtn bare onClick={() => setFull(false)} title="Exit fullscreen (Esc)">
                 <Minimize2 className="h-3.5 w-3.5" /> Exit
               </ToolBtn>
-              <span className="px-2 font-mono text-[10px] text-white/60 [text-shadow:0_1px_6px_rgba(0,0,0,0.8)]">{fps} fps · Esc exit · T {tourLabel.toLowerCase()}</span>
+              <span className="px-2 font-mono text-xs text-white/60">{fps} fps · Esc exit · T {tourLabel.toLowerCase()}</span>
             </GlassPanel>
           </div>
         </div>,
@@ -429,11 +413,6 @@ export function HubStage({ create, hint, loading, tourLabel, tourTitle, frameBg,
 /** The fullscreen bar is one wide lens over a moving scene: a deeper rim and
  *  stronger colour split than the in-page chrome, a lighter frost so the
  *  scene's lights still read through it. */
-const FULL_BAR_OPTICS = {
-  depth: 0.42, curvature: 0.18, bend: 0.7, bendWidth: 0.22, dispersion: 0.75,
-  frost: 6, saturate: 1.8, sheen: 0.6, glow: 0.18,
-};
-
 function Controls({ tour, setTour, tourLabel, tourTitle, bare }: {
   tour: boolean; setTour: (fn: (v: boolean) => boolean) => void; tourLabel: string; tourTitle: string;
   /** Inside the fullscreen glass bar: plain buttons, no glass of their own. */
@@ -464,7 +443,7 @@ function WalkBtn({ walk, setWalk, bare }: { walk: boolean; setWalk: (fn: (v: boo
 function WalkHint({ show }: { show: boolean }) {
   return (
     <div
-      className={`pointer-events-none absolute left-1/2 top-4 -translate-x-1/2 rounded-full border border-white/15 bg-black/55 px-4 py-1.5 font-mono text-[11px] text-white/85 backdrop-blur transition-opacity duration-700 ${show ? 'opacity-100' : 'opacity-0'}`}
+      className={`pointer-events-none absolute left-1/2 top-4 -translate-x-1/2 rounded-full border border-white/15 bg-black/55 px-4 py-1.5 font-mono text-xs text-white/85 transition-opacity duration-700 ${show ? 'opacity-100' : 'opacity-0'}`}
     >
       Click to look · WASD move · ← → turn · E talk · Shift run · wheel zoom · EXIT door or Esc to leave
     </div>
@@ -479,17 +458,13 @@ function ToolBtn({ active, onClick, title, children, bare }: {
       <button
         onClick={onClick}
         title={title}
-        className={`flex items-center gap-1.5 rounded-[14px] px-3 py-1.5 text-xs font-medium transition-all active:scale-95 ${active ? 'bg-krypt-purple/35 text-white shadow-[inset_0_0_0_1px_rgba(168,85,247,0.6),0_0_18px_-4px_rgba(168,85,247,0.8)]' : 'text-white/80 hover:bg-white/10 hover:text-white'}`}
+        className={`flex items-center gap-1.5 rounded-[14px] px-3 py-1.5 text-xs font-medium transition-all active:scale-95 ${active ? 'bg-krypt-accent/35 text-white' : 'text-white/80 hover:bg-white/10 hover:text-white'}`}
       >
         {children}
       </button>
     );
   }
   return (
-    // Frost, not live glass: on this page the GPU already renders a three.js
-    // scene every frame, and these three sat at ~0.6 ms/frame live — the
-    // difference between ~100 fps and the 90 fps floor. Same material family;
-    // the live glass is spent on the view switch and the fullscreen bar.
     <GlassButton live={false} variant={active ? 'active' : 'default'} onClick={onClick} title={title} className="px-2.5 py-1.5 text-xs">
       {children}
     </GlassButton>

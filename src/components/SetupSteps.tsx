@@ -16,7 +16,7 @@ export function StepDots({ count, at }: { count: number; at: number }) {
           key={i}
           className={cls(
             'h-1.5 rounded-full transition-all',
-            i === at ? 'w-6 bg-krypt-purple' : i < at ? 'w-1.5 bg-krypt-purple/50' : 'w-1.5 bg-krypt-border',
+            i === at ? 'w-6 bg-krypt-accent' : i < at ? 'w-1.5 bg-krypt-accent/50' : 'w-1.5 bg-krypt-border',
           )}
         />
       ))}
@@ -31,7 +31,7 @@ export function StepHeader({
     <div className="mb-4">
       <div className="mb-2 flex items-center justify-between gap-3">
         <StepDots count={count} at={step} />
-        <span className="text-[10px] uppercase tracking-wider text-krypt-dim">
+        <span className="text-xs first-letter:uppercase text-krypt-dim">
           Step {step + 1} of {count}
         </span>
       </div>
@@ -84,7 +84,7 @@ export function ChoiceCard({
     ? 'border-krypt-loss/60 bg-krypt-loss/10'
     : tone === 'warn'
       ? 'border-krypt-warn/60 bg-krypt-warn/10'
-      : 'border-krypt-purple/70 bg-krypt-purple/15 shadow-[0_0_16px_-6px_rgba(168,85,247,0.8)]';
+      : 'border-krypt-accent/70 bg-krypt-accent/15';
   return (
     <button
       type="button"
@@ -92,14 +92,14 @@ export function ChoiceCard({
       onClick={onClick}
       aria-pressed={selected}
       className={cls(
-        'w-full rounded-xl border p-3 text-left transition',
+        'w-full rounded-lg border p-3 text-left transition',
         selected ? ring : 'border-krypt-border bg-krypt-surface2 hover:border-krypt-borderHi',
       )}
     >
       <div className="flex items-center gap-2">
         <span className={cls(
           'grid h-4 w-4 shrink-0 place-items-center rounded-full border',
-          selected ? 'border-krypt-purple bg-krypt-purple' : 'border-krypt-border',
+          selected ? 'border-krypt-accent bg-krypt-accent' : 'border-krypt-border',
         )}>
           {selected && <span className="h-1.5 w-1.5 rounded-full bg-white" />}
         </span>
@@ -119,7 +119,7 @@ export function Badge({ children, tone = 'win' }: { children: ReactNode; tone?: 
     muted: 'border-krypt-border bg-krypt-surface2 text-krypt-muted',
   }[tone];
   return (
-    <span className={cls('rounded-md border px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider', c)}>
+    <span className={cls('rounded-md border px-1.5 py-0.5 text-xs font-semibold capitalize', c)}>
       {children}
     </span>
   );

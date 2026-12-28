@@ -55,12 +55,25 @@ run(VENV_PY, [
   '--hidden-import', 'crypto15m',
   '--hidden-import', 'crypto15m_trader',
   '--hidden-import', 'crypto15m_record',
+  '--hidden-import', 'price_tape',
+  '--hidden-import', 'market_history',
+  '--hidden-import', 'reality_check',
+  '--hidden-import', 'latency',
+  '--hidden-import', 'poll_clock',
+  '--hidden-import', 'public_prints',
+  '--hidden-import', 'heavy_jobs',
   '--hidden-import', 'backtest',
   // Currently caught by static analysis, but pinned explicitly so a future
   // lazy-import refactor can't silently drop them from the frozen bundle
   // (replay is ALREADY lazy-imported inside the backtest RPC handlers).
   '--hidden-import', 'spot_ws',
   '--hidden-import', 'cf_ws',
+  '--hidden-import', 'kalshi_index',
+  '--hidden-import', 'kalshi_fees',
+  '--hidden-import', 'outside_data',
+  // Lazy-imported inside the script backtest RPC handler.
+  '--hidden-import', 'backtest_tries',
+  '--hidden-import', 'brain',
   '--hidden-import', 'indicators',
   '--hidden-import', 'replay',
   // replay imports it at module level today; pinned because replay itself
@@ -83,6 +96,7 @@ run(VENV_PY, [
   '--hidden-import', 'script_engine',
   '--hidden-import', 'script_backtest',
   '--hidden-import', 'script_docs',
+  '--hidden-import', 'script_examples',
   '--hidden-import', 'statistics',
   // The imported strategy library is a data file, not a module — bundle it at
   // the root so turbine_import finds it under sys._MEIPASS in the frozen app.

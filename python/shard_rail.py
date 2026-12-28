@@ -266,17 +266,19 @@ def _unlanded_credit(env: str, dst: int, now_seen: float) -> float:
 
 def _refused(e: Exception) -> bool:
     """Kalshi answered and said no (4xx): the money did not move. Anything
-    else — a timeout, a dropped connection, a 5xx — may have moved it."""
+    else — a timeout, a dropped connection, a 5xx — may have moved it. So may
+    a 408: that is Kalshi giving up on a request it had already taken in."""
     st = getattr(e, "status", None)
-    return isinstance(e, kalshi_api.KalshiAPIError) and isinstance(st, int) and 400 <= st < 500
+    return (isinstance(e, kalshi_api.KalshiAPIError) and isinstance(st, int)
+            and 400 <= st < 500 and st != 408)
 
 
 async def _refresh_cache() -> None:
     try:
         import trader
         await trader.refresh_balance(GET_CFG(), force=True)
-    except Exception:
-        pass
+    except Exception as e:
+        logger.warning("shard rail: balance refresh failed: %s", e)
 
 
 async def _shard_of(ticker: str) -> Optional[int]:

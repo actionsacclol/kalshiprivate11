@@ -18,8 +18,10 @@ How a paper order behaves, and why:
   * The remainder RESTS, like a real limit order, and fills only when the real
     book later crosses its limit — never on a print at its price, because where
     it would have stood in the queue is unknowable. A resting fill is booked at
-    the order's own limit and still charged the taker fee formula: the
-    conservative choice, so paper P&L never flatters the strategy. And since
+    the order's own limit and pays what Kalshi charges an order that waited
+    on that series (kalshi_fees): nothing on most, a quarter of the taker fee
+    on the big sports and Fed series. It used to be charged the full taker
+    fee, which is right on no series at all. And since
     a paper fill does not deplete the real book, liquidity an order already
     took (or saw when placed) never fills it again: only depth beyond what it
     last saw crossing its limit is new.
@@ -44,6 +46,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 import db
+import kalshi_fees
 import paper_book
 
 logger = logging.getLogger("paper_exchange")
@@ -106,9 +109,10 @@ def _err(status: int, code: str, message: str):
     return kalshi_api.KalshiAPIError(status, {"error": {"code": code, "message": message}})
 
 
-def _fee_usd(price_cents: float, contracts: int) -> float:
+def _fee_usd(price_cents: float, contracts: int, ticker: Optional[str] = None, *,
+             resting: bool = False) -> float:
     import terminal   # deferred: terminal imports kalshi_api, which imports us lazily
-    return terminal._fee_usd(price_cents, contracts)
+    return terminal._fee_usd(price_cents, contracts, ticker, resting=resting)
 
 
 # ── The book ────────────────────────────────────────────────────────────────
@@ -202,7 +206,9 @@ def _reserved_buy_usd(conn) -> float:
             continue
         rem = int(o["count"]) - int(o["filled"])
         if rem > 0:
-            total += rem * float(o["limit_cents"]) / 100.0 + _fee_usd(float(o["limit_cents"]), rem)
+            # Held at the taker fee: the most the rest could cost.
+            total += (rem * float(o["limit_cents"]) / 100.0
+                      + _fee_usd(float(o["limit_cents"]), rem, o["ticker"]))
     return total
 
 
@@ -307,6 +313,44 @@ def _untaken(ticker: str, book: dict) -> dict:
     return out
 
 
+# ── The same memory, for the 15m engine's own paper rows ────────────────────
+# The 15m engine and scripts keep their paper positions in crypto15m_positions
+# (crypto15m_trader), not in paper_orders, and fill them from the same real
+# books. Their takes go into _consumed as well: a 15m paper row and a paper
+# order of the account resting on one market would otherwise each fill from
+# the same contracts, which is the double fill _consumed exists to stop.
+
+def taken_from(ticker: str, ladder: str, price_cents: float) -> int:
+    """Contracts of this real bid level paper orders already took."""
+    return _consumed.get((ticker, ladder, float(price_cents)), 0)
+
+
+def note_taken(ticker: str, ladder: str, price_cents: float, contracts: int, shown: int) -> None:
+    """`contracts` more were taken from a level showing `shown`."""
+    k = (ticker, ladder, float(price_cents))
+    _consumed[k] = min(_consumed.get(k, 0) + int(contracts), int(shown))
+
+
+def reconcile_taken(ticker: str, ladder: str, levels: list, floor_cents: float = 0.0) -> None:
+    """_reconcile_consumed for one ladder of a book that may not be whole.
+    `levels`: its bids on screen now as (cents, contracts). They are complete
+    for prices at or over `floor_cents` only (0 = the whole ladder): a read of
+    the best 100 levels, or of the best one, says nothing about what lies
+    deeper, and forgetting a deeper level there let the next whole read hand
+    out its contracts a second time."""
+    depth: dict[float, int] = {}
+    for px, n in levels:
+        depth[float(px)] = depth.get(float(px), 0) + int(n)
+    for k in [k for k in _consumed if k[0] == ticker and k[1] == ladder]:
+        if k[2] < floor_cents and k[2] not in depth:
+            continue
+        left = min(_consumed[k], depth.get(k[2], 0))
+        if left > 0:
+            _consumed[k] = left
+        else:
+            del _consumed[k]
+
+
 def _walk(book: dict, side: str, action: str, count: int,
           limit: float) -> list[tuple[float, float, int]]:
     """The levels a `count` fill takes, best-first, as (traded cents, raw
@@ -389,7 +433,7 @@ def _apply_fill(conn, o: dict, book: Optional[dict], *, resting: bool) -> int:
     cost = 0.0
     fees = 0.0
     for px, k in parts:
-        fee = _fee_usd(px, k)
+        fee = _fee_usd(px, k, t, resting=resting)
         paper_book.record_fill(
             ticker=t, title="", side=o["side"], action=o["action"],
             contracts=k, price_cents=px, fee_usd=fee, forecast_id=None,
@@ -450,6 +494,7 @@ async def _match_resting(tickers: Optional[set] = None) -> int:
         book = await _book(t)
         if book is None:
             continue
+        await kalshi_fees.learn(t)           # what a fill here would pay
         async with _lock:
             if read_at < _last_applied.get(t, 0.0):
                 continue                     # a newer book was applied already
@@ -499,6 +544,7 @@ async def place_order(*, ticker: str, side: str, action: str, count: int,
                       price_cents: float, client_order_id: str) -> dict:
     read_at = time.monotonic()
     book = await _book(ticker)
+    await kalshi_fees.learn(ticker)          # this series' own fee, for the fill below
     async with _lock:
         if book is not None:
             # The entry fill applies this book; a sweep holding an OLDER read
@@ -520,7 +566,7 @@ async def place_order(*, ticker: str, side: str, action: str, count: int,
                                f"Paper: you hold {max(0, avail)} {side.upper()} "
                                f"contract(s) on {ticker} not already being sold.")
             else:
-                need = count * px / 100.0 + _fee_usd(px, count)
+                need = count * px / 100.0 + _fee_usd(px, count, ticker)
                 cash = paper_book.book_cash(_bankroll_usd, _configured) - _reserved_buy_usd(conn)
                 if need > cash + 1e-9:
                     raise _err(400, "insufficient_balance",

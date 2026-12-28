@@ -301,7 +301,8 @@ export function optimizerEvent(r: CoinOptimizeResult | null | undefined): Activi
     days: num(r.sinceDays),
     swept: num(r.strategiesSwept),
     winner: w?.name ?? null,
-    winnerNetCents: w && w.n > 0 ? num(w.netCents) : null,
+    // From data the pick never saw; its own number is what it was picked for.
+    winnerNetCents: num(w?.holdout?.netCents),
     slots: (r.schedule ?? [])
       .filter((s) => !!s.winner)
       .map((s) => ({ start: s.start, end: s.end, name: s.winner as string })),
@@ -355,9 +356,10 @@ export function agentCallEvent(d: unknown): AgentCallActivity | null {
     reason: str(o.reason, 160),
     summary,
     ticker: str(o.ticker, 48),
-    fairCents: fair !== null && fair >= 1 && fair <= 99 ? fair : null,
+    // Tenths of a cent are real on Kalshi: a 0.4c or 99.7c fair value is kept.
+    fairCents: fair !== null && fair > 0 && fair < 100 ? fair : null,
     edgeCents: num(o.edgeCents),
-    midCents: mid !== null && mid >= 1 && mid <= 99 ? mid : null,
+    midCents: mid !== null && mid > 0 && mid < 100 ? mid : null,
     side: o.side === 'yes' || o.side === 'no' ? o.side : null,
     mode: o.mode === 'paper' || o.mode === 'live' ? o.mode : null,
     durationMs: dur !== null && dur >= 0 ? Math.round(dur) : null,

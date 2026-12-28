@@ -133,33 +133,33 @@ export function MultiRunPanel({ onClose }: { onClose: () => void }) {
   const paperMode = config?.accountMode !== 'live';
 
   return (
-    <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/70 p-6 backdrop-blur-sm" onClick={onClose}>
+    <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/70 p-6" onClick={onClose}>
       <div
-        className="my-4 w-full max-w-4xl rounded-2xl border border-krypt-border bg-krypt-void shadow-2xl"
+        className="my-4 w-full max-w-4xl rounded-lg border border-krypt-border bg-krypt-void shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         {/* header */}
         <div className="flex items-center gap-3 border-b border-krypt-border px-5 py-4">
-          <span className="grid h-9 w-9 place-items-center rounded-lg bg-krypt-purple/15 text-krypt-purple">
+          <span className="grid h-9 w-9 place-items-center rounded-lg bg-krypt-accent/15 text-krypt-accent">
             <LayoutGrid className="h-5 w-5" />
           </span>
           <div className="flex-1">
-            <div className="font-pixel text-[11px] uppercase tracking-[0.16em] text-white">Multi-Run · 15m Crypto</div>
+            <div className="font-semibold text-xs first-letter:uppercase text-white">Multi-Run · 15m Crypto</div>
             <div className="text-xs text-krypt-muted">Run different strategies on different coins at the same time. Paper races cost nothing — promote the winners to live.</div>
           </div>
           <button
             onClick={() => setShowOptimizer(true)}
-            className="flex items-center gap-1.5 rounded-lg border border-krypt-border bg-krypt-surface px-2.5 py-1.5 text-xs text-white hover:border-krypt-purple/50"
+            className="flex items-center gap-1.5 rounded-lg border border-krypt-border bg-krypt-surface px-2.5 py-1.5 text-xs text-white hover:border-krypt-accent/50"
             title="Sweep strategies per hour-bucket for a coin and assemble the best 24h schedule"
           >
-            <Gem className="h-3.5 w-3.5 text-krypt-purple" /> Coin optimizer
+            <Gem className="h-3.5 w-3.5 text-krypt-accent" /> Coin optimizer
           </button>
           <button
             onClick={() => setShowLibrary(true)}
-            className="flex items-center gap-1.5 rounded-lg border border-krypt-border bg-krypt-surface px-2.5 py-1.5 text-xs text-white hover:border-krypt-purple/50"
+            className="flex items-center gap-1.5 rounded-lg border border-krypt-border bg-krypt-surface px-2.5 py-1.5 text-xs text-white hover:border-krypt-accent/50"
             title="Browse imported strategies ranked on your data"
           >
-            <Library className="h-3.5 w-3.5 text-krypt-purple" /> Strategy library
+            <Library className="h-3.5 w-3.5 text-krypt-accent" /> Strategy library
           </button>
           <button onClick={onClose} className="rounded-lg p-1.5 text-krypt-muted hover:bg-white/5 hover:text-white">
             <X className="h-5 w-5" />
@@ -204,7 +204,7 @@ export function MultiRunPanel({ onClose }: { onClose: () => void }) {
           ))}
 
           {runners.length === 0 && (
-            <div className="rounded-xl border border-dashed border-krypt-border bg-krypt-surface/40 px-5 py-8 text-center">
+            <div className="rounded-lg border border-dashed border-krypt-border bg-krypt-surface/40 px-5 py-8 text-center">
               <div className="text-sm text-white">No runners yet</div>
               <div className="mx-auto mt-1 max-w-md text-xs text-krypt-muted">
                 A runner is one strategy trading a set of coins. Add several to race strategies head-to-head — each coin belongs to just one runner.
@@ -221,7 +221,7 @@ export function MultiRunPanel({ onClose }: { onClose: () => void }) {
                 </button>
                 <button
                   onClick={() => addRunner()}
-                  className="rounded-lg bg-krypt-purple px-3 py-2 text-xs font-medium text-white hover:bg-krypt-purple/90"
+                  className="rounded-lg bg-krypt-accent px-3 py-2 text-xs font-medium text-white hover:bg-krypt-accent/90"
                 >
                   Add blank runner
                 </button>
@@ -235,14 +235,14 @@ export function MultiRunPanel({ onClose }: { onClose: () => void }) {
             const coins = r.coins ?? [];
             return (
               <div key={r.id} className={cls(
-                'rounded-xl border bg-krypt-surface/50 p-4',
-                r.enabled ? 'border-krypt-purple/40' : 'border-krypt-border',
+                'rounded-lg border bg-krypt-surface/50 p-4',
+                r.enabled ? 'border-krypt-accent/40' : 'border-krypt-border',
               )}>
                 <div className="flex flex-wrap items-center gap-3">
                   <input
                     value={r.name}
                     onChange={(e) => patch(r.id, { name: e.target.value })}
-                    className="min-w-[8rem] flex-1 rounded-lg border border-krypt-border bg-krypt-void px-2.5 py-1.5 text-sm text-white outline-none focus:border-krypt-purple/60"
+                    className="min-w-[8rem] flex-1 rounded-lg border border-krypt-border bg-krypt-void px-2.5 py-1.5 text-sm text-white outline-none focus:border-krypt-accent/60"
                   />
                   {/* mode toggle */}
                   <div className="flex overflow-hidden rounded-lg border border-krypt-border text-xs">
@@ -251,9 +251,9 @@ export function MultiRunPanel({ onClose }: { onClose: () => void }) {
                         key={m}
                         onClick={() => patchGuarded(r, { mode: m })}
                         className={cls(
-                          'px-3 py-1.5 uppercase tracking-wide transition-colors',
+                          'px-3 py-1.5 first-letter:uppercase transition-colors',
                           r.mode === m
-                            ? (m === 'live' ? 'bg-krypt-win/20 text-krypt-win' : 'bg-krypt-purple/20 text-krypt-purple')
+                            ? (m === 'live' ? 'bg-krypt-win/20 text-krypt-win' : 'bg-krypt-accent/20 text-krypt-accent')
                             : 'text-krypt-muted hover:text-white',
                         )}
                       >
@@ -264,7 +264,7 @@ export function MultiRunPanel({ onClose }: { onClose: () => void }) {
                   {r.enabled && r.mode === 'live' && (
                     <span
                       className={cls(
-                        'rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide',
+                        'rounded px-1.5 py-0.5 text-xs font-semibold capitalize',
                         realNow ? 'bg-krypt-loss/15 text-krypt-loss' : 'bg-krypt-warn/10 text-krypt-warn',
                       )}
                       title={realNow
@@ -276,21 +276,21 @@ export function MultiRunPanel({ onClose }: { onClose: () => void }) {
                       {realNow ? 'Real orders' : paperMode ? 'Paper (app in Paper)' : 'Waiting for 15m LIVE'}
                     </span>
                   )}
-                  <Switch checked={r.enabled} onChange={(v) => patchGuarded(r, { enabled: v })} />
-                  <button onClick={() => toggleExpanded(r.id)} title="Bet size, stop-loss, take-profit…" className={cls('rounded-lg p-1.5 hover:bg-white/5 hover:text-white', expanded.has(r.id) ? 'text-krypt-purple' : 'text-krypt-muted')}><SlidersHorizontal className="h-4 w-4" /></button>
+                  <Switch checked={r.enabled} ariaLabel={r.name} onChange={(v) => patchGuarded(r, { enabled: v })} />
+                  <button onClick={() => toggleExpanded(r.id)} title="Bet size, stop-loss, take-profit…" className={cls('rounded-lg p-1.5 hover:bg-white/5 hover:text-white', expanded.has(r.id) ? 'text-krypt-accent' : 'text-krypt-muted')}><SlidersHorizontal className="h-4 w-4" /></button>
                   <button onClick={() => duplicate(r)} title="Duplicate" className="rounded-lg p-1.5 text-krypt-muted hover:bg-white/5 hover:text-white"><Copy className="h-4 w-4" /></button>
                   <button onClick={() => remove(r.id)} title="Remove" className="rounded-lg p-1.5 text-krypt-muted hover:bg-white/5 hover:text-krypt-loss"><Trash2 className="h-4 w-4" /></button>
                 </div>
 
                 {/* scheduled runner (Coin Optimizer output): hourly config swap */}
                 {r.schedule && r.schedule.length > 0 && (
-                  <div className="mt-2 rounded-lg border border-krypt-purple/25 bg-krypt-purple/[0.06] px-3 py-2">
-                    <div className="flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-wide text-krypt-purple">
+                  <div className="mt-2 rounded-lg border border-krypt-accent/25 bg-krypt-accent/[0.06] px-3 py-2">
+                    <div className="flex items-center gap-1.5 text-xs font-medium first-letter:uppercase text-krypt-accent">
                       <CalendarClock className="h-3.5 w-3.5" /> Hourly schedule · {r.schedule.length} slots (UTC)
                     </div>
                     <div className="mt-1 flex flex-wrap gap-1">
                       {r.schedule.map((s, i) => (
-                        <span key={i} className="rounded bg-krypt-surface2 px-1.5 py-0.5 text-[10px] text-krypt-muted" title={s.name || ''}>
+                        <span key={i} className="rounded bg-krypt-surface2 px-1.5 py-0.5 text-xs text-krypt-muted" title={s.name || ''}>
                           {String(s.startHour).padStart(2, '0')}–{String(s.endHour).padStart(2, '0')}h {s.name ? `· ${s.name}` : ''}
                         </span>
                       ))}
@@ -313,13 +313,13 @@ export function MultiRunPanel({ onClose }: { onClose: () => void }) {
                         name: prof && (r.name.startsWith('Runner') || r.name === 'From current 15m') ? prof.name : r.name,
                       });
                     }}
-                    className="rounded-lg border border-krypt-border bg-krypt-void px-2.5 py-1.5 text-xs text-white outline-none focus:border-krypt-purple/60"
+                    className="rounded-lg border border-krypt-border bg-krypt-void px-2.5 py-1.5 text-xs text-white outline-none focus:border-krypt-accent/60"
                   >
                     <option value="">Current 15m settings</option>
                     {c15Profiles.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
                   </select>
                   {c15Profiles.length === 0 && (
-                    <span className="text-[11px] text-krypt-dim">Save 15m profiles on the 15m Crypto tab to assign different strategies.</span>
+                    <span className="text-xs text-krypt-dim">Save strategies on the 15m Crypto tab to give each runner its own.</span>
                   )}
                 </div>
                 )}
@@ -341,7 +341,7 @@ export function MultiRunPanel({ onClose }: { onClose: () => void }) {
                           title={locked ? 'Owned by an earlier runner' : undefined}
                           className={cls(
                             'rounded-md px-2 py-1 text-xs font-medium transition-colors',
-                            on ? 'bg-krypt-purple/25 text-white ring-1 ring-krypt-purple/50'
+                            on ? 'bg-krypt-accent/25 text-white ring-1 ring-krypt-accent/50'
                               : locked ? 'cursor-not-allowed bg-krypt-surface2/40 text-krypt-dim line-through'
                                 : 'bg-krypt-surface2 text-krypt-muted hover:text-white',
                           )}
@@ -352,7 +352,7 @@ export function MultiRunPanel({ onClose }: { onClose: () => void }) {
                     })}
                   </div>
                   {r.enabled && coins.length === 0 && (
-                    <div className="mt-1 text-[11px] text-krypt-warn">Pick at least one coin — this runner has nothing to trade.</div>
+                    <div className="mt-1 text-xs text-krypt-warn">Pick at least one coin — this runner has nothing to trade.</div>
                   )}
                 </div>
 
@@ -384,14 +384,14 @@ export function MultiRunPanel({ onClose }: { onClose: () => void }) {
           {runners.length > 0 && (
             <button
               onClick={() => addRunner()}
-              className="flex w-full items-center justify-center gap-2 rounded-xl border border-dashed border-krypt-border py-3 text-sm text-krypt-muted hover:border-krypt-borderHi hover:text-white"
+              className="flex w-full items-center justify-center gap-2 rounded-lg border border-dashed border-krypt-border py-3 text-sm text-krypt-muted hover:border-krypt-borderHi hover:text-white"
             >
               <Plus className="h-4 w-4" /> Add runner
             </button>
           )}
         </div>
 
-        <div className="border-t border-krypt-border px-5 py-3 text-[11px] text-krypt-dim">
+        <div className="border-t border-krypt-border px-5 py-3 text-xs text-krypt-dim">
           Paper runners simulate fills against live quotes through the same gates as live — a zero-risk preview. A LIVE runner places real orders only while the 15m &ldquo;Real orders (LIVE)&rdquo; switch is on, with the app in Live; that switch stops every runner at once, and in Paper every runner trades paper. The account-wide daily stop-loss / take-profit still governs every live runner together.
         </div>
       </div>
@@ -420,7 +420,7 @@ function MiniNum({ label, suffix, value, min, max, onCommit }: {
   };
   return (
     <label className="flex flex-col gap-1">
-      <span className="text-[10px] uppercase tracking-wide text-krypt-dim">{label}</span>
+      <span className="text-xs first-letter:uppercase text-krypt-dim">{label}</span>
       <span className="flex items-center gap-1 rounded-md border border-krypt-border bg-krypt-void px-2 py-1">
         <input
           value={v} inputMode="decimal"
@@ -429,7 +429,7 @@ function MiniNum({ label, suffix, value, min, max, onCommit }: {
           onKeyDown={(e) => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur(); }}
           className="w-full bg-transparent text-xs text-white outline-none"
         />
-        {suffix && <span className="shrink-0 text-[10px] text-krypt-dim">{suffix}</span>}
+        {suffix && <span className="shrink-0 text-xs text-krypt-dim">{suffix}</span>}
       </span>
     </label>
   );
@@ -440,7 +440,7 @@ function MiniSel({ label, value, opts, onChange }: {
 }) {
   return (
     <label className="flex flex-col gap-1">
-      <span className="text-[10px] uppercase tracking-wide text-krypt-dim">{label}</span>
+      <span className="text-xs first-letter:uppercase text-krypt-dim">{label}</span>
       <select
         value={value} onChange={(e) => onChange(e.target.value)}
         className="rounded-md border border-krypt-border bg-krypt-void px-2 py-1 text-xs text-white outline-none"
@@ -465,7 +465,7 @@ function RunnerSettings({ config, baseSizingMode, scheduled, onPatch }: {
   const sizingMode = (cfg.crypto15mSizingMode as string) ?? baseSizingMode;
   return (
     <div className="mt-3 rounded-lg border border-krypt-border bg-krypt-void/40 p-3">
-      <div className="mb-2 text-[11px] uppercase tracking-wide text-krypt-muted">Runner settings</div>
+      <div className="mb-2 text-xs first-letter:uppercase text-krypt-muted">Runner settings</div>
       <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
         <MiniSel label="Bet size by" value={sizingMode} opts={[['fixed', 'Fixed ct'], ['balance_pct', '% balance']]} onChange={(v) => set('crypto15mSizingMode', v)} />
         {sizingMode === 'balance_pct'
@@ -479,7 +479,7 @@ function RunnerSettings({ config, baseSizingMode, scheduled, onPatch }: {
           <MiniSel label="Entry style" value={(cfg.crypto15mEntryStyle as string) ?? 'maker'} opts={[['maker', 'Maker'], ['taker', 'Taker']]} onChange={(v) => set('crypto15mEntryStyle', v)} />
         )}
       </div>
-      <div className="mt-2 text-[10px] text-krypt-dim">
+      <div className="mt-2 text-xs text-krypt-dim">
         {scheduled
           ? 'Applied on top of the hourly schedule (which sets the strategy per hour). 0 = off / inherit base.'
           : '0 = off / inherit the base 15m config. Stop-loss / take-profit act only on live, held positions.'}

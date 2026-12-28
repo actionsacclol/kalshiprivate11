@@ -7,6 +7,7 @@ APP_VERSION = _os.environ.get("KRYPT_APP_VERSION", "")
 
 import asyncio
 import logging
+import math
 from datetime import datetime, timezone
 from typing import Optional
 from urllib.parse import urlparse
@@ -46,6 +47,7 @@ COLOR = {
     "won":      0x22C55E,
     "lost":     0xEF4444,
     "na":       0x71717A,
+    "unconfirmed": 0xF97316,
     "startup":  0xA855F7,
     "shutdown": 0x52525B,
     "stats":    0x6366F1,
@@ -61,6 +63,7 @@ EMOJI = {
     "won":      "🎯",
     "lost":     "💔",
     "na":       "—",
+    "unconfirmed": "❓",
     "startup":  "🚀",
     "shutdown": "⏹️",
     "stats":    "📊",
@@ -71,10 +74,86 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+# ── One formatter for every number a channel reads ──────────────────────────
+# The embeds used to format inline with `float(x or 0)`, so whatever nobody had
+# measured printed as money: an unread balance as "$0.00", an unsettled P&L as
+# "$+0.00 (+0.0%)", an unknown fill as "@ — ($0.00)". An average of 95.7c was
+# rounded to "96¢" and a negative edge printed "+-1.5". Everything below goes
+# through these: unknown is a dash (invariant 1), cents keep one decimal, and
+# a sign is written once.
+
+DASH = "—"
+
+
+def _num(v) -> Optional[float]:
+    """A finite number, or None for everything else (None, "", NaN, a bool)."""
+    if v is None or isinstance(v, bool):
+        return None
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
 def _fmt_cents(v) -> str:
-    if v is None:
-        return "—"
-    return f"{int(round(float(v)))}¢"
+    n = _num(v)
+    if n is None:
+        return DASH
+    r = round(n, 1)
+    return f"{int(r)}¢" if r == int(r) else f"{r:.1f}¢"
+
+
+def _fmt_usd(v) -> str:
+    n = _num(v)
+    if n is None:
+        return DASH
+    r = round(n, 2) or 0.0          # no "-$0.00"
+    return f"-${abs(r):.2f}" if r < 0 else f"${r:.2f}"
+
+
+def _fmt_pnl(v) -> str:
+    """A signed dollar amount: "+$0.58", "-$1.25". Unknown is a dash."""
+    n = _num(v)
+    if n is None:
+        return DASH
+    r = round(n, 2) or 0.0
+    return f"-${abs(r):.2f}" if r < 0 else f"+${r:.2f}"
+
+
+def _fmt_signed(v, digits: int = 1, suffix: str = "") -> str:
+    """A signed plain number: "+4.2", "-1.5". Unknown is a dash."""
+    n = _num(v)
+    if n is None:
+        return DASH
+    return f"{n:+.{digits}f}{suffix}"
+
+
+def _mode_label(env) -> str:
+    """PAPER or LIVE, the two words the app uses. The footer used to say
+    "PRODUCTION" for the real account and the title said nothing, so a
+    practice fill and a real one looked the same at a glance."""
+    e = str(env or "").strip().lower()
+    if e == "paper":
+        return "PAPER"
+    if e in ("production", "live"):
+        return "LIVE"
+    return e.upper() or "?"
+
+
+def placed_kind(row: dict) -> str:
+    """Which message a row returned by the trade scan gets.
+
+    The scan returns every row it booked, including an order Kalshi refused
+    (status 'error') and one whose outcome is unknown (error text starting
+    UNCONFIRMED). All of them used to be posted as "Order Placed". An
+    unconfirmed order is NOT a failed one: it may be live, so it gets its own
+    message that says to check, never "error"."""
+    if str(row.get("error") or "").strip().upper().startswith("UNCONFIRMED"):
+        return "unconfirmed"
+    if str(row.get("status") or "").strip().lower() == "error":
+        return "error"
+    return "placed"
 
 
 def _describe_url(url: str) -> str:
@@ -125,7 +204,7 @@ async def _post(url: str, payload: dict) -> None:
 
 def _krypt_footer(env: str, pos_id: int | str = "?", coid: str = "") -> dict:
     return {
-        "text": f"Krypt Trader · {env.upper()} · pos#{pos_id}"
+        "text": f"Krypt Trader · {_mode_label(env)} · pos#{pos_id}"
         + (f" · {coid[:14]}" if coid else "")
     }
 
@@ -149,6 +228,10 @@ def event_embed(kind: str, pos: dict, env: str, note: str = "") -> dict:
         header = "Disappeared"
     elif kind == "error":
         header = "Order Error"
+    elif kind == "unconfirmed":
+        header = "Unconfirmed, check Kalshi"
+    elif kind == "na":
+        header = "Settled"
     elif kind == "won":
         header = "Won"
     elif kind == "lost":
@@ -156,8 +239,11 @@ def event_embed(kind: str, pos: dict, env: str, note: str = "") -> dict:
     else:
         header = kind.title()
 
+    # The row's own book when it says one: a row booked in Live and reported
+    # after a switch to Paper is still a real-money row.
+    env = pos.get("kalshi_env") or env
     embed: dict = {
-        "title": f"{emoji} {header} · {src}",
+        "title": f"{emoji} {_mode_label(env)} · {header} · {src}",
         "color": COLOR.get(kind, 0x6366F1),
         "timestamp": _now_iso(),
         "footer": _krypt_footer(env, pos.get("id", "?"), pos.get("client_order_id", "")),
@@ -169,31 +255,47 @@ def event_embed(kind: str, pos: dict, env: str, note: str = "") -> dict:
         desc.append(title[:240])
     embed["description"] = "\n".join(desc)
 
-    target = int(pos.get("target_contracts") or 0)
-    filled = int(pos.get("filled_contracts") or 0)
-    cost = float(pos.get("cost_usd") or 0)
+    target = int(_num(pos.get("target_contracts")) or 0)
+    filled = int(_num(pos.get("filled_contracts")) or 0)
     avg = pos.get("avg_fill_price_cents")
     limit = pos.get("limit_price_cents")
-    edge = float(pos.get("edge_pts") or 0)
-    conf = float(pos.get("confidence") or 0)
+    # cost_usd and fees_usd default to 0 in the table, so a 0 there is "not
+    # written yet" as often as it is a measurement. Contracts cost at least a
+    # cent each, so a cost of 0 beside a fill is unknown and prints as a dash;
+    # a fee of 0 cannot be told from "Kalshi reported none yet" and prints as
+    # a dash too, never as a measured "$0.00".
+    cost = _num(pos.get("cost_usd"))
+    if not (filled > 0 and cost is not None and cost > 0):
+        cost = None
+    fee = _num(pos.get("fees_usd"))
+    if not (fee is not None and fee > 0):
+        fee = None
+    limit_n = _num(limit)
+    size = f"{target} @ {_fmt_cents(limit)}"
+    if target > 0 and limit_n is not None:
+        size += f" = {_fmt_usd(target * limit_n / 100)}"
+    fee_field = {"name": "Fee", "value": _fmt_usd(fee), "inline": True}
 
     if kind == "placed":
+        conf = _num(pos.get("confidence"))
+        conf_txt = DASH if conf is None else f"{conf:.1f}"
         embed["fields"] = [
-            {"name": "Size",
-             "value": f"{target} @ {_fmt_cents(limit)} = ${target*(limit or 0)/100:.2f}",
-             "inline": True},
+            {"name": "Size", "value": size, "inline": True},
             {"name": "Edge / Conf",
-             "value": f"+{edge:.1f} / {conf:.1f}", "inline": True},
+             "value": f"{_fmt_signed(pos.get('edge_pts'))} / {conf_txt}",
+             "inline": True},
             {"name": "Balance",
-             "value": f"${float(pos.get('balance_before_usd') or 0):.2f}",
+             "value": _fmt_usd(pos.get("balance_before_usd")),
              "inline": True},
         ]
     elif kind in ("filled", "partial"):
+        got = f"{filled}/{target}"
+        if filled > 0:
+            got += f" @ {_fmt_cents(avg)} ({_fmt_usd(cost)})"
         embed["fields"] = [
-            {"name": "Got",
-             "value": f"{filled}/{target} @ {_fmt_cents(avg)} (${cost:.2f})",
-             "inline": True},
+            {"name": "Got", "value": got, "inline": True},
             {"name": "Limit", "value": _fmt_cents(limit), "inline": True},
+            fee_field,
         ]
     elif kind in ("canceled", "gone"):
         reason = note or pos.get("error") or "stale"
@@ -204,18 +306,31 @@ def event_embed(kind: str, pos: dict, env: str, note: str = "") -> dict:
         embed["fields"] = [
             {"name": "Details", "value": str(pos.get("error") or "unknown")[:1000], "inline": False},
         ]
-    elif kind in ("won", "lost"):
-        pnl = float(pos.get("pnl_usd") or 0)
-        settle = float(pos.get("settlement_usd") or 0)
-        pct = (pnl / cost * 100) if cost > 0 else 0
+    elif kind == "unconfirmed":
         embed["fields"] = [
-            {"name": "P&L",
-             "value": f"**${pnl:+.2f}**" + (f"  ({pct:+.1f}%)" if cost > 0 else ""),
-             "inline": True},
+            {"name": "Size", "value": size, "inline": True},
+            {"name": "What to do",
+             "value": ("The app sent this order and got no answer, so it may "
+                       "be live. Check your orders on Kalshi. The app keeps "
+                       "looking for it."),
+             "inline": False},
+            {"name": "Details",
+             "value": str(pos.get("error") or "unknown")[:1000], "inline": False},
+        ]
+    elif kind in ("won", "lost", "na"):
+        pnl = _num(pos.get("pnl_usd"))
+        pnl_txt = f"**{_fmt_pnl(pnl)}**"
+        if pnl is not None and cost is not None:
+            pnl_txt += f"  ({_fmt_signed(pnl / cost * 100, 1, '%')})"
+        embed["fields"] = [
+            {"name": "P&L", "value": pnl_txt, "inline": True},
             {"name": "Bought",
-             "value": f"{filled} @ {_fmt_cents(avg)} = ${cost:.2f}" if filled else "—",
+             "value": (f"{filled} @ {_fmt_cents(avg)} = {_fmt_usd(cost)}"
+                       if filled else DASH),
              "inline": True},
-            {"name": "Settlement", "value": f"${settle:.2f}", "inline": True},
+            {"name": "Settlement",
+             "value": _fmt_usd(pos.get("settlement_usd")), "inline": True},
+            fee_field,
         ]
     return embed
 
@@ -234,7 +349,7 @@ def whale_embed(whale: dict) -> dict:
         "description": f"**{title[:240]}**\n{side} @ {price*100:.0f}¢ · ${dollar:,.0f}",
         "fields": [
             {"name": "Confidence", "value": f"{conf:.1f}%", "inline": True},
-            {"name": "Edge", "value": f"+{conf - price*100:.1f} pts", "inline": True},
+            {"name": "Edge", "value": _fmt_signed(conf - price*100, 1, " pts"), "inline": True},
         ],
         "footer": {"text": "Krypt Trader · Whale Scanner"},
     }
@@ -255,7 +370,7 @@ def momentum_embed(alert: dict) -> dict:
         "description": f"**{title[:240]}**\n{direction} @ market {price*100:.0f}¢ · {sig}",
         "fields": [
             {"name": "Confidence", "value": f"{conf:.1f}%", "inline": True},
-            {"name": "Edge", "value": f"+{conf - implied:.1f} pts", "inline": True},
+            {"name": "Edge", "value": _fmt_signed(conf - implied, 1, " pts"), "inline": True},
         ],
         "footer": {"text": "Krypt Trader · Momentum Scanner"},
     }
@@ -265,6 +380,11 @@ def momentum_embed(alert: dict) -> dict:
 
 async def send_event(url: str, kind: str, pos: dict, env: str, note: str = "") -> None:
     if not url:
+        return
+    # An order that was cancelled without a fill is later closed out with no
+    # result (kind "na"). There is nothing to report about it: it used to post
+    # a second, empty embed titled "Na" after the "Canceled" one.
+    if kind == "na" and int(_num(pos.get("filled_contracts")) or 0) <= 0:
         return
     payload = {"username": "Krypt Trader", "embeds": [event_embed(kind, pos, env, note)]}
     await _post(url, payload)
@@ -312,69 +432,109 @@ async def send_shutdown(url: str, note: str = "clean exit") -> None:
     await _post(url, {"username": "Krypt Trader", "embeds": [embed]})
 
 
-def _fmt_pnl(v: float) -> str:
-    sign = "+" if v >= 0 else ""
-    return f"{sign}${v:.2f}"
+def _fmt_count(v) -> str:
+    n = _num(v)
+    return DASH if n is None else f"{int(n)}"
 
 
-def stats_embed(snap: dict, env: str) -> dict:
-    cash = float(snap.get("cashUsd") or 0)
-    port = float(snap.get("portfolioUsd") or 0)
-    total = float(snap.get("totalUsd") or 0)
-    today_pnl = float(snap.get("todayPnlUsd") or 0)
-    session_pnl = float(snap.get("sessionPnlUsd") or 0)
-    alltime_pnl = float(snap.get("alltimePnlUsd") or 0)
-    realized_pnl = float(snap.get("realizedPnlUsd") or 0)
-    unrealized = float(snap.get("unrealizedPnlUsd") or 0)
-    wins = int(snap.get("wins") or 0)
-    losses = int(snap.get("losses") or 0)
-    win_rate = float(snap.get("winRate") or 0)
-    open_count = int(snap.get("openCount") or 0)
-    pending_count = int(snap.get("pendingCount") or 0)
-    total_opened = int(snap.get("totalOpened") or 0)
-    today_wins = int(snap.get("todayWins") or 0)
-    today_losses = int(snap.get("todayLosses") or 0)
-    roi = float(snap.get("roiPct") or 0)
-    session_roi = float(snap.get("sessionRoiPct") or 0)
+def _every(interval_sec) -> str:
+    """ "every 30 min" / "every 2 h", or "" when the interval is not known."""
+    n = _num(interval_sec)
+    if n is None or n <= 0:
+        return ""
+    mins = max(1, int(round(n / 60.0)))
+    if mins >= 60 and mins % 60 == 0:
+        return f"every {mins // 60} h"
+    return f"every {mins} min"
+
+
+def stats_embed(snap: dict, env: str, interval_sec: Optional[float] = None) -> dict:
+    """The periodic stats post.
+
+    Two different books are in the snapshot and the post used to print them
+    side by side under one set of names. The total and the Today / Session /
+    All-time P&L are ACCOUNT-wide (balance deltas). Realized, the win/loss
+    counts, the win rate and the open/pending counts come from
+    db.aggregate_stats, which reads the MAIN BOT's rows only: someone trading
+    only the 15m engine or scripts read "W/L 0 / 0, win rate 0.0%, realized
+    +$0.00" beside a moving total. Those are now named "Main bot".
+
+    Unknown is a dash, by the same rules the app's own Dashboard uses
+    (src/utils/balance.ts): a P&L needs its baseline, a rate needs at least
+    one decided trade. "Unrealized" is gone: the snapshot hard-codes it to 0
+    (positions are valued at cost), so the post was printing a figure nobody
+    computed. The title said "Hourly" whatever the interval was."""
+    mode = _mode_label(env)
+
+    # A balance delta with no baseline is not 0.
+    today_pnl = (_num(snap.get("todayPnlUsd"))
+                 if _num(snap.get("todayBaselineUsd")) is not None else None)
+    session_base = _num(snap.get("sessionBaselineUsd"))
+    has_session = session_base is not None and session_base > 0
+    session_pnl = _num(snap.get("sessionPnlUsd")) if has_session else None
+    session_roi = _num(snap.get("sessionRoiPct")) if session_pnl is not None else None
+    alltime_pnl = (_num(snap.get("alltimePnlUsd"))
+                   if _num(snap.get("alltimeBaselineUsd")) is not None else None)
+    start = _num(snap.get("startBankrollUsd"))
+    roi = _num(snap.get("roiPct")) if (start is not None and start > 0) else None
+
+    wins = _num(snap.get("wins"))
+    losses = _num(snap.get("losses"))
+    decided = (wins or 0) + (losses or 0)
+    win_rate = _num(snap.get("winRate")) if decided > 0 else None
+
+    def with_pct(pnl, pct) -> str:
+        if pnl is None or pct is None:
+            return _fmt_pnl(pnl)
+        return f"{_fmt_pnl(pnl)} ({_fmt_signed(pct, 2, '%')})"
 
     color = (
-        COLOR["won"] if today_pnl > 0
-        else COLOR["lost"] if today_pnl < 0
+        COLOR["won"] if (today_pnl or 0) > 0
+        else COLOR["lost"] if (today_pnl or 0) < 0
         else COLOR["stats"]
     )
+    every = _every(interval_sec)
     return {
-        "title": f"{EMOJI['stats']} Krypt Trader · Hourly Stats",
+        "title": f"{EMOJI['stats']} {mode} · Krypt Trader · Stats",
         "color": color,
         "timestamp": _now_iso(),
         "description": (
-            f"**{env.upper()}** · Total **${total:.2f}** "
-            f"(cash ${cash:.2f} · portfolio ${port:.2f})"
+            f"**{mode}** · Total **{_fmt_usd(snap.get('totalUsd'))}** "
+            f"(cash {_fmt_usd(snap.get('cashUsd'))} · "
+            f"portfolio {_fmt_usd(snap.get('portfolioUsd'))})"
         ),
         "fields": [
-            {"name": "Today P&L", "value": _fmt_pnl(today_pnl), "inline": True},
-            {"name": "Session P&L",
-             "value": f"{_fmt_pnl(session_pnl)} ({session_roi:+.2f}%)",
+            # Account-wide: every engine and every hand-placed order.
+            {"name": "Account · Today P&L", "value": _fmt_pnl(today_pnl), "inline": True},
+            {"name": "Account · Session P&L",
+             "value": with_pct(session_pnl, session_roi), "inline": True},
+            {"name": "Account · All-time P&L",
+             "value": with_pct(alltime_pnl, roi), "inline": True},
+            # Main bot only (whale and momentum signals). Not the 15m engine,
+            # not scripts, not hand-placed orders, not AI agents.
+            {"name": "Main bot · Realized",
+             "value": _fmt_pnl(snap.get("realizedPnlUsd")), "inline": True},
+            {"name": "Main bot · Today W/L",
+             "value": f"{_fmt_count(snap.get('todayWins'))} / "
+                      f"{_fmt_count(snap.get('todayLosses'))}", "inline": True},
+            {"name": "Main bot · All-time W/L",
+             "value": f"{_fmt_count(wins)} / {_fmt_count(losses)}", "inline": True},
+            {"name": "Main bot · Win rate",
+             "value": DASH if win_rate is None else f"{win_rate:.1f}%",
              "inline": True},
-            {"name": "All-time P&L",
-             "value": f"{_fmt_pnl(alltime_pnl)} ({roi:+.2f}%)",
-             "inline": True},
-            {"name": "Realized", "value": _fmt_pnl(realized_pnl), "inline": True},
-            {"name": "Unrealized", "value": _fmt_pnl(unrealized), "inline": True},
-            {"name": "Today W/L",
-             "value": f"{today_wins} / {today_losses}", "inline": True},
-            {"name": "All-time W/L",
-             "value": f"{wins} / {losses}", "inline": True},
-            {"name": "Win rate", "value": f"{win_rate:.1f}%", "inline": True},
-            {"name": "Open / Pending",
-             "value": f"{open_count} / {pending_count}", "inline": True},
-            {"name": "Total opened",
-             "value": f"{total_opened}", "inline": True},
+            {"name": "Main bot · Open / Pending",
+             "value": f"{_fmt_count(snap.get('openCount'))} / "
+                      f"{_fmt_count(snap.get('pendingCount'))}", "inline": True},
+            {"name": "Main bot · Orders opened",
+             "value": _fmt_count(snap.get("totalOpened")), "inline": True},
         ],
-        "footer": {"text": f"Krypt Trader · {env.upper()} · Hourly Stats"},
+        "footer": {"text": f"Krypt Trader · {mode} · Stats"
+                           + (f" {every}" if every else "")},
     }
 
 
-async def send_stats(url: str, snap: dict, env: str) -> None:
+async def send_stats(url: str, snap: dict, env: str,
+                     interval_sec: Optional[float] = None) -> None:
     if not url:
         return
     payload = {
@@ -382,6 +542,6 @@ async def send_stats(url: str, snap: dict, env: str) -> None:
         # Machine-readable version — lets a webhook consumer key
         # results by build and nudge users off releases with known bugs.
         "appVersion": APP_VERSION,
-        "embeds": [stats_embed(snap, env)],
+        "embeds": [stats_embed(snap, env, interval_sec)],
     }
     await _post(url, payload)

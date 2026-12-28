@@ -20,7 +20,7 @@ const ICON: Record<HealthStatus, { Icon: typeof CheckCircle2; tone: string; word
 
 // Pages a row may send the user to. The backend names a page; anything not
 // in this list is ignored rather than trusted.
-const NAV_PAGES: ReadonlySet<string> = new Set<PageId>(['api', 'settings', 'remote', 'aiAgents', 'logs']);
+const NAV_PAGES: ReadonlySet<string> = new Set<PageId>(['api', 'settings', 'remote', 'aiAgents', 'privacy']);
 
 /**
  * Every connection on one card, each with what to do when it is broken.
@@ -74,7 +74,7 @@ export function ConnectionsPanel({ onNav }: { onNav?: (p: PageId) => void }) {
       <Card>
         <div className="mb-3 flex items-center gap-3">
           <PlugZap className="h-4 w-4 text-krypt-muted" />
-          <span className="text-[11px] text-krypt-muted">
+          <span className="text-xs text-krypt-muted">
             {report
               ? `${attention ? `${attention} need${attention === 1 ? 's' : ''} attention` : 'Nothing needs attention'} · ${
                 report.deep ? 'tested' : 'local check'} ${fmtTimeShort(report.checkedAt)}`
@@ -100,20 +100,20 @@ export function ConnectionsPanel({ onNav }: { onNav?: (p: PageId) => void }) {
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-baseline gap-x-2">
                     <span className="text-sm text-white">{r.label}</span>
-                    <span className={cls('text-[10px] uppercase tracking-wider', s.tone)}>{s.word}</span>
+                    <span className={cls('text-xs first-letter:uppercase', s.tone)}>{s.word}</span>
                     {r.network && !r.tested && r.status !== 'off' && (
-                      <span className="text-[10px] text-krypt-dim">not tested — Run checks</span>
+                      <span className="text-xs text-krypt-dim">not tested — Run checks</span>
                     )}
-                    {r.tested && <span className="text-[10px] text-krypt-dim">tested end to end</span>}
+                    {r.tested && <span className="text-xs text-krypt-dim">tested end to end</span>}
                   </div>
-                  <p className="text-[11px] leading-relaxed text-krypt-muted">{r.detail}</p>
+                  <p className="text-xs leading-relaxed text-krypt-muted">{r.detail}</p>
                   {r.fix && r.status !== 'ok' && (
-                    <p className="mt-0.5 text-[11px] leading-relaxed text-white/80">
+                    <p className="mt-0.5 text-xs leading-relaxed text-white/80">
                       <span className="text-krypt-dim">Fix: </span>{r.fix}
                     </p>
                   )}
                   {r.action?.kind === 'copy' && r.status !== 'ok' && (
-                    <code className="mt-1 block truncate rounded bg-krypt-surface2 px-2 py-1 font-mono text-[10px] text-krypt-muted">
+                    <code className="mt-1 block truncate rounded bg-krypt-surface2 px-2 py-1 font-mono text-xs text-krypt-muted">
                       {r.action.text}
                     </code>
                   )}

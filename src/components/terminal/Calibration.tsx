@@ -32,7 +32,7 @@ export function Calibration({ history }: { history: ManualHistory }) {
   return (
     <div>
       <div className="mb-3 flex items-baseline justify-between gap-4">
-        <p className="text-[11px] leading-relaxed text-krypt-muted">
+        <p className="text-xs leading-relaxed text-krypt-muted">
           Each bar is a price band you bought into. The bar is how often that
           side actually won; the tick is what the market said the odds were.
           Bars above the tick mean you were buying underpriced; below, over.
@@ -63,8 +63,8 @@ export function Calibration({ history }: { history: ManualHistory }) {
                     className={cls(
                       'absolute inset-x-0 bottom-0 rounded',
                       edge !== null && edge >= 0
-                        ? 'bg-gradient-to-t from-krypt-win/70 to-krypt-win/30'
-                        : 'bg-gradient-to-t from-krypt-loss/70 to-krypt-loss/30',
+                        ? 'bg-krypt-win/60'
+                        : 'bg-krypt-loss/60',
                     )}
                     style={{ height: `${Math.max(2, h * 100)}%` }}
                   />
@@ -78,20 +78,20 @@ export function Calibration({ history }: { history: ManualHistory }) {
                 )}
                 {b.trades > 0 && h === null && (
                   <div className="absolute inset-x-0 bottom-0 grid h-full place-items-center">
-                    <span className="text-[9px] leading-tight text-krypt-dim">
+                    <span className="text-xs leading-tight text-krypt-dim">
                       {b.trades}/{history.minTradesPerBucket}
                     </span>
                   </div>
                 )}
               </div>
-              <div className="text-[9px] tabular-nums text-krypt-dim">{b.loCents}</div>
+              <div className="text-xs tabular-nums text-krypt-dim">{b.loCents}</div>
             </div>
           );
         })}
       </div>
 
       <div className="mt-3 space-y-2">
-        <div className="text-[11px] text-krypt-dim">
+        <div className="text-xs text-krypt-dim">
           {history.calibratableCount} settled trade(s) scored across{' '}
           {scored.length} band(s) with enough data.
           {buckets.length > scored.length && (
@@ -166,9 +166,9 @@ function Tile({
 }: { label: string; value: React.ReactNode; hint?: string }) {
   return (
     <div className="rounded-lg border border-krypt-border bg-krypt-surface px-3 py-2">
-      <div className="text-[10px] uppercase tracking-wider text-krypt-dim">{label}</div>
+      <div className="text-xs first-letter:uppercase text-krypt-dim">{label}</div>
       <div className="mt-0.5 text-xl text-white">{value}</div>
-      {hint && <div className="text-[10px] text-krypt-dim">{hint}</div>}
+      {hint && <div className="text-xs text-krypt-dim">{hint}</div>}
     </div>
   );
 }

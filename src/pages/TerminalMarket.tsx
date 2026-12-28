@@ -136,7 +136,7 @@ export function TerminalMarketPage({
       subtitle={[m.yesSubTitle, m.category, m.ticker].filter(Boolean).join(' · ')}
       actions={
         <>
-          <button onClick={closeMarket} className="krypt-btn-ghost" title="Back to Discover">
+          <button onClick={closeMarket} className="krypt-btn-ghost" title="Back to all markets">
             <ArrowLeft className="h-4 w-4" />
           </button>
           <button
@@ -196,11 +196,11 @@ export function TerminalMarketPage({
         <Quote label="Last" value={<Cents value={m.lastPrice} why="This market has never traded." />} row={m} field="lastPrice" />
         <Quote label="Volume" value={<Count value={m.volume} />} row={m} field="volume" />
         <Quote label="Open interest" value={<Count value={m.openInterest} />} row={m} field="openInterest" />
-        <Quote label="Closes" value={<TimeToClose minutes={m.minutesToClose} />} row={m} field="status" />
+        <Quote label="Ends" value={<TimeToClose minutes={m.minutesToClose} endMinutes={m.endsBeforeClose ? m.minutesToEnd : null} />} row={m} field="status" />
       </div>
 
       <div className="mb-4">
-        <div className="mb-1 flex items-baseline justify-between text-[11px]">
+        <div className="mb-1 flex items-baseline justify-between text-xs">
           <span className="text-krypt-muted">Implied probability</span>
           <span className="font-mono text-white">
             {m.midCents === null
@@ -225,7 +225,7 @@ export function TerminalMarketPage({
                     key={t}
                     onClick={() => setTab(t)}
                     className={cls(
-                      'rounded px-2.5 py-1 text-[11px] font-semibold uppercase tracking-wider transition-colors',
+                      'rounded px-2.5 py-1 text-xs font-semibold capitalize transition-colors',
                       tab === t ? 'bg-white/10 text-white' : 'text-krypt-dim hover:text-white',
                     )}
                   >
@@ -278,7 +278,7 @@ export function TerminalMarketPage({
             <ArmRule market={m} position={data.position} onArmed={rules.reload} />
             {myRules.length > 0 && (
               <div className="mt-4 border-t border-krypt-border pt-3">
-                <div className="mb-2 text-[10px] font-semibold uppercase tracking-wider text-krypt-muted">
+                <div className="mb-2 text-xs font-semibold first-letter:uppercase text-krypt-muted">
                   Armed on this market
                 </div>
                 <RuleList rules={myRules} onChanged={rules.reload} compact />
@@ -328,7 +328,7 @@ export function TerminalMarketPage({
 
 function SectionTitle({ children }: { children: React.ReactNode }) {
   return (
-    <span className="text-[11px] font-semibold uppercase tracking-[0.16em] text-krypt-muted">
+    <span className="text-xs font-semibold first-letter:uppercase text-krypt-muted">
       {children}
     </span>
   );
@@ -344,7 +344,7 @@ function Quote({
 }) {
   return (
     <div className="rounded-lg border border-krypt-border bg-krypt-surface px-3 py-2">
-      <div className="flex items-center text-[10px] uppercase tracking-wider text-krypt-dim">
+      <div className="flex items-center text-xs first-letter:uppercase text-krypt-dim">
         {label}
         <Provenance row={row} field={field} />
       </div>
@@ -364,9 +364,9 @@ function PositionCard({
   const p = detail.position!;
   return (
     <Card header={<SectionTitle>Your position</SectionTitle>}>
-      <div className="space-y-1.5 text-[11px]">
+      <div className="space-y-1.5 text-xs">
         <Row label="Side" value={<SidePill side={p.side} />} />
-        <Row label="Contracts" value={<Count value={p.contracts} />} />
+        <Row label="Contracts" value={<Count value={p.contractsExact ?? p.contracts} />} />
         <Row
           label="Average cost"
           value={<Cents value={p.avgCostCents} why={p.reconcileNote ?? undefined} />}
@@ -380,21 +380,25 @@ function PositionCard({
       </div>
       <button
         onClick={onClose}
-        disabled={busy || exitBid === null}
+        disabled={busy || exitBid === null || p.contracts < 1}
         className="krypt-btn-default mt-3 w-full"
-        title={exitBid === null
-          ? 'Nobody is bidding for this side, so there is nothing to sell into.'
-          : `Sell all ${p.contracts} into the ${exitBid}¢ bid`}
+        title={p.contracts < 1
+          ? 'Under one contract is held, and the app sells whole contracts.'
+          : exitBid === null
+            ? 'Nobody is bidding for this side, so there is nothing to sell into.'
+            : `Sell all ${p.contracts} into the ${exitBid}¢ bid`}
       >
         {busy ? 'Closing…'
-          : exitBid === null ? 'No bid to close into'
-            : `Close all ${p.contracts} at ~${exitBid}¢`}
+          : p.contracts < 1 ? 'Under one contract: settles with the market'
+            : exitBid === null ? 'No bid to close into'
+              : `Close all ${p.contracts} at ~${exitBid}¢`}
       </button>
+      {p.partNote ? <Caveat className="mt-3">{p.partNote}</Caveat> : null}
 
       {p.reconcileNote
         ? <Caveat className="mt-3">{p.reconcileNote}</Caveat>
         : (
-          <p className="mt-3 text-[10px] leading-relaxed text-krypt-dim">
+          <p className="mt-3 text-xs leading-relaxed text-krypt-dim">
             Cost basis is read from Kalshi’s own ledger, not from what the app
             asked to pay — fees and partial fills are already in it. It is an
             AVERAGE cost, not FIFO.
@@ -444,7 +448,7 @@ function RestingOrders({
       {orders.map((o) => (
         <div
           key={o.orderId}
-          className="flex items-center gap-2 rounded-lg border border-krypt-border bg-krypt-surface2/40 px-2.5 py-2 text-[11px]"
+          className="flex items-center gap-2 rounded-lg border border-krypt-border bg-krypt-surface2/40 px-2.5 py-2 text-xs"
         >
           <SidePill side={o.side} />
           <span className="text-krypt-muted">{o.action}</span>
@@ -455,7 +459,7 @@ function RestingOrders({
           <Cents value={o.priceCents} className="text-white" />
           {!o.manual && (
             <span
-              className="krypt-badge !py-0 !text-[9px]"
+              className="krypt-badge !py-0 !text-xs"
               title="Placed by the bot or on kalshi.com — not from this terminal. It is listed, not hidden."
             >
               not manual
@@ -495,7 +499,7 @@ function Siblings({ detail }: { detail: MarketDetail }) {
   }
   return (
     <div>
-      <p className="mb-2 text-[11px] text-krypt-muted">
+      <p className="mb-2 text-xs text-krypt-muted">
         {detail.event.title ?? detail.event.eventTicker} — the other legs of the
         same question. Seeing the whole distribution is how you tell a mispriced
         leg from a mispriced view.
@@ -518,7 +522,7 @@ function Siblings({ detail }: { detail: MarketDetail }) {
             >
               <td className="krypt-td">
                 <div className="truncate text-white/90">{s.yesSubTitle ?? s.title}</div>
-                <div className="font-mono text-[10px] text-krypt-dim">{s.ticker}</div>
+                <div className="font-mono text-xs text-krypt-dim">{s.ticker}</div>
               </td>
               <td className="krypt-td text-right"><Cents value={s.yesBid} /></td>
               <td className="krypt-td text-right"><Cents value={s.yesAsk} /></td>

@@ -40,11 +40,11 @@ export function Tape({ ticker }: { ticker: string }) {
 
   return (
     <div>
-      <div className="mb-2 flex items-center gap-2 text-[10px]">
+      <div className="mb-2 flex items-center gap-2 text-xs">
         <span
           className={cls(
-            'rounded px-1.5 py-0.5 font-medium uppercase tracking-wider',
-            live ? 'bg-krypt-purple/20 text-krypt-purple' : 'bg-white/5 text-krypt-dim',
+            'rounded px-1.5 py-0.5 font-medium capitalize',
+            live ? 'bg-krypt-accent/20 text-krypt-accent' : 'bg-white/5 text-krypt-dim',
           )}
         >
           {live ? 'our own feed' : 'REST'}
@@ -71,13 +71,13 @@ export function Tape({ ticker }: { ticker: string }) {
           <tbody>
             {data.trades.map((t, i) => (
               <tr key={t.tradeId || i}>
-                <td className="krypt-td font-mono text-[11px] text-krypt-muted">
+                <td className="krypt-td font-mono text-xs text-krypt-muted">
                   {t.createdAt
                     ? new Date(t.createdAt).toLocaleTimeString()
                     : <Unknown why="Kalshi sent no timestamp with this print." />}
                 </td>
                 {live && (
-                  <td className="krypt-td font-mono text-[11px] text-krypt-purple">
+                  <td className="krypt-td font-mono text-xs text-krypt-accent">
                     {t.observedAt
                       ? new Date(t.observedAt).toLocaleTimeString(undefined, {
                         hour: '2-digit', minute: '2-digit', second: '2-digit',
@@ -92,7 +92,7 @@ export function Tape({ ticker }: { ticker: string }) {
                       : <Unknown why="Kalshi did not say which side lifted." />}
                     {t.isBlockTrade && (
                       <span
-                        className="rounded border border-krypt-line px-1 text-[9px] uppercase tracking-wide text-krypt-dim"
+                        className="rounded border border-krypt-line px-1 text-xs capitalize text-krypt-dim"
                         title="Privately negotiated away from the public book, then printed. A real trade, but nobody lifted a resting offer — so it is not the same signal as the other prints here."
                       >
                         block

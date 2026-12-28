@@ -4,8 +4,9 @@ Sibling of kalshi_api.py for the perps API (https://docs.kalshi.com/margin).
 Same RSA-PSS signing (kalshi_auth.sign_headers), same retry/429/clock-resync
 ladder, but a DIFFERENT host pair and price convention:
 
-  * Host: external-api.kalshi.com — NOT the event-contract host. Paths
-    live under /trade-api/v2/margin/*.
+  * Hosts: external-api.kalshi.com for everything signed, and
+    external-api-read.kalshi.com for the public reads (see PUBLIC_BASE) —
+    NOT the event-contract host. Paths live under /trade-api/v2/margin/*.
   * Prices are FIXED-POINT DOLLAR STRINGS up to 4dp on the wire (tick 0.0001,
     responses may carry 6dp); quantities are fixed-point count strings
     ("1200.00"). NEVER the event API's 1-99 integer cents — and never floats:
@@ -31,7 +32,7 @@ import uuid
 
 import httpx
 
-from kalshi_api import KalshiAPIError, _paper_mode_error
+from kalshi_api import KalshiAPIError, LOOKUP_WAITS_SEC, _paper_mode_error
 from kalshi_auth import sign_headers, get_env, sync_server_time, ENV_LOCK, PAPER
 
 logger = logging.getLogger(__name__)
@@ -39,7 +40,18 @@ logger = logging.getLogger(__name__)
 _PERPS_BASES = {
     "production": "https://external-api.kalshi.com",
 }
-PUBLIC_BASE = _PERPS_BASES["production"]  # public reads ALWAYS prod (see docstring)
+# Public reads ALWAYS prod (see docstring), and on Kalshi's READ host: since
+# 2026-12-24 Kalshi wants every GET there and will stop answering GETs on the
+# trading host "in the coming weeks" (changelog, api_environments). Same paths,
+# same answers: checked 2026-12-25 with each public read this file makes
+# (markets, one market, orderbook, candlesticks, trades, both funding reads,
+# exchange status, risk parameters), all 200 with the same fields on both.
+# The SIGNED reads (balance, positions, fills, order lookups) are still on the
+# trading host above. Kalshi says they belong on the read host too, with the
+# same signature, but that takes a signed request to check, and an order
+# lookup right after a send decides whether we think the order exists. Move
+# them (GET only, never POST or DELETE) once one signed read there is seen.
+PUBLIC_BASE = "https://external-api-read.kalshi.com"
 
 PATH_PREFIX = "/trade-api/v2"
 REQUEST_TIMEOUT = 25.0
@@ -75,6 +87,22 @@ def usd_micro(s) -> int | None:
         return int((Decimal(str(s)) * _MICRO).to_integral_value(ROUND_HALF_UP))
     except (InvalidOperation, ValueError, TypeError):
         return None
+
+
+# Kalshi writes "nobody is selling" as the largest number its price type can
+# hold: ask 922337203685477.5807 (2^63 - 1 ten-thousandths of a dollar), on 74
+# of the 151 perps in the public list on 2026-12-25. Taken for a price it
+# stood on the Perps page as $922,337,203,685,477.60, and the reward farmer
+# would have "joined the best ask" there or bought back a short at it. No
+# contract is worth a billion dollars: at or over that, nobody is quoting.
+NO_QUOTE_MICRO = 10 ** 9 * 1_000_000
+
+
+def quote_micro(s) -> int | None:
+    """A QUOTED price in micro-dollars, or None when nobody quotes it: absent,
+    0 or negative (a missing bid) and Kalshi's "no seller" number alike."""
+    m = usd_micro(s)
+    return m if (m is not None and 0 < m < NO_QUOTE_MICRO) else None
 
 
 def micro_str(m: int, dp: int = 4) -> str:
@@ -652,13 +680,15 @@ async def find_perps_order_by_client_id(
     params: dict = {"limit": 200}
     if ticker:
         params["ticker"] = ticker
-    data = await _signed_request(
-        "GET", "/margin/orders", params=params, pin_env=pin_env,
-    )
-    orders = (data.get("orders") if isinstance(data, dict) else data) or []
-    for o in orders:
-        if isinstance(o, dict) and str(o.get("client_order_id") or "") == str(client_order_id):
-            return o
+    for wait in LOOKUP_WAITS_SEC:
+        await asyncio.sleep(wait)
+        data = await _signed_request(
+            "GET", "/margin/orders", params=params, pin_env=pin_env,
+        )
+        orders = (data.get("orders") if isinstance(data, dict) else data) or []
+        for o in orders:
+            if isinstance(o, dict) and str(o.get("client_order_id") or "") == str(client_order_id):
+                return o
     return None
 
 
@@ -704,9 +734,10 @@ def _usd(s) -> float | None:
 
 
 def _price(s) -> float | None:
-    """A PRICE: 0 / negative means nobody is quoting it → None, never 0."""
-    m = usd_micro(s)
-    return m / 1_000_000 if (m is not None and m > 0) else None
+    """A PRICE: 0 / negative means nobody is quoting it → None, never 0. So
+    does Kalshi's "no seller" number (see NO_QUOTE_MICRO)."""
+    m = quote_micro(s)
+    return None if m is None else m / 1_000_000
 
 
 def _qty(s) -> float | None:

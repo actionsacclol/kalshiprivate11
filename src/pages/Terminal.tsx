@@ -28,7 +28,7 @@ const COLUMNS: {
     blurb: 'Ranked by what is actually printing on Kalshi’s public tape right now — not by a 24h counter that keeps yesterday’s finished events at the top.',
   },
   {
-    id: 'closing', label: 'Closing soon', icon: Clock,
+    id: 'closing', label: 'Ending soon', icon: Clock,
     blurb: 'Open, about to resolve, and actually actionable — a two-sided book, or one side with real trading behind it. A quote nobody has ever traded against is usually a market maker pricing every rung of a strike ladder, so those are left out, and no single event may fill the column.',
   },
   {
@@ -183,7 +183,7 @@ function DiscoverScreen() {
       )}
 
       {!query && (
-        <p className="mb-3 text-[11px] leading-relaxed text-krypt-dim">{active.blurb}</p>
+        <p className="mb-3 text-xs leading-relaxed text-krypt-dim">{active.blurb}</p>
       )}
 
       {!query && column !== 'watchlist' && (
@@ -217,7 +217,7 @@ function DiscoverScreen() {
       )}
 
       {showing && showing.rows.length > 0 && (
-        <div className="mt-3 text-[11px] text-krypt-dim">
+        <div className="mt-3 text-xs text-krypt-dim">
           {showing.rows.length} shown
           {showing.scanned !== null && ` · ${showing.scanned.toLocaleString()} considered`}
           {showing.ageSec !== null && showing.ageSec > 2 && ` · data ${Math.round(showing.ageSec)}s old`}
@@ -231,7 +231,7 @@ function DiscoverScreen() {
 function MarketTable({ rows }: { rows: MarketSummary[] }) {
   const { openMarket, toggleWatch, watchlist } = useTerminal();
   return (
-    <div className="overflow-x-auto rounded-xl border border-krypt-border">
+    <div className="overflow-x-auto rounded-lg border border-krypt-border">
       <table className="krypt-table min-w-[900px]">
         <thead>
           <tr>
@@ -242,7 +242,7 @@ function MarketTable({ rows }: { rows: MarketSummary[] }) {
             <th className="krypt-th w-28">Implied</th>
             <th className="krypt-th w-24 text-right">Last</th>
             <th className="krypt-th w-24 text-right">Volume</th>
-            <th className="krypt-th w-20 text-right">Closes</th>
+            <th className="krypt-th w-20 text-right">Ends</th>
           </tr>
         </thead>
         <tbody>
@@ -268,9 +268,9 @@ function MarketTable({ rows }: { rows: MarketSummary[] }) {
                 </td>
                 <td className="krypt-td max-w-[420px]">
                   <div className="truncate text-white/90">{r.title}</div>
-                  <div className="flex items-center gap-1.5 truncate text-[11px] text-krypt-dim">
+                  <div className="flex items-center gap-1.5 truncate text-xs text-krypt-dim">
                     {r.yesSubTitle && <span className="text-krypt-muted">{r.yesSubTitle}</span>}
-                    {r.category && <span className="krypt-badge !py-0 !text-[9px]">{r.category}</span>}
+                    {r.category && <span className="krypt-badge !py-0 !text-xs">{r.category}</span>}
                     <span className="font-mono">{r.ticker}</span>
                   </div>
                 </td>
@@ -284,7 +284,7 @@ function MarketTable({ rows }: { rows: MarketSummary[] }) {
                 </td>
                 <td className="krypt-td">
                   <ProbBar value={r.midCents} />
-                  <div className="mt-1 text-[10px] text-krypt-dim">
+                  <div className="mt-1 text-xs text-krypt-dim">
                     {r.midCents === null
                       ? <Unknown why="The book is one-sided, so there is no mid and no implied probability." />
                       : `${r.midCents.toFixed(0)}% · ${r.spreadCents?.toFixed(0)}¢ spread`}
@@ -297,7 +297,7 @@ function MarketTable({ rows }: { rows: MarketSummary[] }) {
                   <Count value={r.volume} why="Kalshi reported no volume figure for this market." />
                 </td>
                 <td className="krypt-td text-right">
-                  <TimeToClose minutes={r.minutesToClose} />
+                  <TimeToClose minutes={r.minutesToClose} endMinutes={r.endsBeforeClose ? r.minutesToEnd : null} />
                 </td>
               </tr>
             );

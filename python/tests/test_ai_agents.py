@@ -53,6 +53,8 @@ def _clean(monkeypatch):
         for t in ("ai_forecasts", "paper_fills", "paper_state", "mcp_orders"):
             conn.execute(f"DELETE FROM {t}")
     mcp_server._hits.clear()
+    # Order book answers are kept for 2 s: never one test's into the next.
+    mcp_server._book_tops.clear()
     cfg = {"account_mode": "live", "mcp_enabled": True, "mcp_trade_mode": "paper"}
     state = {"cfg": cfg, "authed": False}
     mcp_server.configure(
@@ -472,20 +474,66 @@ def test_every_http_client_gets_its_own_field_names():
         return json.loads(mcp_server.client_config(client, 47821, tok, **kw))[key]["krypt-trader"]
 
     ws = entry("windsurf", "mcpServers")
-    assert ws["serverUrl"].endswith(":47821/mcp") and ws["headers"]["Authorization"] == bearer
+    assert ws["url"].endswith(":47821/mcp") and ws["headers"]["Authorization"] == bearer
     gm = entry("gemini-cli", "mcpServers")
     assert gm["httpUrl"].endswith(":47821/mcp") and "url" not in gm  # `url` = SSE there
     assert gm["headers"]["Authorization"] == bearer
-    vs = entry("vscode", "servers")
-    assert vs["type"] == "http" and vs["headers"]["Authorization"] == bearer
+    vs = entry("vscode", "mcpServers")
+    assert vs["tools"] == ["*"] and vs["type"] == "http" and vs["headers"]["Authorization"] == bearer
     oc = entry("opencode", "mcp")
     assert oc["type"] == "remote" and oc["enabled"] is True and oc["headers"]["Authorization"] == bearer
     cc = entry("claude-code", "mcpServers", form="file")
     assert cc["type"] == "http" and cc["headers"]["Authorization"] == bearer
-    # ChatGPT desktop reads Codex's file: the same block.
-    assert mcp_server.client_config("chatgpt", 47821, tok) == mcp_server.client_config("codex", 47821, tok)
+    cl = entry("cline", "mcpServers")
+    assert cl["type"] == "streamableHttp"           # without it Cline tries the old SSE
+    assert entry("antigravity", "mcpServers")["serverUrl"].endswith("/mcp")
+    assert entry("qwen", "mcpServers")["httpUrl"].endswith("/mcp")
+    assert entry("amp", "amp.mcpServers")["url"].endswith("/mcp")
+    assert entry("zed", "context_servers")["url"].endswith("/mcp")
+    kc = json.loads(mcp_server.client_config("krypt-code", 47821, tok))["mcp"]["servers"]["krypt-trader"]
+    assert kc["type"] == "remote"
+    # Kip Agent runs Claude Code's engine and reads its file: the same entry.
+    assert (mcp_server.client_config("krypt-agent", 47821, tok, form="file")
+            == mcp_server.client_config("claude-code", 47821, tok, form="file"))
+    assert entry("krypt-agent", "mcpServers")["type"] == "http"
     for c in mcp_server.CLIENTS:
-        assert "127.0.0.1" in mcp_server.client_config(c, 47821, tok) or c == "claude-desktop"
+        text = mcp_server.client_config(c, 47821, tok)
+        assert tok in text and ("127.0.0.1:47821" in text or "--mcp-stdio" in text)
+
+
+def _raw(port, data: bytes) -> bytes:
+    import socket
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+        s.sendall(data)
+        out = b""
+        while chunk := s.recv(65536):
+            out += chunk
+    return out
+
+
+def _served(monkeypatch, check):
+    """Run `check(port, token)` beside a real listener."""
+    async def main():
+        import socket
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        monkeypatch.setattr(mcp_server, "HOOKS", mcp_server.Hooks(
+            get_cfg=lambda: {"mcp_trade_mode": "off"}, emit=lambda *a: None))
+        srv = await asyncio.start_server(lambda r, w: mcp_server._serve_conn(r, w, port), "127.0.0.1", port)
+        try:
+            await asyncio.to_thread(check, port, mcp_server.get_or_create_token())
+        finally:
+            srv.close()
+    asyncio.run(main())
+
+
+def test_the_connect_screen_and_the_backend_know_the_same_apps():
+    import re
+    from pathlib import Path
+    ts = (Path(__file__).resolve().parents[2] / "shared" / "aiApps.ts").read_text("utf-8")
+    apps = set(re.findall(r"\{ id: '([\w-]+)', name:", ts))
+    assert apps | {"other", "other-stdio", "other-form"} == set(mcp_server.CLIENTS)
 
 
 def test_the_token_is_registered_with_the_log_scrubber():
@@ -514,7 +562,13 @@ def test_scoreboard_will_not_crown_a_winner_on_a_small_sample():
 
 
 def test_scoreboard_verdicts_follow_the_paired_difference():
+    # "Ahead of the market" needs 100 settled events (forecast_ledger.AHEAD_MIN_SCORED):
+    # the same record over 40 is still "not-different".
     for i in range(40):
+        o = 1.0 if i % 2 else 0.0
+        _resolved(f"A{i}", 0.8 if o else 0.2, 50, o)
+    assert forecast_ledger.scoreboard()["overall"]["verdict"] == "indistinguishable"
+    for i in range(40, 100):
         o = 1.0 if i % 2 else 0.0
         _resolved(f"A{i}", 0.8 if o else 0.2, 50, o)
     assert forecast_ledger.scoreboard()["overall"]["verdict"] == "ai-better"
@@ -682,11 +736,13 @@ def test_the_daily_loss_stop_halts_buys_but_not_exits(_clean, monkeypatch):
                            contracts=20, price_cents=54, fee_usd=0.35,
                            forecast_id=None, client="", env="paper")
 
-    async def _found(tickers):
-        return {TICKER: {"ticker": TICKER, "yes_bid_dollars": "0.20",
-                         "yes_ask_dollars": "0.22"}}
+    # The mark is the order book's best bid (the market list ran up to 12c
+    # behind it), so that is what this market "now bids".
+    async def _top(ticker, **kw):
+        return {"yes_bid_cents": 20.0, "yes_ask_cents": 22.0, "read_ms": 0}
     import kalshi_api
-    monkeypatch.setattr(kalshi_api, "fetch_markets_by_tickers", _found)
+    monkeypatch.setattr(kalshi_api, "fetch_top_of_book", _top)
+    assert run(mcp_server.day_loss("paper"))["unmarked"] == []
     fid = _forecast(80)
     err, body = _call("place_order", {"ticker": TICKER, "side": "yes", "action": "buy",
                                       "count": 1, "price_cents": 54, "forecast_id": fid})
@@ -694,6 +750,7 @@ def test_the_daily_loss_stop_halts_buys_but_not_exits(_clean, monkeypatch):
     err, body = _call("place_order", {"ticker": TICKER, "side": "yes", "action": "sell",
                                       "count": 5, "price_cents": 49})
     assert not err, body                           # getting out is never blocked
+    mcp_server._book_tops.clear()
 
 
 def test_unrealised_gains_do_not_pay_for_realised_losses():
@@ -730,3 +787,18 @@ def test_phone_approval_sends_through_the_same_re_vet(live):
     reply = run(remote.handle(f"approve #{body['approvalId']}", "discord:1", cfg={},
                               authed=True, trading_enabled=True))
     assert "Approved" in reply and len(live) == 1
+
+
+def test_status_in_paper_does_not_send_the_user_looking_for_a_key(monkeypatch, _clean):
+    # `False` there made AIs tell a paper user to add a Kalshi key.
+    monkeypatch.setattr(kalshi_auth, "is_paper", lambda: True)
+    err, body = _call("get_status")
+    assert not err and body["kalshiCredentialsVerified"] is None
+    assert "No Kalshi key is needed in Paper." in body["notes"]
+
+    monkeypatch.setattr(kalshi_auth, "is_paper", lambda: False)
+    for authed in (False, True):
+        _clean["authed"] = authed
+        err, body = _call("get_status")
+        assert not err and body["kalshiCredentialsVerified"] is authed
+        assert "No Kalshi key is needed in Paper." not in body["notes"]

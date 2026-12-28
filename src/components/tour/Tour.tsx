@@ -3,8 +3,8 @@ import { createPortal } from 'react-dom';
 import { ArrowLeft, ArrowRight, CornerDownRight, X } from 'lucide-react';
 import type { PageId } from '../../state/lastPage';
 import { GlassPanel } from '../glass/GlassPanel';
-import { GlassButton } from '../glass/GlassButton';
 import { GLASS_TINTS } from '../glass/glassPresets';
+import { GlassButton } from '../glass/GlassButton';
 import { TOUR_STEPS, type TourStep } from './tourSteps';
 import { findTarget, placeCard, revealTarget, type Box, type Placement } from './useTour';
 
@@ -16,7 +16,7 @@ const PAD = 4;
  * The spotlight walkthrough. One fixed overlay: a transparent shield that
  * swallows clicks, a ring drawn by a single box-shadow whose 9999px spread is
  * the dim (the "cutout" is just the box itself, so the target stays fully
- * readable), and a glass card beside it.
+ * readable), and a card beside it.
  *
  * Nothing runs per frame. Geometry is read when the step changes and on
  * scroll / resize (coalesced to one read per animation frame); the ring's
@@ -200,11 +200,11 @@ export function Tour({
           className="pointer-events-none absolute rounded-[12px] motion-safe:transition-[top,left,width,height] motion-safe:duration-300 motion-safe:ease-out"
           style={{
             top: rect.top, left: rect.left, width: rect.width, height: rect.height,
-            boxShadow: '0 0 0 2px rgba(168,85,247,0.95), 0 0 24px 2px rgba(168,85,247,0.5), 0 0 0 9999px rgba(5,4,12,0.68)',
+            boxShadow: '0 0 0 2px #A855F7, 0 0 0 9999px rgba(0,0,0,0.65)',
           }}
         />
       ) : (
-        <div aria-hidden className="pointer-events-none absolute inset-0 bg-[rgba(5,4,12,0.68)]" />
+        <div aria-hidden className="pointer-events-none absolute inset-0 bg-[rgba(0,0,0,0.65)]" />
       )}
 
       <div
@@ -224,43 +224,41 @@ export function Tour({
         }}
       >
         <GlassPanel
-          preset="card"
           tint={GLASS_TINTS.modal}
           className="rounded-2xl border border-white/[0.08] p-4 glass-pop motion-reduce:[animation:none]"
-          style={{ boxShadow: '0 0 60px -18px rgba(168,85,247,0.6), var(--glass-shadow)' }}
         >
           <div className="flex items-center gap-2">
-            <span className="text-[9px] font-semibold uppercase tracking-[0.18em] text-krypt-purple">
+            <span className="text-xs font-semibold first-letter:uppercase text-krypt-accent">
               {step.group}
             </span>
-            <span className="ml-auto font-mono text-[11px] tabular-nums text-krypt-muted" data-testid="tour-count">
+            <span className="ml-auto font-mono text-xs tabular-nums text-krypt-muted" data-testid="tour-count">
               {pos + 1} / {total}
             </span>
             <button
               type="button"
               onClick={close}
               aria-label="Close tour"
-              className="-mr-1 grid h-6 w-6 place-items-center rounded-md text-krypt-dim transition-colors hover:bg-white/[0.07] hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-krypt-purple/60"
+              className="-mr-1 grid h-6 w-6 place-items-center rounded-md text-krypt-dim transition-colors hover:bg-white/[0.07] hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-krypt-accent/60"
             >
               <X className="h-3.5 w-3.5" />
             </button>
           </div>
           <div className="mt-1.5 h-0.5 overflow-hidden rounded-full bg-white/[0.06]" aria-hidden>
             <div
-              className="h-full rounded-full bg-krypt-glow motion-safe:transition-[width] motion-safe:duration-300"
+              className="h-full rounded-full bg-krypt-accent motion-safe:transition-[width] motion-safe:duration-300"
               style={{ width: `${((pos + 1) / total) * 100}%` }}
             />
           </div>
 
           <h2 id={titleId} className="mt-3 text-base font-semibold text-white">{step.title}</h2>
-          <p id={bodyId} className="mt-1 text-[13px] leading-relaxed text-white/80">{step.body}</p>
+          <p id={bodyId} className="mt-1 text-sm leading-relaxed text-white/80">{step.body}</p>
 
           {step.page && (
             <button
               type="button"
               onClick={goThere}
               data-testid="tour-go"
-              className="mt-2 inline-flex items-center gap-1 rounded text-xs font-medium text-krypt-purple hover:text-white hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-krypt-purple/60"
+              className="mt-2 inline-flex items-center gap-1 rounded text-xs font-medium text-krypt-accent hover:text-white hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-krypt-accent/60"
             >
               <CornerDownRight className="h-3.5 w-3.5" /> Go there
             </button>
@@ -281,8 +279,7 @@ export function Tour({
               </GlassButton>
             </div>
           </div>
-          <div className="mt-2 text-[10px] text-krypt-dim">
-            {/* Words, not arrow glyphs: Chakra Petch draws ← → as dashes. */}
+          <div className="mt-2 text-xs text-krypt-dim">
             Arrow keys to move · Esc to close
           </div>
         </GlassPanel>

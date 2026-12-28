@@ -1,5 +1,300 @@
 # Changelog
 
+## 7.0.0 — 2026-12-25
+
+Backtests and Paper now run on Kalshi's real order book and real trades, and
+every result says how far off it can be. Expect lower backtest numbers than
+6.5.0 showed: the old ones were too good, and this release is why we know.
+
+### Backtests
+- **Prices are recorded at Kalshi's own milliseconds**: every 15m quote, the
+  top of the order book and every trade, up to 60 days.
+- **Download history** on the Backtest page: 45 days of finished 15m markets
+  at one price a minute, and every trade Kalshi lists for the last 7 days.
+  Measured against a full record of trades, one price a minute was up to 7.8¢
+  a contract off and with trades 3.8¢. A result inside that error is called
+  that, not "profitable".
+- **One verdict** on every backtest (15m, main bot, scripts, Coin Optimizer):
+  profitable, could be luck, inside the data's error, too few trades, or
+  depends on fills. AI agents get the same verdict, whole and first.
+- **Orders take only the contracts that were on offer.** They fill in part,
+  wait in the queue behind what was already at their price, and never buy the
+  same offer twice.
+- **Reality check**: replays the 15m orders your bot really sent and compares
+  fill, price, exit and P&L, order by order.
+- **Test my speed** (Live): five real 1¢ orders, placed and cancelled, measure
+  your order delay. Backtests on recorded prices use it.
+- The main bot's backtest has an account now: percent sizing, exposure cap,
+  cash reserve and daily limits by the live rules.
+- Fixed: scripts tested market by market could see results of the same
+  quarter-hour (up to 18¢ of edge that was not there). All coins now play in
+  one time-ordered stream.
+
+### Paper
+- **Fills come from the real order book.** A paper order buys the contracts
+  shown, level by level at their own prices, and the rest waits at its limit.
+  Stops and take-profits sell only to the buyers shown. It used to fill the
+  whole order at one price.
+- **When the price falls through a waiting order** it gets the contracts
+  standing there plus the contracts Kalshi's trade list shows were sold under
+  it. No more, no less.
+- **Prices come from the order book, never from Kalshi's market list.** The
+  list was about 25 seconds behind, which gave paper results 4 to 11¢ a
+  contract the market never offered. Paper recordings made by 6.5.0 and older
+  cannot be repaired and are never called profitable.
+- **Paper | Live switch** in the top bar.
+- **Coin prices closer to what Kalshi settles on.** In Paper the coin price
+  is Coinbase's, and Kalshi settles on an index of several exchanges: BNB
+  stood 4 basis points off it on average, XRP and HYPE 1.4. The app now reads
+  Kalshi's public record of that index about once per coin each quarter-hour,
+  moves Coinbase's price by the gap it measures when the gap is clear, and in
+  the final minute takes the average so far from the record itself. In two
+  live runs over 42 real closes, 9 in 10 prices were within 1.7 and 2.2 basis
+  points of the index, from 2.8 and 3.6 before; ten seconds before a close
+  the expected settlement was within 1.3 and 2.6, from 2.8 and 4.2. It helps
+  the coins with a steady gap (BNB most); BTC, SOL and DOGE are about where
+  they were. The model also allows for
+  what is left of that distance now, so right at the strike it is less sure
+  than it was: it used to call such markets at 100%. A switch on the 15m page
+  turns it off; it reads only while you use the 15m prices (about 160 KB a
+  read, at most 150 MB a day).
+
+### Live trading
+- 15m prices come from the live feed or the order book. If neither can be
+  read, nothing new is bought on that coin for that pass; open positions are
+  still managed, and the coin card says so.
+- **One exit rule** for stops and take-profits everywhere. A side nobody bids
+  for is judged on its lowest ask, and with nobody quoting nothing is sent (a
+  real position was once rested at 0.1¢). A DOWN position with no ask can stop
+  out again (its bid read as 99.9¢).
+- **Fast exits**: stops and take-profits act about once a second instead of
+  once a pass.
+- An ask nobody made is no longer averaged into a coin's chance: a 60¢ bid
+  with no seller showed as an 80% favourite.
+- No new real 15m order while Kalshi's balance has not been read for 5 minutes.
+- A 15m market that was sold is not bought back. The unfilled rest of a main
+  bot order expires like an order that got nothing.
+- Checked with real orders on a real account before release.
+- A stop or take-profit that triggered and could not sell now says "triggered,
+  NOT sold" with the reason, in the app and on your phone, once per reason
+  instead of on every pass. Two cases used to say nothing at all.
+- Kalshi's maintenance pause (Thursdays 3 to 5 AM New York) and its "this
+  order already exists" answers are explained in plain words; the second is
+  recorded as unconfirmed, never as rejected.
+- Ready for Kalshi's renamed order and trade fields, and for its new read
+  host for perps prices.
+- **Fees by market.** The app used one fee for every market. Kalshi charges
+  nothing on an order that waits in most markets, a quarter of the fee on one
+  in the big sports, Fed and inflation markets, and nothing at all in a few.
+  The ticket now shows the fee if the order trades at once and the fee if it
+  waits; Paper charges a waiting order what Kalshi would (it charged the full
+  fee); agents' edge checks use the market's own fee. A market whose fee
+  could not be read uses the general table and says it is an estimate.
+- **Parts of a contract.** Kalshi fills hundredths of a contract at tenths of
+  a cent. The app read both as whole numbers: 10 at 95.7¢ was booked at 96¢,
+  10 at 99.6¢ had "no price", and 0.46 of a contract was hidden from
+  Positions. Prices, costs and sizes are now Kalshi's own. The app still
+  sends whole contracts, never more than you hold (10.6 was read as 11, and
+  the extra 0.4 would have been bought on the other outcome); a part of a
+  contract is shown and settles with its market.
+- **Sports games end when the game ends.** Kalshi lists a game as closing days
+  after it is played, in case it runs late. The Terminal showed that date, so
+  tonight's game read "2 days" and never appeared under "Ending soon". It now
+  goes by the expected end; the "ends within" filter, agents' time rules, the
+  AI analysis and phone quotes do too. "Ending soon" finds the games trading
+  at that moment.
+- The main bot books an order as unconfirmed, and looks for it, when Kalshi
+  answers "already exists", "in progress" or a timeout. It used to book a
+  rejection while the order could be live.
+- The 15m price stop no longer sells a position that was bought at or under
+  the stop price (a 30¢ longshot with a 40¢ stop was sold on the next pass).
+  Picking "Contrarian fade" sets the price stop to 0.
+- Perps: Kalshi writes "no seller" as a price of 922 trillion dollars. It was
+  shown, and the reward farmer could have quoted from it. It is now "no
+  price".
+
+### AI agents
+- **The AI Agents page is rebuilt** for someone who has never heard of MCP:
+  one card with the next step, then paste one message.
+- **One-click connect for 21 apps** (was 9), and a guide for any other AI
+  (`llms.txt`, "Copy the guide").
+- **Kip Agent is the recommended AI app** and the first on the list: Krypt's
+  own app for running AI agents (krypt.cc/kip). If it is not on the computer
+  the screen says where to get it. It reads the same settings as Claude Code,
+  so connecting one connects the other. In Kip Agent 1.0.1 that covers your
+  threads; for Kip himself and automations the card says how to bring
+  krypt-trader in (Settings, Connectors, Bring in).
+- **A stricter scoreboard.** "Ahead of the market" needs 100 settled events
+  and three standard errors, and still says it could be luck. The legs of one
+  event count once, and a forecast made while bid and ask were more than 10¢
+  apart is not compared with the market (and says so).
+- An agent's forecast is priced from the order book, not from Kalshi's market
+  page, and its paper positions are marked from the book too.
+- Forecasts and fair values keep tenths of a cent (0.1 to 99.9).
+- Market search takes words in any order and shows the busiest first.
+  "Closing soon" no longer misses the markets that close next.
+- AI replies are no longer cut off at 4,000 tokens, and a reply that was cut
+  off is an error, never a blank analysis. New models in Settings (Claude
+  Opus 5.6, Sonnet 5.6, Haiku 5.5, Fable 5.2; GPT-6 line). The analyst is told
+  to start from a base rate and to treat headlines as unconfirmed claims.
+- Agents that change settings are told what was adjusted or ignored, and a
+  wrong kind of value is refused instead of resetting your own setting.
+- Cross-venue: a point-spread market is no longer paired with a win market,
+  and a game listed as "A vs. B" is never priced against one team.
+
+### Strategies
+- **Strategies page**: write strategies as scripts, with ready examples to
+  start from. The built-in strategies are labelled starter examples: one idea
+  each, no proven edge.
+- A script test uses downloaded prices when your own recordings are short,
+  and says so.
+- A script error names its line. Take-profit or stop set to 0 means "none".
+- A test on downloaded history says when the script read trend values (RSI,
+  MACD, the model): they come from another price source than the running bot.
+- **A script test counts its tries.** Every different version of a script
+  tested on the same data is counted, yours and your AIs' together, and the
+  verdict allows for it: a profit that would not survive that many tries is
+  "could be luck". Simulated with no edge at all, one of 20 versions came out
+  "profitable" in 44% of runs before and 8% now.
+- **Held-back data.** A script test runs on the older two thirds of the
+  period. The newest third is held back for one check of a strategy you mean
+  to keep, on data it was not tuned on.
+- **Futures market data for strategies.** A script can now read what the
+  coin's own futures market is doing, for all seven coins: the funding longs
+  and shorts pay each other (Hyperliquid), and from Kraken Futures who is
+  buying (taker flow over 5 and 15 minutes), how busy it is, how far the
+  future stands from its index, the change in open interest, positions closed
+  by force, and the share of accounts that are long. From Kalshi's own
+  perpetuals, which trade on the very index these markets settle on: the
+  volume and the change in open interest. For BTC, how much movement Kalshi's
+  hourly price markets are pricing in (`ladderSigma1m`, in the unit of
+  `sigma1m`, so a script can compare what the market expects with what the
+  last minutes showed). Sixteen new values, all public and read without an
+  account. **Ten of them can be backtested**: Download history now also
+  fetches 45 days of them (about 4 minutes and 40 MB the first time), and
+  live and the test work each one out the same way from the same numbers. The
+  other six are held only by your own recordings and a test on downloaded
+  history says so. The 15m cards show funding, flow, forced closes and BTC's
+  expected move. One switch on the 15m page turns it all off. Be clear about
+  what this is: more to test an idea on. In our own check (30 days of BTC,
+  2,878 quarter-hours) none of the futures values called the next 15 minutes
+  on its own; the Kalshi ones are new and were not checked that way.
+- **The Brain** (new page, next to Strategies and Backtest). One saved
+  memory about making strategies, shared by you and every AI you connect.
+  Notes in four kinds: research, what does not work, what was learned, best
+  practices. You write them on the page; a connected AI reads them before it
+  writes a strategy (`get_brain`) and adds what its tests show
+  (`save_brain_note`), so the next chat, or the next AI, no longer starts
+  from nothing and tries the same ideas again. The page also has a **Tests**
+  list the app writes by itself: every strategy test, yours or an AI's, with
+  the version, the data it ran on and the verdict. An AI can change only the
+  notes it wrote and cannot delete or pin; you can do all of it. A note that
+  looks like it holds a key or a token is refused. A note is text: it changes
+  no rule, limit or setting. On for new and existing installs; one switch on
+  the page turns the AIs' access off. Everything stays on this computer.
+- **Live Kalshi data in Paper** (new switch, off until you turn it on). Paper
+  read Kalshi's public pages only, so it never had what a Live account has:
+  the index these markets settle on every second, the live order book and
+  every trade as it happens. With a Kalshi key saved, one click on the 15m
+  page, in Settings or on API Keys gives Paper the same live feed, so paper
+  fills, stops, recordings and the tests made from them are closer to the
+  real thing. Without a key the same card walks you through adding one (the
+  key is free and needs no money on Kalshi). What it does with the key is
+  one thing: it opens Kalshi's data connection. No order can be sent over
+  that connection, the app asks it for market data only (never your fills or
+  positions), and Paper still refuses to sign any request, so nothing in
+  Paper can place, change or cancel anything on your real account. No AI
+  agent can switch it on, and a shared profile never carries it.
+- **Kalshi's index values are recorded.** `indexAvg60Usd`, `indexAgeSec` and
+  `spotVsIndexBp` were empty in every test. The app's recordings now keep
+  them, so a test on your own recordings shows them exactly where live did
+  (about twice a market, for half a minute). A test on downloaded history
+  still has none, and says so.
+- **Day of the week** for scripts: `weekdayUtc` (0 = Monday to 6 = Sunday),
+  next to `hourUtc`, the same live and in every test.
+
+### App
+- **Five more languages** in Settings: German, Spanish, French, Portuguese
+  and Chinese.
+- A leaner look: glass on panels and buttons, plain tables and numbers, no
+  background glow, one Agent Hub scene.
+- Coin prices: HYPE and BNB are on the live Coinbase feed, an old trade is no
+  longer shown as the current price, and a dead price source was removed.
+- The Privacy page says what an AI analysis sends, and its list of hosts
+  matches what the app really contacts.
+- Discord and phone messages say PAPER or LIVE and use one number format.
+- Win rates no longer carry a plus sign, runs that never traded do not count
+  as losses, and the best and worst run are shown only when two runs traded.
+- **New to Kalshi?** A button that opens Kalshi's website now asks once
+  whether you have a Kalshi account. If not, it opens our sign-up link ($55
+  free after your first deposit). The API Keys page also gives the link to
+  copy to your phone, and the code to enter in Kalshi's app if you made your
+  account in the last 72 hours without the link.
+- **The AI agents video guide is remade for this version.** Every screen in
+  it is the app as it is now: Connect in one click, your named agents and
+  their rules, Paper, an order the rules refused with its reason, the
+  results table, the Go live checklist and the Agent Hub. Same voice, same
+  length (1:35).
+- **Three display faults fixed.** With cash on more than one Kalshi exchange,
+  "Engine online" was drawn underneath the balances in the top bar at the
+  default window size; it is now a dot with the words as its tooltip until
+  the window is wide enough. A switch with no label (each Multi-Run runner,
+  two rows in Settings) was drawn as an empty box on a line of its own; it
+  is just the switch again. The AI results table printed the engine's own
+  word for a verdict ("too-few") and read "186 of 30 settled events needed";
+  both are plain words now, in all languages.
+- **The top bar fits every window size in Live.** With cash on three
+  exchanges, "Move cash" broke onto two lines at the default window size and
+  the Pause button was pushed off a window at its smallest. The per-exchange
+  balances now give way first, one whole balance at a time; all of them are
+  in the Move cash panel.
+
+### From four blind test runs (a newcomer, a Kalshi user, a bot trader, an AI)
+- **A new install's main bot follows nothing until you pick what.** Whale and
+  momentum signals used to be on from the start, at 2 to 6% of the bankroll a
+  trade; both are starter examples with no proven edge. They are off on a new
+  install now. An upgrade keeps exactly what you had. The Backtest page tests
+  such settings with both on, and says so, so you can look before you switch
+  one on.
+- **Big-trade signals no longer count combo markets.** Most of them were a
+  market maker's side of a parlay at 95 to 100¢, which "won" nearly every
+  time and made the Dashboard read "Whale wins 100%". Prints at 99¢ and up
+  are left out too.
+- The Dashboard says what else is running when the main bot is paused, and
+  shows what 15-minute crypto and your strategies have open, won and lost.
+- **Stop all** is always in the top bar, and says that open positions and
+  resting orders stay. Start and Pause say what they did.
+- "Why is it not trading" reads in plain words ("edge after fees was -3.1,
+  your minimum is 5"), and an idle bot is no longer shown in red.
+- A backtest that lost money inside the data's error now says "Lost money in
+  this test, but too close to call". The page scrolls to a new result.
+- The 15-minute cards show the strike and the distance to it, not the app's
+  own first price. "Model calibration" says when it has no data yet.
+- In Paper the 15-minute page says Paper, not "Monitor only".
+- "Make one with AI" refuses a reply with no code in it, and says these
+  strategies trade the 15-minute crypto markets.
+- Checking the held-back data asks first: only the first look is a clean one.
+- Money rounds to the cent before it is shown (no more "-$0.00").
+- AI agents: `discover_markets` filters by time left, volume and category;
+  `list_scripts` shows what each script's orders did; `get_status` names the
+  switches that are off and where they are; a Polymarket market with a
+  different name ("New England" for "England") is no longer a match; a
+  script saved under an invented id is refused.
+- The sandbox's import error no longer suggests Trusted mode without saying
+  what it switches off.
+- **Search finds plain words.** "temperature", "nasdaq", "weather",
+  "basketball" and "inflation" found nothing or the wrong markets: the search
+  only knew ticker names. It now also looks under the subject Kalshi files a
+  series under, and when nothing matches it names the word that failed.
+- AI agents: a new tool, `get_crypto_markets`, gives the live 15-minute
+  markets with coin price, strike, model and futures values (an agent asked
+  to forecast one had only the market's page). The long "how to read this"
+  text comes with an agent's first backtest answer and a short form after
+  it. Switching on a script that no test of that exact version ever traded
+  says so. `get_price_history` says when it gave less than was asked for.
+- A warning that points to Settings opens Settings on the tab that holds the
+  switch.
+
 ## 6.5.0 — 2026-12-02
 
 Perps get a real page, every AI app connects in one click, and Stop all

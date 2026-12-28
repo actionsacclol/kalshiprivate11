@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 
-// First-person "walk it as a human" mode, shared by the Spaceship and the
-// Council. The scenes stay exactly as they are — same crew, same live data,
+// First-person "walk it as a human" mode for the Spaceship.
+// The scene stays exactly as it is — same crew, same live data,
 // same HUD — only the camera changes hands: WASD / arrows to walk, the mouse
 // to look (pointer lock, so a long recording never hits the window edge),
 // Shift to run. It is a camera, nothing more: the hub's read-only contract

@@ -64,6 +64,18 @@ def test_ticker_parsed_to_micro_units(client):
     assert client.drain_ticks() == []
 
 
+def test_a_side_nobody_quotes_is_none_on_the_feed_too(client):
+    """The farmer joins the feed's best ask and buys a short back at it."""
+    import perps_farmer as pf
+    client._handle(_ticker_frame(bid="0.0000", ask="922337203685477.5807"))
+    r = client.drain_ticks()[0]
+    assert r["bid_usd_micro"] is None and r["ask_usd_micro"] is None
+    client._handle(_ticker_frame(ask="922337203685477.5807"))
+    r = client.drain_ticks()[0]
+    assert r["bid_usd_micro"] == 6_349_500 and r["ask_usd_micro"] is None
+    assert pf.desired_quotes(r, 0, {}) == {}                    # stands down, never "joins" it
+
+
 def test_ticker_optional_fields_none(client):
     client._handle(_ticker_frame(
         reference_price=None, settlement_mark_price=None,

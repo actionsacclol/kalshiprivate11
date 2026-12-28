@@ -38,7 +38,7 @@ export function useApp(): AppStateApi {
 }
 
 // Logs stream frequently; keeping them in their own context means a new log line
-// only re-renders log consumers (the Logs page), not the whole app via useApp().
+// only re-renders log consumers (the log list on Privacy & logs), not the whole app via useApp().
 const LogsCtx = createContext<LogEntry[]>([]);
 
 export function useLogs(): LogEntry[] {

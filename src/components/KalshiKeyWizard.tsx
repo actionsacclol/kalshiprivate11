@@ -175,11 +175,11 @@ export function KalshiKeyWizard({
             >
               <ExternalLink className="h-4 w-4" /> Open Kalshi&apos;s API key page
             </GlassButton>
-            <p className="mt-1.5 text-[11px] text-krypt-dim">Opens kalshi.com in your browser.</p>
+            <p className="mt-1.5 text-xs text-krypt-dim">Opens kalshi.com in your browser.</p>
           </div>
           <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-krypt-muted">
             <span>No Kalshi account yet?</span>
-            <button type="button" className="text-krypt-purple hover:underline"
+            <button type="button" className="text-krypt-accent hover:underline"
               onClick={() => void openKalshiReferral()}>
               <Gift className="mr-1 inline h-3 w-3" />Sign up for Kalshi ($55 bonus after your first deposit)
               <ExternalLink className="ml-0.5 inline h-3 w-3" />
@@ -253,7 +253,7 @@ export function KalshiKeyWizard({
             onDragOver={(e) => { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; }}
             onDrop={onDrop}
             className={cls(
-              'flex flex-col items-center gap-2 rounded-xl border border-dashed px-4 py-5 text-center',
+              'flex flex-col items-center gap-2 rounded-lg border border-dashed px-4 py-5 text-center',
               pem && !pemCheck.issue ? 'border-krypt-win/50 bg-krypt-win/5' : 'border-krypt-borderHi bg-krypt-surface2',
             )}
           >
@@ -291,7 +291,7 @@ export function KalshiKeyWizard({
           </label>
           <textarea
             data-testid="pem-input"
-            className="krypt-input min-h-[96px] font-mono text-[11px]"
+            className="krypt-input min-h-[96px] font-mono text-xs"
             placeholder="Paste the whole key, including its first and last lines"
             value={pem}
             onChange={(e) => { setPem(e.target.value); setFileName(null); }}
@@ -337,15 +337,15 @@ export function KalshiKeyWizard({
           } />
 
           {(phase === 'saving' || phase === 'testing') && (
-            <div className="flex items-center gap-3 rounded-xl border border-krypt-border bg-krypt-surface2 p-4 text-sm text-white">
-              <Loader2 className="h-5 w-5 animate-spin text-krypt-purple" />
+            <div className="flex items-center gap-3 rounded-lg border border-krypt-border bg-krypt-surface2 p-4 text-sm text-white">
+              <Loader2 className="h-5 w-5 animate-spin text-krypt-accent" />
               {phase === 'saving' ? 'Saving your key (encrypted, on this computer)…' : 'Checking with Kalshi…'}
             </div>
           )}
 
           {phase === 'ok' && (
             <div className="space-y-3" data-testid="wizard-success">
-              <div className="flex items-center gap-3 rounded-xl border border-krypt-win/40 bg-krypt-win/10 p-4">
+              <div className="flex items-center gap-3 rounded-lg border border-krypt-win/40 bg-krypt-win/10 p-4">
                 <div className="grid h-10 w-10 shrink-0 place-items-center rounded-lg bg-krypt-win/20 text-krypt-win">
                   <Wallet className="h-5 w-5" />
                 </div>

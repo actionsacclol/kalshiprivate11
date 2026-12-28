@@ -45,6 +45,7 @@ from typing import Any, Optional
 import backtest as _bt
 import kalshi_api
 import kalshi_auth
+import kalshi_fees
 import kalshi_ws
 
 logger = logging.getLogger("terminal")
@@ -211,6 +212,41 @@ def _minutes_until(v: Any) -> Optional[float]:
     return round((dt - datetime.now(timezone.utc)).total_seconds() / 60.0, 1)
 
 
+def _ends_at(m: dict) -> Optional[datetime]:
+    """When this market is expected to be over.
+
+    Its close time, except where Kalshi may close it early and expects to do
+    so before then: a game. KXNBAGAME-26DEC25PHILAL closed on paper on
+    2026-12-27 22:00Z and was expected to end 2026-12-26 01:00Z, three hours
+    after tip-off; read on 2026-12-25, every open NBA, NFL, NHL, EPL and
+    college football game market was like that (394 of 394), by 45 hours. The
+    app read the close alone: a game played tonight said "closes in 2d", the
+    Closing soon column could not show it and an agent told to trade markets
+    ending within a day refused it. The expected time is used ONLY when it is
+    the earlier one: a temperature or 15-minute market stops trading at its
+    close and is expected to settle after it. A market more than
+    LATE_END_MAX_MIN past its expected end and still open is not about to
+    end, it was postponed: that one goes by its close again."""
+    close = _parse_iso(m.get("close_time"))
+    expected = _parse_iso(m.get("expected_expiration_time"))
+    if m.get("can_close_early") is True and close and expected and expected < close:
+        late_min = (datetime.now(timezone.utc) - expected).total_seconds() / 60.0
+        if late_min <= LATE_END_MAX_MIN:
+            return expected
+    return close
+
+
+LATE_END_MAX_MIN = 12 * 60.0
+
+
+def mins_to_end(r: dict) -> Optional[float]:
+    """Minutes until a row is expected to be over, for ranking and for "ends
+    within N hours": its `minutesToEnd`, or `minutesToClose` on a row that
+    has none (a row some other code built)."""
+    end = r.get("minutesToEnd")
+    return r.get("minutesToClose") if end is None else end
+
+
 # ── Cost discipline ─────────────────────────────────────────────────────────
 
 class _HostGate:
@@ -333,6 +369,26 @@ def subscribed_tickers() -> set[str]:
 
 # ── Market rows ─────────────────────────────────────────────────────────────
 
+# Event titles this process has already read, by event ticker. A market
+# record does not carry its event's title, and for a game the title is the
+# only place both teams are named: KXNFLGAME-26DEC25GBCHI-CHI is "Chicago
+# wins", its event "Green Bay vs Chicago". Search could not find that market
+# under "Green Bay", and the cross-venue matcher, given one word to go on,
+# paired it with a Chicago temperature market (2026-12-25). A row built from a
+# bare market record (the cross-venue handler does that) picks the title up
+# here when the sweep, a search or the market's own page has already read it.
+# Public, static text; forgotten on restart.
+_EVENT_TITLES: dict[str, str] = {}
+
+
+def _note_event_title(event_ticker: Any, title: Any) -> None:
+    ev, t = _text(event_ticker), _text(title)
+    if ev and t:
+        if len(_EVENT_TITLES) >= 30000:
+            _EVENT_TITLES.clear()
+        _EVENT_TITLES[ev] = t
+
+
 def _spread_mid(bid: Optional[float], ask: Optional[float]) -> tuple[Optional[float], Optional[float]]:
     """A one-sided book has no spread — it has an UNKNOWN one. Both or
     neither."""
@@ -404,6 +460,15 @@ def market_row(m: dict, source: str = "kalshi-rest",
         settle_c = settle_d * 100.0 if settle_d is not None else None
 
     ticker = _text(m.get("ticker")) or ""
+    ends_at, close_dt = _ends_at(m), _parse_iso(m.get("close_time"))
+    early = bool(ends_at and close_dt and ends_at < close_dt)
+    mins_close = _minutes_until(m.get("close_time"))
+    mins_end = mins_close
+    if early and mins_close is not None and mins_close > 0:
+        mins_end = max(0.0, round((ends_at - datetime.now(timezone.utc)).total_seconds() / 60.0, 1))
+    event_ticker = _text(m.get("event_ticker")) or _text(ctx.get("eventTicker"))
+    if ctx.get("eventTitle"):
+        _note_event_title(event_ticker, ctx.get("eventTitle"))
     sources: dict[str, str] = {}
     for field, val in (
         ("yesBid", yes_bid), ("yesAsk", yes_ask), ("lastPrice", last),
@@ -415,7 +480,10 @@ def market_row(m: dict, source: str = "kalshi-rest",
 
     return {
         "ticker": ticker,
-        "eventTicker": _text(m.get("event_ticker")) or _text(ctx.get("eventTicker")),
+        "eventTicker": event_ticker,
+        # The event's own title, or None when nobody has read that event yet.
+        "eventTitle": (_text(ctx.get("eventTitle"))
+                       or _EVENT_TITLES.get(event_ticker or "")),
         "seriesTicker": (
             _text(m.get("series_ticker")) or _text(ctx.get("seriesTicker"))
             or (ticker.split("-")[0] if ticker else None)
@@ -428,6 +496,15 @@ def market_row(m: dict, source: str = "kalshi-rest",
         "openTime": _iso(m.get("open_time")),
         "closeTime": _iso(m.get("close_time")),
         "expirationTime": _iso(m.get("expiration_time")) or _iso(m.get("latest_expiration_time")),
+        # When it is expected to be over (see _ends_at): the close, or for a
+        # game the expected end, days before it. Trading stays open until the
+        # close, so order checks keep minutesToClose.
+        # minutesToEnd is minutesToClose except for such a game, and there 0
+        # once the expected end has passed while it is still open: over at
+        # any moment.
+        "endsAt": ends_at.isoformat().replace("+00:00", "Z") if ends_at else None,
+        "minutesToEnd": mins_end,
+        "endsBeforeClose": early,
         "yesBid": yes_bid,
         "yesAsk": yes_ask,
         "noBid": no_bid,
@@ -448,7 +525,7 @@ def market_row(m: dict, source: str = "kalshi-rest",
         # runs several, collateral is per-shard, and orders must be routed.
         "exchangeIndex": _count(m.get("exchange_index")),
         "canCloseEarly": m.get("can_close_early") if isinstance(m.get("can_close_early"), bool) else None,
-        "minutesToClose": _minutes_until(m.get("close_time")),
+        "minutesToClose": mins_close,
         "sources": sources,
         "observedAt": _now_iso(),
     }
@@ -599,6 +676,7 @@ async def _sweep(refresh: bool = False) -> dict:
                 "category": _text(ev.get("category")),
                 "seriesTicker": _text(ev.get("series_ticker")),
                 "eventTicker": _text(ev.get("event_ticker")),
+                "eventTitle": _text(ev.get("title")),
             }
             events.append(ev)
             for m in (ev.get("markets") or []):
@@ -650,6 +728,9 @@ def apply_filters(rows: list[dict], f: Optional[dict]) -> tuple[list[dict], int,
     max_price = _num(f.get("maxPriceCents"))
     min_volume = _count(f.get("minVolume"))
     max_hours = _num(f.get("maxHoursToClose"))
+    # Agents only: "not in the next N minutes". A market 4 minutes from its end
+    # is nothing an AI can read the rules of, forecast and still trade.
+    min_minutes = _num(f.get("minMinutesToEnd"))
 
     kept: list[dict] = []
     skipped = 0
@@ -680,11 +761,20 @@ def apply_filters(rows: list[dict], f: Optional[dict]) -> tuple[list[dict], int,
                 continue
 
         if max_hours is not None:
-            mins = r.get("minutesToClose")
+            # By the expected end: "within 6h" has to find tonight's game.
+            mins = mins_to_end(r)
             if mins is None:
                 skipped += 1
                 continue
-            if mins > max_hours * 60 or mins <= 0:
+            if mins > max_hours * 60 or (r.get("minutesToClose") or 0) <= 0:
+                continue
+
+        if min_minutes is not None:
+            mins = mins_to_end(r)
+            if mins is None:
+                skipped += 1
+                continue
+            if mins < min_minutes:
                 continue
 
         kept.append(r)
@@ -792,11 +882,11 @@ def _rank(rows: list[dict], column: str,
                 continue          # a real zero: never traded, not unknown
             keyed.append((-float(v), r))
         elif column == "closing":
-            mins = r.get("minutesToClose")
+            mins = mins_to_end(r)
             if mins is None:
                 skipped += 1
                 continue
-            if mins <= 0:
+            if (r.get("minutesToClose") or 0) <= 0:
                 continue          # already closed
             # A market nobody can act on does not belong in a "closing soon —
             # act now" column. Tradeability is known here, so this is an
@@ -910,37 +1000,141 @@ async def _trending(limit: int) -> dict:
     }
 
 
+# Closing soon is read in steps outward from now, each step to its last page.
+# Kalshi sorts this list by close time LATEST first, a thousand to a page, and
+# the hourly crypto ladders alone put more than two thousand markets on one
+# close time. One page of "the next six hours" therefore ended 9 to 43 minutes
+# out and never reached the markets closing next (2026-12-25: 45 of the 94
+# tradeable ones, BTC and ETH hourlies and every 15-minute market). Stepping
+# from now keeps an overflow inside its own step: whatever a later step cannot
+# read, the steps before it are whole, and those hold the markets closing
+# first. It also stops at the first step that fills the column.
+CLOSING_STEPS_SEC = (15 * 60, 3600, 6 * 3600, 24 * 3600, 72 * 3600)
+# Pages read per step before giving up on it (and saying so). Three pages was
+# the most one step held on 2026-12-25.
+CLOSING_MAX_PAGES = 8
+
+
+def _span_text(sec: int) -> str:
+    return f"{sec // 60} minutes" if sec < 3600 else f"{sec // 3600}h"
+
+
+# How many of the tape's tickers are priced to find the games among them:
+# three batched requests.
+GAMES_MAX_TICKERS = 150
+
+
+async def _games_trading_now() -> list[dict]:
+    """Rows of the markets printing on Kalshi's tape right now that are
+    expected to end before their stated close: the games being played.
+
+    The only cheap way to find them. Kalshi's market query filters on the
+    stated close; listing every market that closes this week to read its
+    expected end was 40,000 markets and 91 MB without reaching today
+    (2026-12-25), the gap between the two times is 45 to 168 hours depending
+    on the sport, and the sweep of open events is cut long before it reaches a
+    game (0 NBA markets in it that day). The newest thousand trades were three
+    seconds of tape and named 165 markets, 127 of the 150 busiest of them
+    games ending within six hours. A game nobody is trading at this moment is
+    not found, and the column says so."""
+    trades = await _public_gate.run(kalshi_api.fetch_recent_trades, 1000)
+    if trades is None:
+        raise RuntimeError("Kalshi's public trade tape did not answer.")
+    counts: dict[str, int] = {}
+    for t in trades:
+        tk = _text(t.get("ticker"))
+        if tk and not tk.startswith("KXMVE"):
+            counts[tk] = counts.get(tk, 0) + 1
+    top = sorted(counts, key=lambda k: -counts[k])[:GAMES_MAX_TICKERS]
+    if not top:
+        return []
+    found = await _public_gate.run(kalshi_api.fetch_markets_by_tickers, top) or {}
+    rows = [market_row(found[t]) for t in top if t in found]
+    return [r for r in rows if r.get("endsBeforeClose")]
+
+
 async def _closing(limit: int) -> dict:
-    """Server-side window query. Kalshi honours max_close_ts/min_close_ts
-    (verified 2026-08-24) and the filtered result is free of parlay shards, so
-    this is a query rather than a rank over a sweep."""
+    """Server-side window query: Kalshi honours max_close_ts/min_close_ts with
+    status=open (re-read 2026-12-25). A query rather than a rank over the
+    sweep, because the sweep is cut and the markets closing next (15-minute
+    and hourly crypto) are not in it."""
     now = int(time.time())
-    horizon_h = 6
-    raw: list = []
+    horizon = CLOSING_STEPS_SEC[0]
+    # Games. Kalshi's query goes by the stated close, which for a game is days
+    # after it is played (_ends_at), and it has no filter on the expected end.
+    # They come from the trade tape instead (_games_trading_now). A tape that
+    # did not answer costs the games, not the column, and the note says so.
+    early: list[dict] = []
+    early_missing = False
+    try:
+        early = await _games_trading_now()
+    except Exception as e:
+        logger.info("ending soon: the games could not be read: %s", e)
+        early_missing = True
+    by_ticker: dict[str, dict] = {}
+    raw_n = 0
+    cut_step: Optional[int] = None
     ranked: list = []
     skipped = 0
     dropped: dict = {"untradeable": 0, "collapsed": 0}
-    # Widen on what SURVIVES, not on what Kalshi returned. The 6h window can
-    # hold 999 markets and still yield a nearly empty column, because ~80% of
-    # them are untraded rungs of two index ladders — measured 2026-08-25.
+    # Widen on what SURVIVES, not on what Kalshi returned. A window can hold
+    # a thousand markets and still yield a nearly empty column, because ~80%
+    # of them are untraded rungs of two index ladders — measured 2026-08-25.
     # Breaking on the raw count left the column short and looking broken.
-    for horizon_h in (6, 24, 72):
-        raw = await _public_gate.run(
-            kalshi_api.fetch_markets_closing_before, now + horizon_h * 3600, now, 1000,
-        )
-        if raw is None:
-            raise RuntimeError("Kalshi did not answer the closing-soon query.")
-        rows = [market_row(m) for m in raw
-                if not (_text(m.get("ticker")) or "").startswith("KXMVE")]
-        ranked, skipped, dropped = _rank(rows, "closing", limit)
+    since = 0
+    for horizon in CLOSING_STEPS_SEC:
+        cursor = ""
+        for _page in range(CLOSING_MAX_PAGES):
+            # One gate call per page, as the sweep does: a loop of requests
+            # inside one call would slip past the per-host spacing.
+            got = await _public_gate.run(
+                kalshi_api.fetch_markets_closing_page,
+                now + horizon, now + since, cursor,
+            )
+            if got is None:
+                raise RuntimeError("Kalshi did not answer the closing-soon query.")
+            chunk, cursor = got
+            raw_n += len(chunk)
+            for m in chunk:
+                tk = _text(m.get("ticker")) or ""
+                # Keyed by ticker: the steps share their edge second, and a
+                # market whose close time moves mid-walk can come twice.
+                if tk and not tk.startswith("KXMVE"):
+                    by_ticker[tk] = market_row(m)
+            if not chunk or not cursor:
+                break
+        else:
+            if cursor and cut_step is None:
+                cut_step = horizon
+        for r in early:
+            tk = r.get("ticker") or ""
+            end = mins_to_end(r)
+            if tk and tk not in by_ticker and end is not None and end * 60.0 <= horizon:
+                by_ticker[tk] = r
+        ranked, skipped, dropped = _rank(list(by_ticker.values()), "closing", limit)
+        since = horizon
+        # Everything closing before this step's end has been read, and the
+        # rank is soonest first, so a full column cannot change by reading on.
         if len(ranked) >= limit:
             break
 
     ranked = [_apply_live_quote(dict(r)) for r in ranked]
     note = (
-        f"Markets closing in the next {horizon_h}h that you could actually act "
-        f"on — a two-sided book, or one side with real trading behind it."
+        f"Markets ending in the next {_span_text(horizon)} that you could "
+        f"actually act on — a two-sided book, or one side with real trading "
+        f"behind it. A game is listed by when it is expected to finish "
+        f"(Kalshi keeps it open for days after that in case it runs late), "
+        f"and only the games trading at this moment are found."
     )
+    if early_missing:
+        note += (" Kalshi's trade tape did not answer, so games expected to "
+                 "finish soon are missing from it.")
+    if cut_step is not None:
+        note += (
+            f" Kalshi listed more markets closing within {_span_text(cut_step)} "
+            f"than this column reads ({CLOSING_MAX_PAGES:,} pages), so some "
+            f"are missing from it."
+        )
     if dropped["untradeable"]:
         note += (
             f" {dropped['untradeable']:,} excluded as unquoted, or quoted on "
@@ -956,7 +1150,8 @@ async def _closing(limit: int) -> dict:
     if skipped:
         note += f" {skipped} skipped for having no close time."
     return {
-        "column": "closing", "rows": ranked, "scanned": len(raw), "truncated": False,
+        "column": "closing", "rows": ranked, "scanned": raw_n,
+        "truncated": cut_step is not None,
         "note": note, "fetchedAt": _now_iso(), "ageSec": 0.0,
     }
 
@@ -1061,6 +1256,209 @@ async def discover(column: str, limit: int = 60, refresh: bool = False,
     }
 
 
+# Search reads more than the sweep, within a fixed handful of requests.
+#
+# The sweep is cut at SWEEP_MAX_PAGES, and what Kalshi lists past the cut is
+# exactly what people look for: on 2026-12-25 it held 6,674 markets and not one
+# 15-minute crypto market or NFL game (the game was 4th on the trade tape with
+# 747,562 contracts in 24h). Kalshi's own event list ends at 12,000 events and
+# has no KXBTC15M in it at all, so reading further would not have found them.
+# Two cheap reads do:
+#   * the events trading right now, taken from the public tape (one request
+#     for the tape, one for those events with their markets), and
+#   * the series a query names: "KXBTC15M", "fed", "nfl game" are tried as
+#     series tickers (one request each, at most SEARCH_SERIES_GUESSES; a
+#     series Kalshi does not have is an empty answer).
+# The words only ever become a `series_ticker` filter value on the hardcoded
+# host; no URL or host comes from a caller (invariant 3).
+SEARCH_SERIES_GUESSES = 3
+SEARCH_ACTIVE_EVENTS = 60
+
+
+def _search_words(q: str) -> list[str]:
+    out: list[str] = []
+    for w in (q or "").lower().split():
+        w = w.strip(",.;:!?\"'()[]")
+        if w and w not in out:
+            out.append(w)
+    return out[:12]
+
+
+def _series_guesses(words: list[str]) -> list[str]:
+    """Series tickers a query may be naming, best guess first."""
+    out: list[str] = []
+
+    def _add(s: str) -> None:
+        s = re.sub(r"[^A-Z0-9]", "", s.upper())
+        if not s.startswith("KX"):
+            s = "KX" + s
+        if 5 <= len(s) <= 26 and s not in out:
+            out.append(s)
+
+    if len(words) > 1:
+        _add("".join(words))            # "nfl game" -> KXNFLGAME
+    for w in words:
+        _add(w.split("-")[0])           # a market or event ticker names its series
+    return out[:SEARCH_SERIES_GUESSES]
+
+
+# Plain words. "temperature" found nothing (2026-12-26): the daily markets
+# people mean are in neither the sweep nor, most of the day, the top of the
+# tape, and the word guesses a series KXTEMPERATURE that does not exist. Kalshi
+# files every series under its own tags ("Daily temperature", "Nasdaq",
+# "Basketball"): a word that names a tag gets that tag's busiest series, the
+# ones whose titles hold the query's other words first. Two more requests at
+# most, both cached for a day. A tag is Kalshi's text; the query only picks one.
+SEARCH_TAGS_TTL = 86400.0
+SEARCH_TAGS_PER_QUERY = 2
+# Words people type for a tag Kalshi spells another way.
+_TAG_WORDS = {
+    "weather": ("daily temperature", "rain"), "temp": ("daily temperature",),
+    "temps": ("daily temperature",), "forecast": ("daily temperature",),
+    "stocks": ("s&p", "nasdaq"), "stock": ("s&p", "nasdaq"), "sp500": ("s&p",),
+    "spx": ("s&p",), "s&p500": ("s&p",), "nfl": ("football",), "nba": ("basketball",),
+    "mlb": ("baseball",), "nhl": ("hockey",), "ufc": ("mma",), "rates": ("fed",),
+    "fomc": ("fed",), "unemployment": ("payrolls & unemployment",), "jobs": ("jobs",),
+    "gas": ("fuel",), "oil": ("oil & gas",), "dogecoin": ("doge",), "ripple": ("xrp",),
+}
+
+
+def _stem(w: str) -> str:
+    return w[:-1] if len(w) > 4 and w.endswith("s") and not w.endswith("ss") else w
+
+
+def _tags_named(words: list[str], tags: dict[str, str]) -> list[tuple[str, str]]:
+    """(the query's word, Kalshi's tag) for the tags a query names: the whole
+    tag first, then tags that hold the word, shortest first."""
+    out: list[tuple[str, str]] = []
+    for w in words:
+        found: list[str] = [t for t in _TAG_WORDS.get(w, ()) if t in tags]
+        if not found and (w in tags or _stem(w) in tags):
+            # The tag itself ("inflation", "s&p"): not also "Inflation & Prices",
+            # whose busiest series are gas prices.
+            found = [w if w in tags else _stem(w)]
+        if not found:
+            s = _stem(w)
+            if len(s) < 3:
+                continue
+            found = sorted((t for t in tags
+                            if s in {_stem(p) for p in re.split(r"[^a-z0-9]+", t) if p}),
+                           key=lambda t: (t != w and _stem(t) != s, len(t)))
+        for t in found:
+            if all(t != o[1] for o in out):
+                out.append((w, t))
+    return out[:SEARCH_TAGS_PER_QUERY]
+
+
+async def _tags() -> dict[str, str]:
+    """Kalshi's tags, lower case -> as Kalshi writes them."""
+    hit = _cache.get("search:tags", SEARCH_TAGS_TTL)
+    if hit:
+        return hit[0]
+    got = await _public_gate.run(kalshi_api.fetch_search_tags)
+    if got is None:
+        raise RuntimeError("Kalshi's tag list did not answer.")
+    return _cache.put("search:tags", {
+        str(t).strip().lower(): str(t).strip()
+        for ts in got.values() if isinstance(ts, list) for t in ts if str(t).strip()})
+
+
+async def _tag_series(tag: str) -> list[dict]:
+    """One tag's series, busiest first: [{ticker, title, volume}]."""
+    key = f"search:tag:{tag}"
+    hit = _cache.get(key, SEARCH_TAGS_TTL)
+    if hit:
+        return hit[0]
+    got = await _public_gate.run(kalshi_api.fetch_series_tagged, tag)
+    if got is None:
+        raise RuntimeError("Kalshi's series list did not answer.")
+    out = [{"ticker": _text(s.get("ticker")), "title": _text(s.get("title")) or "",
+            "volume": _count(s.get("volume_fp")) or _count(s.get("volume")) or 0.0}
+           for s in got if isinstance(s, dict) and _text(s.get("ticker"))]
+    out.sort(key=lambda s: -s["volume"])
+    return _cache.put(key, out)
+
+
+def _series_of_tag(series: list[dict], other_words: list[str], n: int) -> list[str]:
+    """The `n` series of a tag to read: the ones whose own name holds the
+    query's other words ("temperature chicago"), then the busiest."""
+    def held(s: dict) -> int:
+        hay = f"{s['ticker']} {s['title']}".lower()
+        return sum(1 for w in other_words if w in hay or _stem(w) in hay)
+    ranked = sorted(series, key=lambda s: (-held(s), -s["volume"]))
+    return [s["ticker"] for s in ranked[:n]]
+
+
+def _open_rows_of(events: list) -> list[dict]:
+    """Market rows of `events` (each with nested markets) that still trade."""
+    rows: list[dict] = []
+    for ev in events or []:
+        if not isinstance(ev, dict):
+            continue
+        ctx = {
+            "category": _text(ev.get("category")),
+            "seriesTicker": _text(ev.get("series_ticker")),
+            "eventTicker": _text(ev.get("event_ticker")),
+            "eventTitle": _text(ev.get("title")),
+        }
+        for m in (ev.get("markets") or []):
+            r = market_row(m, ctx=ctx)
+            mins = r.get("minutesToClose")
+            if r.get("status") in (None, "active", "open") and (mins is None or mins > 0):
+                rows.append(r)
+    return rows
+
+
+async def _series_rows(series: str) -> list[dict]:
+    key = f"search:series:{series}"
+    hit = _cache.get(key, EVENT_TTL)
+    if hit:
+        return hit[0]
+    got = await _public_gate.run(
+        kalshi_api.fetch_events, "open", 200, "", True, series_ticker=series)
+    if got is None:
+        raise RuntimeError("Kalshi's events endpoint did not answer.")
+    return _cache.put(key, _open_rows_of(got[0]))
+
+
+async def _active_rows() -> list[dict]:
+    """The markets of the events trading right now, busiest events first."""
+    hit = _cache.get("search:active", TAPE_TTL * 4)
+    if hit:
+        return hit[0]
+    trades = await _public_gate.run(kalshi_api.fetch_recent_trades, 1000)
+    if trades is None:
+        raise RuntimeError("Kalshi's public trade tape did not answer.")
+    notional: dict[str, float] = {}
+    for t in trades:
+        tk = _text(t.get("ticker"))
+        if not tk or tk.startswith("KXMVE") or "-" not in tk:
+            continue
+        n = _count(t.get("count")) or _count(t.get("count_fp"))
+        px = price_cents(t.get("yes_price")) or _dollar_price(t.get("yes_price_dollars"))
+        # A market ticker is its event's ticker plus one last part. Where that
+        # is not so, Kalshi simply has no event by the name and returns none.
+        ev = tk.rsplit("-", 1)[0]
+        notional[ev] = notional.get(ev, 0.0) + (n or 0) * (px or 0.0) / 100.0
+    top = sorted(notional, key=lambda k: -notional[k])[:SEARCH_ACTIVE_EVENTS]
+    rows: list[dict] = []
+    if top:
+        got = await _public_gate.run(
+            kalshi_api.fetch_events, "open", 200, "", True, event_tickers=top)
+        if got is None:
+            raise RuntimeError("Kalshi's events endpoint did not answer.")
+        rows = _open_rows_of(got[0])
+    return _cache.put("search:active", rows)
+
+
+def _search_rank_key(r: dict) -> tuple:
+    """Busiest first, then soonest to end. An unknown ranks after a known
+    one; it is not a zero."""
+    v = r.get("volume24h")
+    mins = mins_to_end(r)
+    return (v is None, -(v or 0), mins is None, mins or 0.0)
+
+
 async def search(query: str, limit: int = 60) -> dict:
     q = (query or "").strip()
     limit = max(1, min(int(limit or 60), 250))
@@ -1072,6 +1470,7 @@ async def search(query: str, limit: int = 60) -> dict:
 
     rows: list[dict] = []
     seen: set[str] = set()
+    words = _search_words(q)
 
     # A ticker typed verbatim resolves even when it is outside the sweep —
     # settled markets, parlay shards, anything past the page cap. Search-any-
@@ -1086,32 +1485,117 @@ async def search(query: str, limit: int = 60) -> dict:
             rows.append(row)
             seen.add(row["ticker"])
 
+    # Everything searchable, by ticker. The sweep first, so a market it holds
+    # keeps the row every other column shows.
+    pool: dict[str, dict] = {}
     note = None
-    scanned: Optional[int] = None
+    cut = False
+    missed: list[str] = []
+    tagged: dict[str, str] = {}      # ticker -> the words that brought it in
+    tag_notes: list[str] = []
     try:
         sweep = await _sweep()
-        needle = q.lower()
         for r in sweep["markets"]:
-            if len(rows) >= limit:
-                break
-            if r["ticker"] in seen:
-                continue
-            hay = " ".join(filter(None, [
-                r["ticker"], r["title"], r.get("yesSubTitle") or "",
-                r.get("eventTicker") or "", r.get("category") or "",
-            ])).lower()
-            if needle in hay:
-                rows.append(_apply_live_quote(_copy_row(r)))
-                seen.add(r["ticker"])
-        scanned = len(sweep["markets"])
-        if sweep["truncated"]:
-            note = (
-                f"Searched {scanned:,} markets across the open events this "
-                f"sweep reached. A market outside it is still reachable by "
-                f"typing its exact ticker."
-            )
+            pool.setdefault(r["ticker"], r)
+        cut = bool(sweep["truncated"])
     except ProviderParked as e:
         note = str(e)
+
+    if note is None:
+        extras = [("the markets trading right now", _active_rows())]
+        # A ticker that resolved needs no guess at its series.
+        if not rows:
+            extras += [(f"the series {s}", _series_rows(s))
+                       for s in _series_guesses(words)]
+        for label, coro in extras:
+            # One at a time: each is a public request behind the host gate.
+            try:
+                for r in await coro:
+                    pool.setdefault(r["ticker"], r)
+            except Exception as e:
+                missed.append(label)
+                logger.info("terminal search: could not add %s: %s", label, e)
+        # The tags the words name (see _TAG_WORDS). A market found this way
+        # counts as holding the word that named its tag: an NBA game's own
+        # text never says "basketball".
+        if not rows:
+            try:
+                tags_now = await _tags()
+                for word, tag in _tags_named(words, tags_now):
+                    series = await _tag_series(tags_now[tag])
+                    others = [w for w in words if w != word]
+                    picked = _series_of_tag(series, others, SEARCH_SERIES_GUESSES)
+                    for s in picked:
+                        for r in await _series_rows(s):
+                            pool.setdefault(r["ticker"], r)
+                            tagged[r["ticker"]] = f"{tagged.get(r['ticker'], '')} {word} {tag}"
+                    if len(series) > len(picked):
+                        tag_notes.append(
+                            f"Kalshi files {len(series)} series under \"{tags_now[tag]}\"; these are from "
+                            f"{', '.join(picked)}. Add a word (a city, a team, a coin) to reach another.")
+            except Exception as e:
+                missed.append("the series Kalshi files under that word")
+                logger.info("terminal search: tags not added: %s", e)
+
+    # Every word must be there, in any order, anywhere in the market's own
+    # text or its event's. The old test was the whole query as ONE substring:
+    # "Fed rate" could not match "Fed funds rate", nor "Chicago Green Bay" a
+    # game whose event is titled "Green Bay vs Chicago".
+    hits: list[dict] = []
+    for r in pool.values():
+        if r["ticker"] in seen:
+            continue
+        hay = " ".join(filter(None, [
+            r["ticker"], r["title"], r.get("yesSubTitle") or "",
+            r.get("eventTicker") or "", r.get("eventTitle") or "",
+            r.get("category") or "", tagged.get(r["ticker"], ""),
+        ])).lower()
+        # No word at all ("???") is not "every word is there": it matched
+        # every open market.
+        if words and all(w in hay or _stem(w) in hay for w in words):
+            hits.append(r)
+    # Ranked, not in list order: the first matches used to be whatever the
+    # sweep happened to reach first, which for "Chicago" was untraded
+    # city-championship futures ahead of that night's game.
+    hits.sort(key=_search_rank_key)
+    for r in hits[:max(0, limit - len(rows))]:
+        rows.append(_apply_live_quote(_copy_row(r)))
+        seen.add(r["ticker"])
+
+    scanned: Optional[int] = len(pool) if pool else None
+    if note is None:
+        parts: list[str] = []
+        if cut:
+            parts.append(
+                f"Searched {len(pool):,} open markets: Kalshi's event list as "
+                f"far as this sweep reads it, the markets trading right now, "
+                f"and any series the query names. A market outside that is "
+                f"still reachable by typing its exact ticker."
+            )
+        if missed:
+            parts.append(
+                f"Could not add {' or '.join(missed)} just now, so a market "
+                f"found only there is missing. Search again in a moment."
+            )
+        if len(hits) > limit:
+            parts.append(
+                f"{len(hits):,} markets matched; these are the {limit} "
+                f"busiest over 24 hours. Add a word to narrow it."
+            )
+        if hits:
+            parts += tag_notes
+        elif not rows and words:
+            # Which word found nothing, so the next try is not a guess.
+            hays = [" ".join(filter(None, [r["ticker"], r["title"], r.get("eventTitle") or "",
+                                           r.get("category") or ""])).lower() for r in pool.values()]
+            gone = [w for w in words if not any(w in h or _stem(w) in h for h in hays)]
+            parts.append(
+                (f"No open market holds the word{'s' if len(gone) > 1 else ''} "
+                 f"{', '.join(repr(w) for w in gone)}. " if gone else
+                 "No open market holds all of those words together. ")
+                + "Kalshi's titles use its own short wording: try one plain word "
+                  "(temperature, nasdaq, bitcoin, fed), a team or city, or a ticker.")
+        note = " ".join(parts) or None
 
     return {
         "column": "search", "rows": rows, "scanned": scanned, "truncated": False,
@@ -1145,6 +1629,12 @@ def _ladder(levels: list, limit: int = 12) -> tuple[list[dict], Optional[int]]:
     return out, cum
 
 
+def _rest_book_note(age_sec: float) -> str:
+    if age_sec < 1.0:
+        return "REST snapshot, read just now."
+    return f"REST snapshot, read {age_sec:.0f}s ago."
+
+
 async def book(ticker: str) -> dict:
     ticker = (ticker or "").strip().upper()
     note_interest(ticker)
@@ -1153,20 +1643,25 @@ async def book(ticker: str) -> dict:
     source = "kalshi-ws"
     stale = False
     note = None
+    age_sec: Optional[float] = None
     if raw is None or not (raw.get("yes") or raw.get("no")):
+        # A REST book says how old it is; it is not "stale". Every fresh REST
+        # read used to carry stale=True and a note about the websocket
+        # subscribing "a moment after you open the page". Paper never dials
+        # the websocket, so every book an agent or the analyst read there was
+        # marked STALE the second it was fetched, with advice that means
+        # nothing to a model, while the same book served from the cache a
+        # moment later said stale=False (2026-12-25). One rule for both now:
+        # the age in seconds, and stale only past the time a REST book is kept.
         hit = _cache.get(f"book:{ticker}", BOOK_TTL)
         if hit:
             val, age = hit
-            return {**val, "source": "kalshi-cache", "stale": age > BOOK_TTL / 2,
-                    "note": f"REST snapshot, {age:.0f}s old"}
+            return {**val, "source": "kalshi-cache", "stale": age > BOOK_TTL,
+                    "ageSec": round(age, 1), "note": _rest_book_note(age)}
         raw = await _public_gate.run(kalshi_api.get_orderbook, ticker)
         source = "kalshi-rest"
-        stale = True
-        note = (
-            "REST snapshot. The live websocket book is not available for this "
-            "market — it subscribes a moment after you open the page, and "
-            "re-snapshots after any sequence gap."
-        )
+        age_sec = 0.0
+        note = _rest_book_note(0.0)
     if raw is None:
         raise RuntimeError(f"Kalshi returned no order book for {ticker}")
 
@@ -1191,6 +1686,8 @@ async def book(ticker: str) -> dict:
         "source": source,
         "observedAt": _now_iso(),
         "stale": stale,
+        # Seconds since a REST book was read; None for the live websocket book.
+        "ageSec": age_sec,
         "note": note,
     }
     if source == "kalshi-rest":
@@ -1264,8 +1761,14 @@ async def candles(ticker: str, interval_min: int = 1, lookback_min: int = 240) -
     if interval_min not in (1, 60, 1440):
         interval_min = 1
     lookback_min = max(interval_min, min(int(lookback_min or 240), 60 * 24 * 90))
-    end_ts = int(time.time())
-    start_ts = end_ts - lookback_min * 60
+    now_ts = int(time.time())
+    # Ask one period past now. A candle is stamped with the END of its period,
+    # and Kalshi returns only candles whose stamp is inside the window, so
+    # asking up to "now" left out the period in progress: on a game day the
+    # daily view stopped at 05:00Z while 351,815 contracts had traded since
+    # (2026-12-25). That last candle is marked `partial`.
+    end_ts = now_ts + interval_min * 60
+    start_ts = now_ts - lookback_min * 60
     key = f"candles:{ticker}:{interval_min}:{lookback_min // max(1, interval_min)}"
     hit = _cache.get(key, CANDLE_TTL)
     if hit:
@@ -1286,6 +1789,9 @@ async def candles(ticker: str, interval_min: int = 1, lookback_min: int = 240) -
         )
 
     rows = normalize_candles(raw)
+    for c in rows:
+        if c["ts"] > now_ts:
+            c["partial"] = True       # its period has not ended yet
     # A period with no trade keeps its slot with null trade prices. Dropping it
     # would compress the time axis and hide the gap; forward-filling it would
     # invent a print that never happened, which in an illiquid market is how
@@ -1307,11 +1813,22 @@ async def candles(ticker: str, interval_min: int = 1, lookback_min: int = 240) -
             f"{empty} of {len(rows)} periods had no trades — those points are "
             f"gaps, not flat prices."
         )
+    if rows:
+        # Said in the note because the note is what reaches an agent as well
+        # as the chart: nothing told a reader that a candle's time is where
+        # its period ENDS, so each one read as a period later than it was.
+        when = "Each time is the END of its period."
+        if rows[-1].get("partial"):
+            when += " The last period is still in progress."
+        note = f"{note} {when}" if note else when
     out = {
         "ticker": ticker,
         "intervalMin": interval_min,
         "candles": rows,
         "emptyPeriods": empty,
+        # What a candle's `ts` marks. Kalshi's end_period_ts, checked against
+        # raw candles 2026-12-25.
+        "tsIs": "period-end",
         "startTs": start_ts,
         "endTs": end_ts,
         "source": "kalshi-rest",
@@ -1336,7 +1853,10 @@ def _tape_row(t: dict, source: str) -> dict:
     n = _count(t.get("count"))
     if n is None:
         n = _count(t.get("count_fp"))
-    side = _text(t.get("taker_side"))
+    # `taker_side` is deprecated; `taker_outcome_side` says the same. The REST
+    # readers and the websocket fill the old name in already; read here too,
+    # so a row from anywhere else still has its side.
+    side = _text(t.get("taker_side")) or _text(t.get("taker_outcome_side"))
     side = side.lower() if side in ("yes", "no", "YES", "NO") else None
 
     observed = None
@@ -1565,18 +2085,61 @@ def resolution_risk(
                              "Kalshi did not report an early-close flag."))
 
     # 5 — How long between trading close and settlement?
+    #
+    # From the time Kalshi EXPECTS to settle (expected_expiration_time, plus
+    # its settlement timer), not from latest_expiration_time, which is the
+    # last moment it allows itself. This read `expiration_time`, which the
+    # market record no longer carries, and fell through to the outer limit:
+    # every 15-minute crypto market was told "capital is locked for about 7
+    # days" and marked down for it, while KXBTC15M-26DEC250445 closed at
+    # 09:45:00Z and settled at 09:45:06Z (expected 09:50, limit a week out).
+    # The outer limit is still said, as what it is.
     close_dt = _parse_iso(m.get("close_time"))
-    exp_dt = _parse_iso(m.get("expiration_time")) or _parse_iso(m.get("latest_expiration_time"))
-    if close_dt and exp_dt:
-        hours = (exp_dt - close_dt).total_seconds() / 3600.0
-        if hours <= 1:
-            v, d = "pass", f"Settles within {hours * 60:.0f} minutes of close."
-        elif hours <= 48:
-            v, d = "warn", f"Capital is locked for about {hours:.0f}h after close."
+    expected_dt = (_parse_iso(m.get("expected_expiration_time"))
+                   or _parse_iso(m.get("expiration_time")))
+    latest_dt = _parse_iso(m.get("latest_expiration_time"))
+    timer_sec = _num(m.get("settlement_timer_seconds"))
+    timer_sec = timer_sec if timer_sec is not None and timer_sec > 0 else 0.0
+
+    def _after_close(sec: float) -> str:
+        if sec <= 3600:
+            n = max(1, round(sec / 60))
+            return f"{n} minute{'' if n == 1 else 's'}"
+        if sec <= 48 * 3600:
+            return f"{sec / 3600:.0f}h"
+        return f"{sec / 86400:.0f} days"
+
+    if close_dt and expected_dt:
+        # A market that closes when its outcome is known (a game) is expected
+        # to settle BEFORE its stated close: no wait after it but the timer.
+        wait = max(0.0, (expected_dt - close_dt).total_seconds()) + timer_sec
+        if wait <= 3600:
+            v, d = "pass", f"Expected to settle within {_after_close(wait)} of close."
+        elif wait <= 48 * 3600:
+            v, d = "warn", (
+                f"Expected to settle about {_after_close(wait)} after close; "
+                f"capital is locked until then.")
         else:
             v, d = "warn", (
-                f"Capital is locked for about {hours / 24:.0f} days after "
-                f"close — price that against what else you could do with it."
+                f"Expected to settle about {_after_close(wait)} after close — "
+                f"capital is locked until then, so price that against what "
+                f"else you could do with it."
+            )
+        limit = (latest_dt - close_dt).total_seconds() if latest_dt else None
+        if limit is not None and limit > wait + 3600:
+            d += (f" Kalshi's outer limit is {_after_close(limit)} after "
+                  f"close, if the result is late.")
+        checks.append(_check("settlement_delay", "Close → settlement", v, d))
+    elif close_dt and latest_dt:
+        # Only the outer limit is known. Say that it is a limit, not a forecast.
+        limit = max(0.0, (latest_dt - close_dt).total_seconds())
+        if limit <= 3600:
+            v, d = "pass", f"Settles within {_after_close(limit)} of close."
+        else:
+            v, d = "warn", (
+                f"Kalshi gives no expected settlement time for this market, "
+                f"only an outer limit of {_after_close(limit)} after close. "
+                f"Capital can be locked that long."
             )
         checks.append(_check("settlement_delay", "Close → settlement", v, d))
     else:
@@ -1772,7 +2335,12 @@ def _position_row(p: dict, mark: Optional[dict]) -> dict:
     qty = _num(p.get("position_fp"))
     if qty is None:
         qty = _num(p.get("position"))
-    contracts = int(abs(round(qty))) if qty is not None else 0
+    # Kalshi holds hundredths of a contract. `contracts` is the whole ones,
+    # rounded DOWN: it sizes every sell, and 10.6 read as 11 sold 0.4 of a
+    # contract that was not there, which Kalshi fills as a position on the
+    # other outcome. The cost and the value below are for all 10.6.
+    exact = round(abs(qty), 2) if qty is not None else 0.0
+    contracts = int(math.floor(exact + 1e-9))
     side = "yes" if (qty or 0) > 0 else "no"
 
     exposure = _num(p.get("market_exposure_dollars"))
@@ -1790,14 +2358,22 @@ def _position_row(p: dict, mark: Optional[dict]) -> dict:
         rc = _num(p.get("realized_pnl"))
         realized = rc / 100.0 if rc is not None else None
 
-    reconciled = exposure is not None and contracts > 0
+    reconciled = exposure is not None and exact > 0
     note = None
     if not reconciled:
         note = (
             "Kalshi's ledger reported no cost basis for this position — it is "
             "excluded from every total above rather than counted as break-even."
         )
-    avg = round(exposure * 100.0 / contracts, 2) if reconciled else None
+    avg = round(exposure * 100.0 / exact, 2) if reconciled else None
+    part = round(exact - contracts, 2)
+    part_note = None
+    if part > 0:
+        part_note = (
+            f"Kalshi holds {exact:g} contracts here. The app sends whole "
+            f"contracts, so {part:g} of one cannot be sold from here: it "
+            f"stays until the market settles and is paid out then."
+        )
 
     # Mark: the mid when both sides are quoted, else the last print. Never a
     # made-up number — an unquoted, never-traded market marks as unknown.
@@ -1809,7 +2385,7 @@ def _position_row(p: dict, mark: Optional[dict]) -> dict:
         if yes_mark is not None:
             mark_cents = yes_mark if side == "yes" else price_cents(100 - yes_mark)
 
-    mv = round(contracts * mark_cents / 100.0, 2) if mark_cents is not None else None
+    mv = round(exact * mark_cents / 100.0, 2) if mark_cents is not None else None
     unreal = round(mv - exposure, 2) if (mv is not None and reconciled) else None
 
     return {
@@ -1818,6 +2394,9 @@ def _position_row(p: dict, mark: Optional[dict]) -> dict:
         "eventTicker": (mark or {}).get("eventTicker"),
         "side": side,
         "contracts": contracts,
+        # What Kalshi holds, when it is not a whole number (else absent).
+        "contractsExact": exact if part > 0 else None,
+        "partNote": part_note,
         "avgCostCents": avg,
         "costBasisUsd": round(exposure, 2) if reconciled else None,
         "feesPaidUsd": round(fees, 2) if fees is not None else None,
@@ -1849,7 +2428,9 @@ async def portfolio(authed: bool) -> dict:
         }
 
     raw = await kalshi_api.get_positions(limit=200)
-    live = [p for p in raw if abs(_num(p.get("position_fp")) or _num(p.get("position")) or 0) >= 1]
+    # Under one contract is still a position: 0.46 of one was hidden, with
+    # its cost and its payout.
+    live = [p for p in raw if abs(_num(p.get("position_fp")) or _num(p.get("position")) or 0) >= 0.005]
     tickers = [_text(p.get("ticker")) for p in live]
     marks: dict[str, dict] = {}
     if tickers:
@@ -1960,17 +2541,31 @@ def _first_count(o: dict, *keys: str) -> Optional[int]:
 
 
 def _order_row(o: dict, title: Optional[str] = None) -> dict:
-    side = _text(o.get("side"))
-    side = side.lower() if side in ("yes", "no", "YES", "NO") else "yes"
-    action = _text(o.get("action")) or ""
-    action = action.lower() if action.lower() in ("buy", "sell") else "buy"
-    px = price_cents(o.get("yes_price") if side == "yes" else o.get("no_price"))
+    # Direction is worked out in one place, kalshi_api.order_direction: the
+    # new outcome_side/book_side first, the deprecated side/action after. This
+    # used to read only the deprecated pair and default a missing one to "buy
+    # yes": an order without them (a resting SELL of YES at 30c) listed as
+    # "buy yes", and the rules' over-sell guard, which counts resting sells,
+    # skipped it. What Kalshi did not say is now the word "unknown", never a
+    # guess, and the guard counts an unknown as a sell.
+    d = kalshi_api.order_direction(o)
+    action = d["action"] or "unknown"
+    # The contract bought or sold. Without an action only the outcome the
+    # order is long is known (a "no" at 70c is a buy of NO or a sale of YES at
+    # 30c: the same order on Kalshi's book), so that is what is shown; with
+    # nothing newer to read it against, the old `side` still names it.
+    old_side = (_text(o.get("side")) or "").lower()
+    side = (d["side"] or d["outcome"]
+            or (old_side if old_side in ("yes", "no") else "unknown"))
+    px = None
+    if side in ("yes", "no"):
+        px = price_cents(o.get("yes_price") if side == "yes" else o.get("no_price"))
+        if px is None:
+            dv = _num(o.get("yes_price_dollars") if side == "yes" else o.get("no_price_dollars"))
+            px = price_cents(dv * 100) if dv is not None else None
     if px is None:
-        d = _num(o.get("yes_price_dollars") if side == "yes" else o.get("no_price_dollars"))
-        px = price_cents(d * 100) if d is not None else None
-    if px is None:
-        d = _num(o.get("price"))
-        px = price_cents(d * 100 if d is not None and d <= 1.5 else d)
+        dv = _num(o.get("price"))
+        px = price_cents(dv * 100 if dv is not None and dv <= 1.5 else dv)
     coid = _text(o.get("client_order_id"))
     return {
         "orderId": _text(o.get("order_id")) or _text(o.get("id")) or "",
@@ -1979,6 +2574,9 @@ def _order_row(o: dict, title: Optional[str] = None) -> dict:
         "title": title,
         "side": side,
         "action": action,
+        # The outcome the order is long (yes | no), or None when the row said
+        # nothing about its direction at all.
+        "outcome": d["outcome"],
         "priceCents": px,
         # Fixed-point names FIRST, legacy as the fallback — the same shape
         # every other parser in this module reads. These two read only the
@@ -2014,13 +2612,19 @@ async def resting_orders(authed: bool, ticker: str = "") -> dict:
 
 # ── Act ─────────────────────────────────────────────────────────────────────
 
-def _fee_usd(price_c: float, contracts: int) -> float:
-    """Kalshi's trading fee for this order, in dollars — the exchange's own
-    formula (0.07·p·(1−p) per contract, rounded UP per order to the next cent),
-    reused from the backtester rather than re-derived, so the ticket and the
-    P&L maths can never drift apart."""
-    p = max(0.01, min(0.99, price_c / 100.0))
-    return round(_bt.kalshi_fee_per_contract(p, contracts=max(1, contracts)) * contracts, 2)
+def _fee_usd(price_c: float, contracts: int, ticker: Optional[str] = None, *,
+             resting: bool = False) -> float:
+    """Kalshi's trading fee for this order, in dollars: the series' own rate
+    where its record was read (kalshi_fees), else the general formula
+    (0.07·p·(1−p) per contract), rounded UP per order to the next cent.
+    `resting`: the order waited and was filled later, which costs nothing on
+    most series and a quarter of the fee on the big sports and Fed ones. One
+    function for the ticket, Paper fills and the agents' edge check, so they
+    cannot drift apart.
+
+    Whole cents on purpose: the agents' minimum-edge check reads this, and a
+    fee rounded to $0.00 would let through buys it is there to refuse."""
+    return kalshi_fees.fee_usd(price_c, contracts, ticker, maker=resting, tick=0.01)
 
 
 def mode_mismatch(req: dict, scope: str) -> Optional[str]:
@@ -2111,9 +2715,13 @@ def preview(
         )
 
     cost = fee = total = payout = max_profit = max_loss = breakeven = None
+    fee_resting = None
     if px is not None and count > 0:
         gross = round(count * px / 100.0, 2)
-        fee = _fee_usd(px, count)
+        # The fee if it trades at once: the dearer case, and the one the caps
+        # and the totals below are worked out with.
+        fee = _fee_usd(px, count, ticker)
+        fee_resting = _fee_usd(px, count, ticker, resting=True)
         if action == "buy":
             cost = gross
             total = round(gross + fee, 2)
@@ -2275,6 +2883,11 @@ def preview(
         "ticker": ticker, "side": side, "action": action,
         "count": count, "priceCents": px if px is not None else 0,
         "costUsd": cost, "feeUsd": fee, "totalUsd": total,
+        # What the same order pays if it WAITS and is filled later, and
+        # whether both come from this series' own record or from the general
+        # formula (then they are an estimate, and the ticket says so).
+        "feeRestingUsd": fee_resting,
+        "feeKnown": kalshi_fees.describe(ticker)["known"],
         "maxPayoutUsd": payout, "maxProfitUsd": max_profit, "maxLossUsd": max_loss,
         "breakevenProb": breakeven,
         "restingBestCents": resting_best,
@@ -2394,7 +3007,14 @@ async def submit(req: dict, *, cfg: dict, authed: bool,
                 "(%s) — the order may be live on Kalshi; booking it as "
                 "unconfirmed rather than rejected.", e, le,
             )
-        if not found and not lookup_ok:
+        # Kalshi's 409 `order_in_progress` / `order_already_exists` say an
+        # order with OUR client id is there or still on its way in: the answer
+        # to the retry of a send whose first reply was lost. The lookup above
+        # can still miss it (a new order takes 1 to 3 seconds to show), and
+        # "Kalshi rejected the order" would then be said about an order that
+        # may be working. Booked like the lookup that failed: unconfirmed.
+        maybe_placed = kalshi_api.rejection_code(e) in kalshi_api.MAYBE_PLACED_CODES
+        if not found and (not lookup_ok or maybe_placed):
             # Claim the ticker so the reconcile pass updates OUR row rather
             # than importing an anonymous 'external' one, and say plainly that
             # we do not know.
@@ -2411,6 +3031,12 @@ async def submit(req: dict, *, cfg: dict, authed: bool,
             return {
                 "ok": False,
                 "message": (
+                    f"Kalshi says an order with this id is already there or "
+                    f"still being processed, but it does not show in your "
+                    f"orders yet. It may be LIVE. Check your resting orders "
+                    f"before retrying — this is recorded as unconfirmed, not "
+                    f"as rejected."
+                ) if lookup_ok else (
                     f"The order was sent but Kalshi's reply was lost, and we "
                     f"could not confirm whether it exists ({e}). It may be "
                     f"LIVE. Check your resting orders before retrying — this "
@@ -2466,16 +3092,28 @@ async def submit(req: dict, *, cfg: dict, authed: bool,
             import trader as _trader   # deferred: trader imports us back
             total_n = 0
             total_c = 0.0
+            fee_sum, fee_said = 0.0, True
             for f in mine:
                 fp = _trader._parse_kalshi_fill(f, default_side=side)
                 if fp["count"] <= 0 or fp["price_cents"] is None:
                     continue
                 total_n += fp["count"]
                 total_c += fp["count"] * fp["price_cents"]
+                if fp.get("fee_usd") is None:
+                    fee_said = False
+                else:
+                    fee_sum += fp["fee_usd"]
             if total_n:
-                filled = total_n
+                # Whole contracts, never more than Kalshi holds for a buy and
+                # never fewer than it sold for a sale (trader.whole_held);
+                # the price is over the exact count.
+                filled = (_trader.whole_held(total_n) if action == "buy"
+                          else _trader.whole_sold(total_n))
                 avg = round(total_c / total_n, 2)
-                fees = _fee_usd(avg, total_n)
+                # Kalshi's own fee where every fill states one; the formula
+                # is only the fallback.
+                fees = (round(fee_sum, 4) if fee_said
+                        else _fee_usd(avg, total_n, ticker))
                 reconciled = True
             elif not mine:
                 filled = 0
@@ -2667,8 +3305,12 @@ def _manual_signal_id(ticker: str, side: str) -> int:
 
 async def _reconcile_fills(
     order_id: Optional[str], side: str, pin_env: Optional[str] = None,
-) -> tuple[Optional[int], Optional[float]]:
+) -> tuple[Optional[float], Optional[float]]:
     """(contracts, average price in cents) for one order, from Kalshi's fills.
+
+    The count is Kalshi's own and can have hundredths (an int when whole). A
+    caller that books whole contracts rounds it its own way: down for what a
+    buy holds, up for what a sale sold (trader.whole_held / whole_sold).
 
     (None, None) when the ledger could not be read — which every caller must
     treat as "unknown", never as zero. This is the only source of truth for
@@ -2692,7 +3334,7 @@ async def _reconcile_fills(
             total_n += fp["count"]
             total_c += fp["count"] * fp["price_cents"]
         if total_n:
-            return total_n, round(total_c / total_n, 2)
+            return _trader.exact_contracts(total_n), round(total_c / total_n, 2)
         return (0, None) if not mine else (None, None)
     except Exception as e:
         logger.info("terminal: fill reconciliation failed for %s: %s", order_id, e)
@@ -2912,8 +3554,14 @@ async def record_manual_sell(
 
         # What the sale actually got, from the venue's ledger.
         sold, avg_exit_cents = await _reconcile_fills(order_id, side, pin_env=env)
+        sold_exact = sold
         if sold is None:
             sold = _count(filled)
+        else:
+            # A SALE is rounded up: believing fewer were sold leaves more on
+            # the row than Kalshi holds. The cash below is for the exact count.
+            import trader as _trader
+            sold = _trader.whole_sold(sold)
 
         with db.get_db() as conn:
             db.log_event(
@@ -2944,8 +3592,9 @@ async def record_manual_sell(
                 )
                 return
 
-            proceeds = round(sold * avg_exit_cents / 100.0, 4)
-            exit_fee = _fee_usd(avg_exit_cents, sold)
+            got = sold_exact if sold_exact is not None else sold
+            proceeds = round(got * avg_exit_cents / 100.0, 4)
+            exit_fee = _fee_usd(avg_exit_cents, got, ticker)
 
             if sold >= held:
                 # Full exit: book it now, so the engine's resolution passes
@@ -3344,6 +3993,31 @@ def _rule_fires(direction: str, price: float, threshold: float) -> bool:
     return price <= threshold if direction == "below" else price >= threshold
 
 
+async def _tell_not_sold(on_event, row, env: str, reason: str) -> None:
+    """Send the rule event for an exit that triggered and sold nothing.
+
+    `reason` is a fixed word for the cause (the row's own text can carry an
+    error that differs on every pass); `env` is the book the rule belongs to."""
+    if not on_event or row is None:
+        return
+    try:
+        out = _rule_row(dict(row))
+        why = (out["lastError"] or "").rstrip(". ")
+        await on_event("terminal:rule", {
+            "rule": out,
+            "reason": reason,
+            "env": env,
+            "message": (
+                f"{out['kind'].upper()} triggered on "
+                f"{out['title'] or out['ticker']}, NOT sold: {why}. Still armed."
+            ),
+        })
+    except Exception as e:
+        # The pass goes on to the next rule, which may be a stop that CAN sell.
+        logger.info("terminal: could not report rule %s as not sold: %s",
+                    row["id"] if row is not None else "?", e)
+
+
 async def evaluate_rules(cfg: dict, *, authed: bool, on_event=None) -> list[dict]:
     """One pass over the armed rules. Returns the ones that changed state.
 
@@ -3374,18 +4048,37 @@ async def evaluate_rules(cfg: dict, *, authed: bool, on_event=None) -> list[dict
     # any resting order, and blocking every exit on an unreadable list would
     # strand the protections entirely.
     resting_sold: dict[tuple, int] = {}
+    # The part of it that comes from orders Kalshi did not label buy or sell,
+    # kept apart only so the rule can say why it is waiting.
+    resting_unsure: dict[tuple, int] = {}
     try:
         _ro = await resting_orders(True)
         for o in _ro.get("orders") or []:
-            if o.get("action") != "sell":
+            act = o.get("action")
+            if act == "buy":
                 continue
             n = o.get("remaining")
             if n is None:
                 n = o.get("count")
             if not n:
                 continue
-            key = (o.get("ticker") or "", o.get("side") or "")
-            resting_sold[key] = resting_sold.get(key, 0) + int(n)
+            tk = o.get("ticker") or ""
+            if act == "sell":
+                keys = [(tk, o.get("side") or "")]
+            else:
+                # Not labelled buy or sell (see _order_row). Counted as a
+                # sell: skipped, as every order that was not literally "sell"
+                # used to be, it would let two exits sell the same contracts.
+                # An order long one outcome takes contracts off a position in
+                # the OTHER one when it fills; with no direction at all it may
+                # be a sell of either side.
+                out = o.get("outcome")
+                keys = ([(tk, "no" if out == "yes" else "yes")]
+                        if out in ("yes", "no") else [(tk, "yes"), (tk, "no")])
+                for key in keys:
+                    resting_unsure[key] = resting_unsure.get(key, 0) + int(n)
+            for key in keys:
+                resting_sold[key] = resting_sold.get(key, 0) + int(n)
     except Exception as e:
         logger.info("terminal: resting-order read failed before rules: %s", e)
 
@@ -3520,6 +4213,14 @@ async def evaluate_rules(cfg: dict, *, authed: bool, on_event=None) -> list[dict
             continue
 
         # An exit. Everything below runs the same rails as clicking sell.
+        #
+        # The next two branches trigger and sell NOTHING. They used to write
+        # the reason on the rule's row and tell nobody: a stop with no working
+        # key, or whose position could not be read, had failed as protection
+        # and the phone stayed silent. They now send the same event a refused
+        # exit sends, every pass while it lasts, with a `reason` that does not
+        # change from pass to pass; whoever delivers it (service._rule_event)
+        # tells it once per rule per reason.
         if not authed:
             with db.get_db() as conn:
                 db.update_terminal_rule(
@@ -3528,6 +4229,9 @@ async def evaluate_rules(cfg: dict, *, authed: bool, on_event=None) -> list[dict
                         "this environment, so nothing was sent."
                     ),
                 )
+                row = conn.execute(
+                    "SELECT * FROM terminal_rules WHERE id=?", (rid,)).fetchone()
+            await _tell_not_sold(on_event, row, env, "no_credentials")
             continue
 
         try:
@@ -3539,6 +4243,9 @@ async def evaluate_rules(cfg: dict, *, authed: bool, on_event=None) -> list[dict
                 db.update_terminal_rule(
                     conn, rid, status="armed",
                     last_error=f"could not read the position: {e}")
+                row = conn.execute(
+                    "SELECT * FROM terminal_rules WHERE id=?", (rid,)).fetchone()
+            await _tell_not_sold(on_event, row, env, "position_unreadable")
             continue
 
         if not pos or pos["contracts"] <= 0:
@@ -3564,14 +4271,22 @@ async def evaluate_rules(cfg: dict, *, authed: bool, on_event=None) -> list[dict
         already += resting_sold.get((ticker, side), 0)
         avail = int(pos["contracts"]) - already
         if avail <= 0:
+            unsure = resting_unsure.get((ticker, side), 0)
+            why = (
+                f"All {pos['contracts']} contract(s) on this market are "
+                f"already committed to another exit — either fired this "
+                f"pass or still resting on the book. Still armed — it "
+                f"will act on whatever is left."
+            )
+            if unsure:
+                why += (
+                    f" {unsure} of them are resting order(s) Kalshi did not "
+                    f"label as a buy or a sell, counted as sells so nothing is "
+                    f"sold twice. Cancel that order if this rule should act."
+                )
             with db.get_db() as conn:
                 db.update_terminal_rule(
-                    conn, rid, status="armed", last_error=(
-                        f"All {pos['contracts']} contract(s) on this market are "
-                        f"already committed to another exit — either fired this "
-                        f"pass or still resting on the book. Still armed — it "
-                        f"will act on whatever is left."
-                    ),
+                    conn, rid, status="armed", last_error=why,
                 )
             continue
         want = _count(r["contracts"]) or avail
@@ -3626,13 +4341,15 @@ async def evaluate_rules(cfg: dict, *, authed: bool, on_event=None) -> list[dict
             f"-> sell {want} @ {limit:g}c: {res.get('message')}"
         )
         if on_event:
-            await on_event("terminal:rule", {
-                "rule": out,
-                "message": (
-                    f"{kind.upper()} fired on {out['title'] or ticker}: "
-                    f"{res.get('message')}"
-                ),
-            })
+            name = out["title"] or ticker
+            if res.get("ok") or res.get("status") == "unconfirmed":
+                said = f"{kind.upper()} fired on {name}: {res.get('message')}"
+            else:
+                # Nothing was sent. "STOP fired on X" over a refusal read as a
+                # sale to anyone who stopped at the first three words.
+                why = str(res.get("message") or "no reason was given").rstrip(". ")
+                said = f"{kind.upper()} triggered on {name}, NOT sold: {why}. Still armed."
+            await on_event("terminal:rule", {"rule": out, "env": env, "message": said})
     return changed
 
 
@@ -3833,7 +4550,13 @@ HOSTS: list[dict] = [
         "host": "api.elections.kalshi.com",
         "purpose": "Kalshi's production API — market data, and your account "
                    "in Live mode. In Paper mode only the unauthenticated "
-                   "market reads are made.",
+                   "market reads are made (and the key test you click). With the 15-minute crypto markets "
+                   "in use this includes Kalshi's public series of the index "
+                   "those markets settle on: about 160 KB per coin each "
+                   "quarter-hour, at most 150 MB a day (the switch \"Kalshi's "
+                   "settlement index\" on the 15m crypto page turns it off), "
+                   "and with Futures market data on the list of Kalshi's "
+                   "hourly BTC price markets, 17 KB every 5 minutes.",
         "when": "constantly while the Terminal or the bot is open",
         "sends": "your API key signature on account calls (Live mode only, "
                  "plus the key test you click); market reads are "
@@ -3847,8 +4570,11 @@ HOSTS: list[dict] = [
                    "and fills. This is the feed the Terminal's own "
                    "microstructure view is built from.",
         "when": "one persistent connection while the backend runs in Live "
-                "mode (never in Paper: its handshake is signed)",
-        "sends": "your API key signature on the handshake",
+                "mode. In Paper only if you switch on \"Live Kalshi data in "
+                "Paper\": then for market data alone (quotes, order book, "
+                "trades, the settlement index), never your fills or positions",
+        "sends": "your API key signature on the handshake. Nothing else is "
+                 "signed in Paper, and no order can be sent over this connection",
         "required": True,
         "optional_off": "KRYPT_KALSHI_WS=0",
     },
@@ -3872,35 +4598,68 @@ HOSTS: list[dict] = [
     },
     {
         "host": "api.coinbase.com",
-        "purpose": "Coinbase REST, used as the spot fallback when the socket "
-                   "is down.",
-        "when": "occasionally, while the 15m crypto engine is running",
+        "purpose": "Coinbase's public price of each 15m coin (its last trade), "
+                   "read next to the live feed and used for any coin the feed "
+                   "has no current price for.",
+        "when": "seven requests, one per coin, about every 10 seconds while "
+                "anything reads the 15m markets: the 15m bot, the 15m page, a "
+                "running script, or Collect 15m crypto data, which is on by "
+                "default",
         "sends": "nothing about you",
         "required": False,
-        "optional_off": "turn off the 15m crypto engine",
+        "optional_off": "switch off the 15m bot, your scripts and Collect 15m "
+                        "crypto data (Backtest page), and stay off the 15m page",
+    },
+    {
+        "host": "api.exchange.coinbase.com",
+        "purpose": "Coinbase's public price history — coin prices by the minute, "
+                   "for backtests on downloaded 15-minute markets.",
+        "when": "only while a price history download you started is running",
+        "sends": "nothing about you — a coin symbol and a time range",
+        "required": False,
+        "optional_off": "do not press Download on the Backtest page",
     },
     {
         "host": "api.hyperliquid.xyz",
-        "purpose": "Public candle history, used to backfill the 15m crypto "
-                   "research dataset.",
-        "when": "only when you run a backfill",
-        "sends": "nothing about you",
+        "purpose": "Hyperliquid's public one-minute candles of each 15m coin's "
+                   "perpetual future: the MACD, RSI and other trend values on "
+                   "the 15m cards and in rules. Also the backfill tool for the "
+                   "15m research data. And, for Futures market data, its public "
+                   "list of every perpetual (funding, premium, open interest) "
+                   "and the funding each coin paid.",
+        "when": "one request per coin a minute while anything reads the 15m "
+                "markets (the 15m bot, the 15m page, a running script, or "
+                "Collect 15m crypto data) and Underlying MACD / RSI is on. "
+                "With Futures market data on, one more request a minute, a "
+                "few an hour for the funding paid, and about 20 when you "
+                "download price history. All are on by default. Also when "
+                "you run a backfill.",
+        "sends": "nothing about you: a coin symbol and a time range",
         "required": False,
-        "optional_off": "do not run backfills",
+        "optional_off": "15m crypto, Strategy: switch off Underlying MACD / RSI "
+                        "and Futures market data, and do not run backfills",
     },
     {
-        "host": "min-api.cryptocompare.com",
-        "purpose": "CF Benchmarks reference prices — the index Kalshi's crypto "
-                   "markets actually settle against.",
-        "when": "while the 15m crypto engine is running",
-        "sends": "nothing about you",
+        "host": "futures.kraken.com",
+        "purpose": "Kraken Futures' public charts of each 15m coin's perpetual "
+                   "future, in five-minute steps: taker buying and selling, "
+                   "open interest, forced closes, the share of accounts that "
+                   "are long, and its mark and index price. They are the "
+                   "futures values on the 15m cards and in your strategies, "
+                   "and their history for backtests.",
+        "when": "42 small requests every 5 minutes, only while the 15m prices "
+                "are in use (the 15m page is open, the 15m bot is on, a script "
+                "runs or an AI agent asks) and Futures market data is on, "
+                "which it is by default. About 300 more, once, when you "
+                "download price history.",
+        "sends": "nothing about you: a coin symbol and a time range",
         "required": False,
-        "optional_off": "turn off the 15m crypto engine",
+        "optional_off": "15m crypto, Strategy: switch off Futures market data",
     },
     {
         "host": "api.coingecko.com",
         "purpose": "Public reference prices.",
-        "when": "occasionally, as a spot fallback",
+        "when": "only when Coinbase's price read fails, as the fallback",
         "sends": "nothing about you",
         "required": False,
         "optional_off": "turn off the 15m crypto engine",
@@ -3966,14 +4725,32 @@ HOSTS: list[dict] = [
     },
     {
         "host": "external-api.kalshi.com",
-        "purpose": "Kalshi's perpetual-futures (margin) REST API — public perps "
-                   "market data, and your perps wallet, positions and orders.",
+        "purpose": "Kalshi's perpetual-futures (margin) REST API — your perps "
+                   "wallet, positions and orders.",
         "when": "while the Perpetuals page is open, and while the volume "
                 "farmer runs",
-        "sends": "your API key signature on wallet/position/order calls; "
-                 "market reads are unauthenticated",
+        "sends": "your API key signature on wallet/position/order calls",
         "required": False,
         "optional_off": "stay off the Perpetuals page and leave the farmer off",
+    },
+    # Kalshi moved every public perps GET to its read host (2026-12-24) and
+    # kalshi_perps_api.PUBLIC_BASE followed. A host the app calls and this
+    # list does not name is the one failure the list exists to prevent.
+    {
+        "host": "external-api-read.kalshi.com",
+        "purpose": "Kalshi's read host for perpetual futures — public perps "
+                   "market data (markets, order books, candles, trades, "
+                   "funding rates).",
+        "when": "while the Perpetuals page is open, and while the volume "
+                "farmer runs. With Futures market data on (it is by default), "
+                "also seven small requests every 5 minutes while the 15m "
+                "prices are in use, and about 90 once when you download "
+                "price history (33 MB): the volume and open interest of the "
+                "seven coins' perpetuals, for the 15m cards' strategies.",
+        "sends": "nothing about you — these reads are unauthenticated",
+        "required": False,
+        "optional_off": "stay off the Perpetuals page, leave the farmer off, "
+                        "and switch off Futures market data (15m crypto, Strategy)",
     },
     # —— AI providers. Only the ONE selected in Settings → AI analysis is
     # contacted, and only on a click (Analyse, Test connection) or by
@@ -4189,6 +4966,7 @@ async def market_detail(ticker: str, *, authed: bool) -> dict:
             "category": _text(raw_event.get("category")),
             "seriesTicker": _text(raw_event.get("series_ticker")),
             "eventTicker": _text(raw_event.get("event_ticker")),
+            "eventTitle": _text(raw_event.get("title")),
         }
         # Re-derive the main row with the event's context: category and series
         # are event properties, and a market record carries neither.

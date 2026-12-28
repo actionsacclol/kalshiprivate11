@@ -121,13 +121,22 @@ import crypto15m  # noqa: E402
 import trader  # noqa: E402
 import crypto15m_trader  # noqa: E402
 import crypto15m_record  # noqa: E402
+import heavy_jobs  # noqa: E402
+import latency  # noqa: E402
+import poll_clock  # noqa: E402
+import market_history  # noqa: E402
+import price_tape  # noqa: E402
+import public_prints  # noqa: E402
 import script_engine  # noqa: E402
 import script_sandbox  # noqa: E402
 import perps_ws  # noqa: E402
 import perps_farmer  # noqa: E402
 import kalshi_perps_api  # noqa: E402
 import webhook  # noqa: E402
+import cf_ws  # noqa: E402
 import kalshi_ws  # noqa: E402
+import kalshi_index  # noqa: E402
+import kalshi_fees  # noqa: E402
 import spot_ws  # noqa: E402
 import terminal  # noqa: E402
 import remote  # noqa: E402
@@ -188,6 +197,8 @@ class State:
     # A WS fill arrived → wake the 15m executor tick immediately (entry-fill
     # recognition arms the stop-loss/TP up to one poll interval sooner).
     ws_c15_pending: bool = False
+    # The bot's trade scan is running, so an order may be going out this moment.
+    trade_scan_running: bool = False
     # Kalshi API usage tier (basic|advanced|expert|…) + last upgrade attempt time.
     # Advanced (3x write throughput) is auto-requested once eligible.
     api_tier: str = ""
@@ -637,7 +648,10 @@ def _signal_row_to_js(r: dict, source: str, traded: bool) -> dict:
 
 _loop_task: asyncio.Task | None = None
 _c15_task: asyncio.Task | None = None
+_fast_exit_task: asyncio.Task | None = None
 _script_task: asyncio.Task | None = None
+_recorder_task: asyncio.Task | None = None
+_prints_task: asyncio.Task | None = None
 _loop_stop: asyncio.Event | None = None
 
 _bg_tasks: set[asyncio.Task] = set()
@@ -665,12 +679,16 @@ def _fire_and_forget(coro) -> None:
 _event_webhook_last: dict[int, str] = {}
 
 
-def _should_fire_event_webhook(pos_id: int, kind: str) -> bool:
+def _should_fire_event_webhook(pos_id: int, kind: str, filled: int = 0) -> bool:
     if not pos_id:
         return True
-    if _event_webhook_last.get(pos_id) == kind:
+    # A partial fill is keyed by how much has filled. Keyed by kind alone, an
+    # order that filled 5, then 10, then 15 posted the first partial and
+    # dropped the rest: the channel showed 5 of 20 until the order completed.
+    key = f"{kind}:{int(filled or 0)}" if kind == "partial" else kind
+    if _event_webhook_last.get(pos_id) == key:
         return False
-    _event_webhook_last[pos_id] = kind
+    _event_webhook_last[pos_id] = key
     # Cap the dedup memory so a 24/7 session can't grow it without bound; evict
     # the oldest entries (dict preserves insertion order).
     if len(_event_webhook_last) > 2000:
@@ -687,15 +705,33 @@ def _on_ws_fill(_msg: dict) -> None:
     STATE.ws_c15_pending = True
 
 
+# The markets _subscribe_ws last asked the lifecycle channel for: what we hold,
+# the live 15m windows, and what is open in the terminal.
+_lifecycle_watch: set[str] = set()
+
+
 def _on_ws_lifecycle(msg: dict) -> None:
-    """A market was determined/settled — wake the resolution check immediately."""
-    if (msg or {}).get("event_type") in ("determined", "settled"):
-        STATE.ws_resolve_pending = True
+    """A market we hold or watch was determined/settled — wake the resolution
+    check immediately.
+
+    Only OUR markets. Kalshi documents market_lifecycle_v2 as covering every
+    market on the exchange, with the market filter we send not supported, and
+    it settles one about every 17 seconds. Waking on any of them ran the full
+    resolution pass (several public reads plus one per open position, meant
+    for every 300 s) on nearly every main-loop pass, for nothing. A message
+    with no ticker cannot be ours to act on; the 300 s timer still covers it."""
+    m = msg or {}
+    if m.get("event_type") not in ("determined", "settled"):
+        return
+    if str(m.get("market_ticker") or "") not in _lifecycle_watch:
+        return
+    STATE.ws_resolve_pending = True
 
 
 def _on_ws_trade(trade: dict) -> None:
     """Per-trade WS hook (sync, must stay cheap): flag whale-sized prints so the
     scanner runs immediately instead of waiting out whale_scan_interval."""
+    price_tape.on_trade(trade)
     try:
         count = float(trade.get("count_fp") or 0)
         side = trade.get("taker_side") or ""
@@ -827,9 +863,7 @@ async def _scanner_and_trader_loop() -> None:
     last_forecast_resolve = 0.0
     last_autopilot_check = 0.0
     _consec_reconcile_fails = 0
-    last_crypto15m_record = 0.0
     last_perps_farm = 0.0
-    last_ws_subs = 0.0
     last_paper_sweep = 0.0
     last_cleanup = 0.0
     last_stats_push = asyncio.get_event_loop().time()
@@ -900,6 +934,8 @@ async def _scanner_and_trader_loop() -> None:
             whale_due = collect_main and (
                 now - last_whale >= float(cfg.get("whale_scan_interval", 120))
                 or (STATE.ws_whale_pending and now - last_whale >= 2)
+                or (scanner.full_tape_on(cfg)
+                    and now - last_whale >= scanner.FULL_TAPE_EVERY_SEC)
             )
             if whale_due:
                 STATE.ws_whale_pending = False
@@ -933,6 +969,7 @@ async def _scanner_and_trader_loop() -> None:
                 STATE.last_momentum_scan_at = datetime.now(timezone.utc).isoformat()
                 if cnt:
                     logger.info(f"momentum scan: {cnt} new")
+                    last_trade = 0.0     # as for whales: trade on the price just read
                 with db.get_db() as conn:
                     seen = db.already_traded_signal_ids(
                         conn, "momentum", kalshi_auth.get_env()
@@ -952,19 +989,27 @@ async def _scanner_and_trader_loop() -> None:
                 STATE.auth_ok
                 and now - last_trade >= float(cfg.get("trade_scan_interval", 20))
             ):
-                placed = await trader.scan_for_trades(cfg)
+                STATE.trade_scan_running = True
+                try:
+                    placed = await trader.scan_for_trades(cfg)
+                finally:
+                    STATE.trade_scan_running = False
                 last_trade = now
                 STATE.last_trade_scan_at = datetime.now(timezone.utc).isoformat()
                 for row in placed:
                     js = _position_row_to_js(row)
                     await emit_event("position:new", js)
+                    # The scan returns refused and unconfirmed rows too. They
+                    # were all posted as "Order Placed"; a refused order is
+                    # never polled again, so no correction ever followed.
+                    kind = webhook.placed_kind(row)
                     if (
                         cfg.get("enable_discord")
-                        and _should_fire_event_webhook(int(row.get("id") or 0), "placed")
+                        and _should_fire_event_webhook(int(row.get("id") or 0), kind)
                     ):
                         _fire_and_forget(webhook.send_event(
                             cfg.get("event_webhook_url", ""),
-                            "placed", row, kalshi_auth.get_env(),
+                            kind, row, kalshi_auth.get_env(),
                         ))
         except Exception as e:
             logger.error(f"trade scan error: {e}", exc_info=True)
@@ -986,7 +1031,8 @@ async def _scanner_and_trader_loop() -> None:
                         if (
                             kind in ("filled", "partial", "canceled", "gone", "error")
                             and _should_fire_event_webhook(
-                                int(row.get("id") or 0), kind
+                                int(row.get("id") or 0), kind,
+                                int(row.get("filled_contracts") or 0),
                             )
                         ):
                             _fire_and_forget(webhook.send_event(
@@ -1060,16 +1106,6 @@ async def _scanner_and_trader_loop() -> None:
         # so a slow market sync / scan / 5xx storm here can never stall a
         # stop-loss that needs its 4s cadence)
 
-        try:
-            if (
-                cfg.get("crypto15m_record_signals", True)
-                and now - last_crypto15m_record >= 25
-            ):
-                await crypto15m_record.record_tick(cfg)
-                last_crypto15m_record = now
-        except Exception as e:
-            logger.debug(f"crypto15m record error: {e}")
-
         # Perps volume farmer — the ONE remaining perps engine (the recorder +
         # strategy research program was removed 2026-07-16 after every mechanism
         # was killed and all re-check triggers came back cold; the farmer stays
@@ -1108,10 +1144,6 @@ async def _scanner_and_trader_loop() -> None:
         except Exception as e:
             logger.warning(f"db maintenance failed: {e}")
 
-        # Keep the WS subscribed to the markets we hold/work PLUS the current
-        # 15m window tickers — so the stop-loss chase reads a live local book,
-        # resolution fires instantly, and entry/pairs decisions price off
-        # real-time quotes instead of the REST snapshot cache.
         # Our own top-of-book tape for whatever market a screen has open. Cheap,
         # synchronous, and a no-op when nothing is subscribed.
         try:
@@ -1176,24 +1208,6 @@ async def _scanner_and_trader_loop() -> None:
             logger.warning(f"terminal rule evaluation failed: {e}")
 
         try:
-            if kalshi_ws.is_connected() and now - last_ws_subs >= 5:
-                # The terminal's set is whatever market page / watchlist the
-                # user currently has open, and it expires on its own a couple
-                # of minutes after they navigate away — recording every entity
-                # forever is a memory leak with a UI attached.
-                watch = (
-                    _ws_held_tickers()
-                    | crypto15m.active_tickers()
-                    | terminal.subscribed_tickers()
-                )
-                kalshi_ws.set_orderbook_markets(watch)
-                kalshi_ws.set_ticker_markets(watch)
-                kalshi_ws.set_lifecycle_markets(watch)
-                last_ws_subs = now
-        except Exception as e:
-            logger.debug(f"ws subscription reconcile error: {e}")
-
-        try:
             if now - last_account_emit >= 15:
                 snap = await _build_account_snapshot()
                 # Only PERSIST a snapshot/heartbeat when the balance is actually
@@ -1247,6 +1261,7 @@ async def _scanner_and_trader_loop() -> None:
                         cfg.get("stats_webhook_url", ""),
                         snap_for_stats,
                         kalshi_auth.get_env(),
+                        push_iv,
                     )
                     logger.info(
                         f"stats webhook fired (next in "
@@ -1277,6 +1292,9 @@ async def _crypto15m_loop() -> None:
         try:
             cfg = STATE.cfg
             now = asyncio.get_event_loop().time()
+            # Here, not in the main loop: a slow market sync there would leave
+            # a gap in the tape. Cheap; the write itself is off this thread.
+            price_tape.pulse(bool(cfg.get("crypto15m_record_signals", True)))
             # Reconcile the spot feeds against the config toggle so flipping it
             # in Settings takes effect without a backend restart. One toggle
             # governs both: the cfbenchmarks_value channel on the Kalshi socket
@@ -1299,6 +1317,9 @@ async def _crypto15m_loop() -> None:
             )
             if due:
                 STATE.ws_c15_pending = False
+                # Off, a pass skips the market reads and would look too quick.
+                if cfg.get("crypto15m_enabled"):
+                    poll_clock.note_tick()
                 changed = await crypto15m_trader.run_tick(
                     cfg, authed=STATE.auth_ok, session_start=STATE.started_at
                 )
@@ -1315,6 +1336,26 @@ async def _crypto15m_loop() -> None:
         except Exception as e:
             logger.error(f"crypto15m tick error: {e}", exc_info=True)
         await asyncio.sleep(0.5)
+
+
+async def _fast_exit(pos: dict, cfg: dict) -> None:
+    if await crypto15m_trader.fast_exit(pos, cfg):
+        await trader.refresh_balance(cfg, force=True)
+
+
+async def _fast_exit_loop() -> None:
+    """15m stops and take-profits, as soon as a new price calls for one. Its own
+    task because a pass of the 15m loop fetches markets first and can take
+    seconds. Each sell runs apart, so a slow one never holds up the others."""
+    while not (_loop_stop and _loop_stop.is_set()):
+        try:
+            if not STATE.paused:
+                cfg = STATE.cfg
+                for pos in crypto15m_trader.fast_exits_due(cfg):
+                    _fire_and_forget(_fast_exit(pos, cfg))
+        except Exception as e:
+            logger.error(f"fast exit check error: {e}", exc_info=True)
+        await asyncio.sleep(0.25)
 
 
 async def _script_loop() -> None:
@@ -1340,6 +1381,92 @@ async def _script_loop() -> None:
         except Exception as e:
             logger.error(f"script engine tick error: {e}", exc_info=True)
         await asyncio.sleep(0.5)
+
+
+def _subscribe_ws() -> None:
+    """Keep the WS on the markets we hold/work PLUS the live 15m windows — so
+    the stop-loss chase reads a live local book, resolution fires instantly,
+    and entry/pairs decisions price off real-time quotes instead of the REST
+    snapshot cache."""
+    if not kalshi_ws.is_connected():
+        return
+    # The terminal's set is whatever market page / watchlist the user currently
+    # has open, and it expires on its own a couple of minutes after they
+    # navigate away — recording every entity forever is a memory leak with a
+    # UI attached.
+    watch = (
+        _ws_held_tickers()
+        | crypto15m.active_tickers()
+        | terminal.subscribed_tickers()
+    )
+    kalshi_ws.set_orderbook_markets(watch)
+    kalshi_ws.set_ticker_markets(watch)
+    kalshi_ws.set_lifecycle_markets(watch)
+    # Kept here too: _on_ws_lifecycle drops messages for any other market.
+    _lifecycle_watch.clear()
+    _lifecycle_watch.update(t for t in watch if t)
+
+
+async def _save_measurements() -> None:
+    await asyncio.to_thread(scanner.save_coverage)
+    await asyncio.to_thread(poll_clock.save)
+
+
+async def _recorder_loop() -> None:
+    """Everything that collects data, apart from anything that trades.
+
+    The main loop is one long serial pass, so recording there left gaps of 40s
+    and more, and stopped altogether while trading was paused. Pausing stops
+    trading only. Each job runs on its own, one at a time, so a slow answer
+    from Kalshi costs that job and not the others."""
+    jobs: dict[str, asyncio.Task] = {}
+    started: dict[str, float] = {}
+
+    async def _bounded(name: str, coro) -> None:
+        try:
+            await asyncio.wait_for(coro, 60)
+        except Exception as e:
+            logger.debug(f"recorder: {name} failed: {type(e).__name__}: {e}")
+
+    def every(sec: float, name: str, make) -> None:
+        now = asyncio.get_event_loop().time()
+        if now - started.get(name, -1e9) >= sec and (name not in jobs or jobs[name].done()):
+            started[name] = now
+            jobs[name] = asyncio.create_task(_bounded(name, make()))
+
+    last_subs = -1e9
+    try:
+        while not (_loop_stop and _loop_stop.is_set()):
+            try:
+                cfg = STATE.cfg
+                if cfg.get("crypto15m_record_signals", True):
+                    every(25, "ticks", lambda: crypto15m_record.record_tick(cfg))
+                    every(25, "outcomes", crypto15m_record.resolve)
+                    if crypto15m.next_windows_due():
+                        every(10, "next windows", crypto15m.learn_next_windows)
+                every(60, "measurements", _save_measurements)
+                now = asyncio.get_event_loop().time()
+                if now - last_subs >= 5:
+                    last_subs = now
+                    _subscribe_ws()
+            except Exception as e:
+                logger.debug(f"recorder error: {e}")
+            await asyncio.sleep(1)
+    finally:
+        for t in jobs.values():
+            t.cancel()
+
+
+def _prints_may_run() -> bool:
+    """May the background download of public trades use Kalshi's request budget
+    now? It shares that budget with orders, so not while one is out."""
+    if not STATE.cfg.get("crypto15m_record_signals", True) or STATE.trade_scan_running:
+        return False
+    try:
+        with db.get_db() as conn:
+            return not db.order_resting(conn, kalshi_auth.get_env())
+    except Exception:
+        return False
 
 
 def _watchdog_restart(name: str, factory):
@@ -1387,27 +1514,48 @@ def _spawn_c15_loop() -> None:
     _c15_task.add_done_callback(_watchdog_restart("crypto15m loop", _spawn_c15_loop))
 
 
+def _spawn_fast_exit_loop() -> None:
+    global _fast_exit_task
+    _fast_exit_task = asyncio.create_task(_fast_exit_loop())
+    _fast_exit_task.add_done_callback(_watchdog_restart("fast exit loop", _spawn_fast_exit_loop))
+
+
 def _spawn_script_loop() -> None:
     global _script_task
     _script_task = asyncio.create_task(_script_loop())
     _script_task.add_done_callback(_watchdog_restart("script loop", _spawn_script_loop))
 
 
+def _spawn_recorder_loop() -> None:
+    global _recorder_task
+    _recorder_task = asyncio.create_task(_recorder_loop())
+    _recorder_task.add_done_callback(_watchdog_restart("recorder loop", _spawn_recorder_loop))
+
+
 async def _start_loop() -> None:
-    global _loop_task, _c15_task, _loop_stop
+    global _loop_task, _c15_task, _loop_stop, _prints_task
     if _loop_task and not _loop_task.done():
         return
     _loop_stop = asyncio.Event()
     _spawn_main_loop()
     _spawn_c15_loop()
+    _spawn_fast_exit_loop()
     _spawn_script_loop()
+    _spawn_recorder_loop()
+    _prints_task = asyncio.create_task(public_prints.run_worker(
+        _prints_may_run, lambda: merge_with_defaults(dict(STATE.cfg or {}))))
 
 
 async def _stop_loop() -> None:
     global _loop_task, _c15_task, _loop_stop
     if _loop_stop:
         _loop_stop.set()
-    for task in (_loop_task, _c15_task, _script_task):
+    # Cancelled, not waited for: nothing here can be left half done, and the
+    # app gives a closing backend very little time.
+    for task in (_recorder_task, _prints_task, market_history._task):
+        if task:
+            task.cancel()
+    for task in (_loop_task, _c15_task, _fast_exit_task, _script_task):
         if task:
             try:
                 await asyncio.wait_for(task, timeout=5)
@@ -1462,6 +1610,7 @@ async def _h_setConfig(p: dict) -> dict:
     async with kalshi_auth.ENV_LOCK:
         prev_env = kalshi_auth.get_env()
         kalshi_auth.set_env(new_env)
+        kalshi_auth.set_paper_data_feed(STATE.cfg.get("paper_live_data") is True)
         env_changed = new_env != prev_env
         if env_changed:
             kalshi_auth.reset_credential_cache()
@@ -1682,8 +1831,10 @@ async def _h_signals(p: dict) -> list:
     with db.get_db() as conn:
         if src in (None, "whale"):
             rows = conn.execute(
+                # Combo-market rows saved by 6.x and early 7.0 are not signals
+                # (categorize.is_combo_market): out of the list and the win rate.
                 """SELECT * FROM whale_trades
-                   WHERE confidence >= ?
+                   WHERE confidence >= ? AND ticker NOT LIKE 'KXMVE%'
                    ORDER BY created_at DESC LIMIT ?""",
                 (min_conf, limit),
             ).fetchall()
@@ -1694,7 +1845,7 @@ async def _h_signals(p: dict) -> list:
         if src in (None, "momentum"):
             rows = conn.execute(
                 """SELECT * FROM alerts
-                   WHERE confidence >= ?
+                   WHERE confidence >= ? AND ticker NOT LIKE 'KXMVE%'
                    ORDER BY created_at DESC LIMIT ?""",
                 (min_conf, limit),
             ).fetchall()
@@ -1715,26 +1866,30 @@ async def _h_scannerStats(_p: dict) -> dict:
             """SELECT COUNT(*) AS total,
                       SUM(CASE WHEN discord_sent=1 THEN 1 ELSE 0 END) AS sent,
                       SUM(CASE WHEN resolved=1 THEN 1 ELSE 0 END) AS resolved,
-                      SUM(CASE WHEN outcome_correct=1 THEN 1 ELSE 0 END) AS wins
-               FROM whale_trades"""
+                      SUM(CASE WHEN outcome_correct=1 THEN 1 ELSE 0 END) AS wins,
+                      COUNT(outcome_correct) AS decided
+               FROM whale_trades WHERE ticker NOT LIKE 'KXMVE%'"""
         ).fetchone()
         al = conn.execute(
             """SELECT COUNT(*) AS total,
                       SUM(CASE WHEN discord_sent=1 THEN 1 ELSE 0 END) AS sent,
                       SUM(CASE WHEN resolved=1 THEN 1 ELSE 0 END) AS resolved,
-                      SUM(CASE WHEN outcome_correct=1 THEN 1 ELSE 0 END) AS wins
-               FROM alerts"""
+                      SUM(CASE WHEN outcome_correct=1 THEN 1 ELSE 0 END) AS wins,
+                      COUNT(outcome_correct) AS decided
+               FROM alerts WHERE ticker NOT LIKE 'KXMVE%'"""
         ).fetchone()
 
     def wr(d) -> dict:
         total = int(d["total"] or 0)
         resolved = int(d["resolved"] or 0)
         wins = int(d["wins"] or 0)
+        decided = int(d["decided"] or 0)
         return {
             "total": total,
             "sent": int(d["sent"] or 0),
             "resolved": resolved,
-            "winRate": (wins / resolved * 100.0) if resolved else 0.0,
+            # A market that paid a fraction was neither won nor lost.
+            "winRate": (wins / decided * 100.0) if decided else 0.0,
         }
 
     return {
@@ -1771,8 +1926,8 @@ async def _h_runOnce(p: dict) -> dict:
         return {"summary": f"Polled, {len(upd)} updates"}
     if action == "resolveAll":
         rp = await trader.mark_resolved_positions(STATE.cfg)
-        ra = await scanner.resolve_alerts_from_markets()
-        rw = await scanner.resolve_whales_from_markets()
+        ra = await scanner.resolve_alerts_from_markets(limit=None)
+        rw = await scanner.resolve_whales_from_markets(limit=None)
         return {"summary": f"Positions:{len(rp)} alerts:{ra} whales:{rw}"}
     if action == "reconcilePositions":
         s, changed = await trader.reconcile_positions_with_kalshi()
@@ -1871,9 +2026,24 @@ async def _h_shutdown(_p: dict) -> dict:
     return {"shutting_down": True}
 
 
-async def _h_factoryReset(_p: dict) -> dict:
+async def _h_factoryReset(p: dict) -> dict:
+    """`withoutCopy` is the user's answer to a failed copy, never a default."""
     logger.warning("factory reset: STARTING — pausing trader loop")
+    await price_tape.flush()   # so the copy has the last minute too
     await _stop_loop()
+
+    try:
+        summary = await asyncio.to_thread(
+            db.factory_reset, without_copy=(p or {}).get("withoutCopy") is True)
+    except db.ResearchCopyError as e:
+        logger.error(f"factory reset: STOPPED, nothing wiped — copy failed: {e}")
+        await _start_loop()
+        return {
+            "ok": False, "copyFailed": True,
+            "message": "Nothing was deleted. The app could not save a copy of your "
+                       f"collected data first ({e}). Free up some disk space and try "
+                       "again, or reset without a copy.",
+        }
 
     if STATE.active_run_id:
         try:
@@ -1883,7 +2053,6 @@ async def _h_factoryReset(_p: dict) -> dict:
             logger.warning(f"factoryReset: end_bot_run: {e}")
         STATE.active_run_id = 0
 
-    summary = await asyncio.to_thread(db.factory_reset)
     deleted_total = sum(
         v for k, v in summary.items()
         if not k.startswith("_") and isinstance(v, int) and v > 0
@@ -1921,6 +2090,8 @@ async def _h_factoryReset(_p: dict) -> dict:
 
 
 async def _h_crypto15m(_p: dict) -> dict:
+    # The 15m page, or an agent, is looking at these prices.
+    kalshi_index.touch()
     return await crypto15m.snapshot(STATE.cfg)
 
 
@@ -1955,13 +2126,13 @@ async def _h_trading_status(p: dict) -> dict:
             "reason": reason if not ok else "",
         })
 
-    gate("paused", "Engine not paused", not STATE.paused, "paused by user")
+    gate("paused", "Engine running", not STATE.paused, "paused by you")
     if env == db.PAPER_ENV:
         gate("auth", "Paper account", True)
     else:
         gate("auth", "Kalshi auth", bool(STATE.auth_ok), "auth failed — check API keys")
     enabled = bool(cfg.get("enable_trading"))
-    gate("master", "Trading enabled", enabled, "master switch is OFF", off=not enabled)
+    gate("master", "Main bot switched on", enabled, "off: press Start Trading", off=not enabled)
     # A diagnostics endpoint must never take the panel down with it.
     try:
         blocked, why = trader._is_blocked_by_daily_risk(cfg, env)
@@ -1975,9 +2146,9 @@ async def _h_trading_status(p: dict) -> dict:
         gate("hours", "Trading hours", True)
     lc = dict(getattr(trader, "last_cycle", {}) or {})
     if lc.get("skipReason"):
-        gate("cycle", "Last scan cycle", False, str(lc.get("skipReason")))
+        gate("cycle", "Last scan", False, str(lc.get("skipReason")), off=bool(lc.get("idle")))
     else:
-        gate("cycle", "Last scan cycle", True)
+        gate("cycle", "Last scan", True)
 
     c15 = await crypto15m_trader.status(cfg, authed=STATE.auth_ok, session_start=STATE.started_at)
     return {
@@ -1997,35 +2168,89 @@ async def _h_trading_status(p: dict) -> dict:
 
 
 
-async def _h_c15_backtest(p: dict) -> dict:
-    """Replay the CURRENT (or supplied) 15m config over recorded ticks using
-    the live entry gates. Read-heavy — run off the event loop."""
-    import replay
-    from config import merge_with_defaults as _merge
+async def _h_order_speed(p: dict) -> dict:
+    return {"latency": latency.summary()}
+
+
+async def _h_order_speed_test(p: dict) -> dict:
+    """Sends real 1c orders, so only the user's own click reaches it: never in
+    _MCP_RPC_ALLOWED, never on a timer. Same gates as a hand-placed order."""
+    def no(message: str) -> dict:
+        return {"ok": False, "message": message, "latency": latency.summary()}
+    if kalshi_auth.is_paper():
+        return no("Paper never sends orders to Kalshi. Switch to Live to test your speed.")
+    if STATE.paused:
+        return no("The bot is paused, and the test sends real orders. Resume it first.")
+    if not STATE.auth_ok:
+        return no("Connect your Kalshi key first.")
+    snap = await crypto15m.snapshot(merge_with_defaults(dict(STATE.cfg or {})))
+    return await latency.run_test(snap.get("assets") or [])
+
+
+def _backtest_params(p: dict, env: str) -> dict:
+    """Everything a worker process needs, since it sees none of STATE."""
     cfg = dict(STATE.cfg or {})
     patch = (p or {}).get("config") or {}
     if isinstance(patch, dict):
         cfg.update(patch)
-    cfg = _merge(cfg)
-    since = int((p or {}).get("sinceDays") or 60)
-    env = str((p or {}).get("env") or "production")
-    return await asyncio.to_thread(replay.replay, cfg, env=env, since_days=since)
+    return {"cfg": merge_with_defaults(cfg), "env": env, "dbPath": str(db.db_path()),
+            "sinceDays": int((p or {}).get("sinceDays") or 60)}
 
+
+async def _h_c15_backtest(p: dict) -> dict:
+    """Replay the CURRENT (or supplied) 15m config over recorded ticks using
+    the live entry gates."""
+    env = str((p or {}).get("env") or DATA_ENV)
+    source = "history" if (p or {}).get("source") == "history" else "recorded"
+    return await _run_heavy(heavy_jobs.c15_backtest, {**_backtest_params(p, env), "source": source})
+
+
+def _history_may_run() -> bool:
+    """The user asked for this download, but an order or a scan still goes first."""
+    if STATE.trade_scan_running:
+        return False
+    try:
+        with db.get_db() as conn:
+            return not db.order_resting(conn, kalshi_auth.get_env())
+    except Exception:
+        return False
+
+
+async def _h_history_status(_p: dict) -> dict:
+    return await asyncio.to_thread(market_history.status)
+
+
+async def _h_history_start(p: dict) -> dict:
+    """Download finished 15m markets, or Kalshi's prices around the signals the
+    main bot would trade with these settings. Public data, no key used."""
+    if (p or {}).get("kind") == "moments":
+        wanted = await _run_heavy(heavy_jobs.signals_to_price, _backtest_params(p, DATA_ENV))
+        return market_history.start_moments(wanted, _history_may_run)
+    if (p or {}).get("kind") == "trades":
+        # Kalshi's list of every trade for the downloaded markets, for the
+        # coins the settings under test trade. BTC alone is 70% of the cost.
+        cfg = _backtest_params(p, DATA_ENV)["cfg"]
+        coins = [a for a in crypto15m.ALL_ASSETS if crypto15m.asset_enabled(cfg, a)]
+        return market_history.start_trades(int((p or {}).get("sinceDays") or 1), _history_may_run, coins)
+    return market_history.start(int((p or {}).get("sinceDays") or 30), _history_may_run)
+
+
+async def _h_history_stop(_p: dict) -> dict:
+    return await market_history.stop()
+
+
+async def _h_reality_check(p: dict) -> dict:
+    """The bot's own past 15m orders, replayed next to what really happened."""
+    return await _run_heavy(heavy_jobs.reality_check, _backtest_params(p, DATA_ENV))
 
 
 async def _h_main_backtest(p: dict) -> dict:
     """Replay recorded whale/momentum signals through the live should_trade
     gates with follower economics."""
-    import replay
-    from config import merge_with_defaults as _merge
-    cfg = dict(STATE.cfg or {})
-    patch = (p or {}).get("config") or {}
-    if isinstance(patch, dict):
-        cfg.update(patch)
-    cfg = _merge(cfg)
-    since = int((p or {}).get("sinceDays") or 60)
-    return await asyncio.to_thread(replay.replay_main, cfg, since_days=since)
-
+    known = trader.cached_balance() or {}
+    cash = float(known.get("cents") or 0) / 100.0
+    return await _run_heavy(heavy_jobs.main_backtest, {
+        **_backtest_params(p, DATA_ENV), "bankroll": cash if cash >= 5.0 else None})
 
 
 async def _h_collection_stats(p: dict) -> dict:
@@ -2084,8 +2309,26 @@ async def _h_collection_stats(p: dict) -> dict:
                 "c15": bool((STATE.cfg or {}).get("crypto15m_record_signals", True)),
                 "main": True,
             },
+            "quality": crypto15m_record.quality(),
+            "downloaded": _downloaded_history(),
         }
     return await asyncio.to_thread(_q)
+
+
+def _downloaded_history() -> Optional[dict]:
+    """The downloaded history file (market-history.db) for the inventory: the
+    finished 15-minute markets in it and the prices saved around signals. The
+    Backtest page listed only what the app recorded itself, so a user with
+    2,000 downloaded markets saw "nothing collected yet" while a test ran on
+    them. Same keys as the agent's get_data_inventory. None when the file
+    cannot be read: that says nothing about what is in it."""
+    try:
+        s = market_history.status()
+    except Exception as e:
+        logger.debug(f"collection stats: downloaded history not read: {e}")
+        return None
+    return {"markets15m": int(s.get("markets") or 0), "from": s.get("from"), "to": s.get("to"),
+            "signalMoments": int(s.get("moments") or 0), "downloadRunning": bool(s.get("running"))}
 
 
 
@@ -2175,28 +2418,76 @@ def _get_proc_pool() -> "_cf.ProcessPoolExecutor":
     global _PROC_POOL
     if _PROC_POOL is None:
         _PROC_POOL = _cf.ProcessPoolExecutor(
-            max_workers=1, mp_context=_mp.get_context("spawn"), initializer=_proc_init,
+            # Two, so a long optimizer run or export doesn't hold up a backtest.
+            max_workers=2, mp_context=_mp.get_context("spawn"), initializer=_proc_init,
         )
     return _PROC_POOL
 
 
 async def _run_heavy(fn, params: dict):
-    """Run a picklable module-level worker in the process pool; on any pool
-    failure, reset it and fall back to a worker thread (never blocks the loop
-    beyond the work itself)."""
+    """Run a picklable module-level worker in the process pool. Only a pool that
+    cannot start falls back to a thread. A worker that dies half way most likely
+    ran out of memory, and repeating that inside the trading process could take
+    the bot down with it."""
     global _PROC_POOL
     loop = asyncio.get_event_loop()
-    try:
-        return await loop.run_in_executor(_get_proc_pool(), fn, params)
-    except Exception as e:
-        logger.warning(f"[heavy] {getattr(fn, '__name__', fn)} process pool failed ({e}); using thread")
+
+    def _drop(pool) -> None:
+        global _PROC_POOL
+        pool.shutdown(wait=False, cancel_futures=True)
+        if _PROC_POOL is pool:
+            _PROC_POOL = None
+
+    for fresh in (False, True):
+        pool = None
         try:
-            if _PROC_POOL is not None:
-                _PROC_POOL.shutdown(wait=False, cancel_futures=True)
-        except Exception:
-            pass
-        _PROC_POOL = None
-        return await asyncio.to_thread(fn, params)
+            pool = _get_proc_pool()
+            await loop.run_in_executor(pool, os.getpid)
+            break
+        except Exception as e:
+            if pool is not None:
+                _drop(pool)
+            # A broken pool may only mean the job before this one ran out of
+            # memory. One that is new and still won't start never will.
+            if isinstance(e, _cf.BrokenExecutor) and not fresh:
+                continue
+            logger.warning(f"[heavy] process pool failed ({e}); running "
+                           f"{getattr(fn, '__name__', fn)} in a thread")
+            return await asyncio.to_thread(fn, params)
+    try:
+        return await loop.run_in_executor(pool, fn, params)
+    except _cf.BrokenExecutor as e:
+        logger.error(f"[heavy] {getattr(fn, '__name__', fn)} worker died: {e}")
+        _drop(pool)
+        raise RuntimeError(
+            "This took more memory than your PC had free. Try fewer days.") from e
+
+
+_SCRIPT_RUNS = asyncio.Semaphore(2)     # each is a process of its own
+
+
+async def _run_alone(fn, params: dict, timeout: float):
+    """One job in its own process, which is ended when it takes too long. A
+    shared worker could not be: that would take the other running job with it."""
+    loop = asyncio.get_running_loop()
+    pool = _cf.ProcessPoolExecutor(
+        max_workers=1, mp_context=_mp.get_context("spawn"), initializer=_proc_init)
+    workers: list = []
+    try:
+        try:
+            await loop.run_in_executor(pool, os.getpid)
+            workers = list((pool._processes or {}).values())
+        except Exception as e:
+            logger.warning(f"[heavy] no process for {fn.__name__} ({e}); using a thread")
+            return await asyncio.wait_for(asyncio.to_thread(fn, params), timeout)
+        return await asyncio.wait_for(loop.run_in_executor(pool, fn, params), timeout)
+    except _cf.BrokenExecutor as e:
+        raise RuntimeError(
+            "This took more memory than your PC had free. Try fewer days.") from e
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+        for w in workers:
+            w.kill()
 
 
 async def _h_coin_optimize(p: dict) -> dict:
@@ -2204,35 +2495,20 @@ async def _h_coin_optimize(p: dict) -> dict:
     a best-24h schedule (walk-forward holdout). Heavy CPU → runs in a subprocess
     off the event loop (see _run_heavy)."""
     import coin_optimizer  # noqa: E402
-    return await _run_heavy(coin_optimizer.run_optimize, {**(p or {}), "env": DATA_ENV})
+    # With the user's settings: a saved runner is layered over them when it trades.
+    return await _run_heavy(coin_optimizer.run_optimize, {
+        **(p or {}), "env": DATA_ENV, "config": dict(STATE.cfg or {})})
 
 
 async def _h_export_research(p: dict) -> dict:
     """Dump the collected research data as CSVs the user can analyze anywhere.
-    Written under data/exports/<stamp>/; the renderer reveals the folder."""
-    import csv
-    def _dump() -> dict:
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-        out_dir = os.path.join(os.path.dirname(str(db.db_path())), "exports", stamp)
-        os.makedirs(out_dir, exist_ok=True)
-        tables = ["crypto15m_signals", "crypto15m_ticks", "crypto15m_positions",
-                  "whale_trades", "alerts"]
-        files = []
-        with db.get_db() as conn:
-            for t in tables:
-                rows = conn.execute(f"SELECT * FROM {t}").fetchall()
-                path = os.path.join(out_dir, f"{t}.csv")
-                with open(path, "w", newline="", encoding="utf-8") as f:
-                    if rows:
-                        w = csv.DictWriter(f, fieldnames=list(dict(rows[0]).keys()))
-                        w.writeheader()
-                        for r in rows:
-                            w.writerow(dict(r))
-                    else:
-                        f.write("")
-                files.append(path)
-        return {"dir": out_dir, "files": files}
-    return await asyncio.to_thread(_dump)
+    Written under data/exports/<stamp>/; the renderer reveals the folder. The
+    price tape is only added on request: it can be hundreds of MB."""
+    tape = (p or {}).get("tape") is True
+    if tape:
+        await price_tape.flush()
+    return await _run_heavy(heavy_jobs.export_research,
+                            {"dbPath": str(db.db_path()), "tape": tape})
 
 
 async def _h_edge_health(p: dict) -> dict:
@@ -2314,14 +2590,16 @@ async def _h_scripts_list(_p: dict) -> dict:
 
 
 def _script_warnings(code: str) -> list[str]:
-    import replay
-    missing = sorted(set(script_sandbox.find_ctx_fields(code)) - replay._DERIVABLE)
-    warnings = []
-    if missing:
-        warnings.append(
-            "Reads ctx fields that are LIVE-ONLY (None during backtests): "
-            + ", ".join(missing))
-    return warnings
+    # Only the fields live fills in and no recording holds. This used to be
+    # "every name not in the rule builder's list", which called
+    # ctx["portfolio"] empty in backtests (it never is) and a misspelt name
+    # live-only (it is None live too), and it only looked at a variable spelt
+    # `ctx`, so a read inside a helper function got no warning.
+    # The two lines are made in script_docs.ctx_warnings, from the one list of
+    # ctx fields (script_backtest.CTX_KEYS) and the one list of live-only ones
+    # (script_backtest.LIVE_ONLY), for this editor and for the agent tools.
+    import script_docs
+    return script_docs.ctx_warnings(code)
 
 
 async def _h_script_save(p: dict) -> dict:
@@ -2429,22 +2707,97 @@ async def _h_script_backtest(p: dict) -> dict:
             raise ValueError("script not found")
         code = row.get("code") or ""
         trusted = bool(row.get("trusted"))
-    # Hard wall-clock cap: a script wedged in a single C-level op (which no
-    # trace budget can interrupt) would otherwise pin the worker thread and
-    # this RPC forever. On timeout the thread is abandoned (leaks until the
-    # op finishes) but the backend and renderer stay responsive.
+    # Hard wall-clock cap: no trace budget can interrupt a script wedged in a
+    # single C-level op, so it runs in a process that can be ended.
     try:
-        return await asyncio.wait_for(
-            asyncio.to_thread(
-                script_backtest.run, cfg, str(code),
-                trusted=trusted, env=env, since_days=since,
-            ),
-            timeout=script_backtest.MAX_RUN_SECS + 30,
-        )
+        async with _SCRIPT_RUNS:
+            res = await _run_alone(heavy_jobs.script_backtest, {
+                "cfg": cfg, "code": str(code), "trusted": trusted, "env": env,
+                "sinceDays": since, "dbPath": str(db.db_path()), "source": p.get("source"),
+                "heldBack": (p or {}).get("heldBack") is True,
+            }, script_backtest.MAX_RUN_SECS + 30)
+        # Counted here, in the one process that writes the database: how many
+        # versions were tested on this data, by the user ("you": the window
+        # cannot say otherwise, main drops the field) or by an agent.
+        import backtest_tries
+        who = str((p or {}).get("by") or "you")
+        # In a thread: it writes the database, and the stop-loss timer shares this loop.
+        res = await asyncio.to_thread(
+            backtest_tries.apply, res, code=str(code), cfg=cfg, who=who, since_days=since)
+        # The Brain's test log: what this version came out as, kept so the next
+        # chat (or the next AI) does not start from nothing. Never changes a result.
+        await asyncio.to_thread(_brain_log_test, res, str(code), cfg, who,
+                                str((p or {}).get("id") or (p or {}).get("scriptId") or ""))
+        return res
     except asyncio.TimeoutError:
         raise ValueError(
             f"backtest exceeded {script_backtest.MAX_RUN_SECS + 30:.0f}s — "
             "the script likely contains an unbounded operation")
+
+
+def _brain_log_test(res: Any, code: str, cfg: dict, who: str, sid: str) -> None:
+    try:
+        import backtest_tries
+        import brain
+        import mcp_agents
+        name = None
+        if sid:
+            with db.get_db() as conn:
+                row = db.get_user_script(conn, sid)
+            name = (row or {}).get("name")
+            if not row:
+                sid = ""
+        who_name = None
+        if brain.is_agent(who):
+            a = mcp_agents.get(cfg, who[4:] if who.startswith("mcp:") else "default")
+            who_name = (a or {}).get("name")
+        brain.log_test(res, version=backtest_tries.version(code, cfg), who=who, who_name=who_name,
+                       script_id=sid or None, script_name=name)
+    except Exception:
+        logger.exception("brain: test not logged")
+
+
+# The Brain panel (brain.py). The window is always "you": who wrote a note is
+# never taken from the caller, and none of these is in _MCP_RPC_ALLOWED (an
+# agent has its own two tools, which can neither delete nor pin).
+async def _h_brain_list(p: dict) -> dict:
+    import brain
+    p = p or {}
+
+    def read() -> dict:
+        return {
+            "notes": brain.notes(kind=p.get("kind"), query=p.get("query"),
+                                 script_id=p.get("scriptId"), limit=200),
+            "tests": brain.tests(script_id=p.get("scriptId"), limit=100),
+            "counts": brain.counts(),
+            "limits": {"title": brain.TITLE_MAX, "body": brain.BODY_MAX},
+        }
+    return await asyncio.to_thread(read)
+
+
+async def _h_brain_save(p: dict) -> dict:
+    import brain
+    p = p or {}
+    try:
+        note = await asyncio.to_thread(
+            lambda: brain.save(p.get("kind"), p.get("title"), p.get("body"), who=brain.YOU,
+                               script_id=p.get("scriptId"), note_id=p.get("id")))
+    except brain.BrainError as e:
+        raise ValueError(str(e))
+    return {"note": note}
+
+
+async def _h_brain_delete(p: dict) -> dict:
+    import brain
+    return {"ok": await asyncio.to_thread(brain.remove, (p or {}).get("id"))}
+
+
+async def _h_brain_pin(p: dict) -> dict:
+    import brain
+    note = await asyncio.to_thread(brain.pin, (p or {}).get("id"), (p or {}).get("on") is True)
+    if note is None:
+        raise ValueError("No note with that id.")
+    return {"note": note}
 
 
 async def _h_script_context_pack(_p: dict) -> dict:
@@ -2458,13 +2811,19 @@ async def _h_script_api_docs(_p: dict) -> dict:
     """Structured script-API reference for the in-app docs panel. Rendered
     FROM the live modules (same sources as the context pack) so the panel can
     never drift from what the sandbox/engine/backtester actually do."""
-    import replay
+    import script_backtest
     import script_docs
+    import script_examples
     cfg = merge_with_defaults(dict(STATE.cfg or {}))
     return {
-        "contract": script_docs.CONTRACT_DOC,
+        # Without the sentence written for a chat AI ("Your reply must be EXACTLY
+        # one fenced code block"): on the docs tab it read as an instruction to the user.
+        "contract": script_docs.CONTRACT_DOC.removeprefix(script_docs._PASTE_RULE),
         "fields": [
-            {"name": n, "doc": d, "backtestable": n in replay._DERIVABLE}
+            # Not backtestable = live fills it in and no recording holds it: the
+            # same list the warnings on saving and the guide use.
+            {"name": n, "doc": d, "backtestable": n not in script_backtest.LIVE_ONLY,
+             "recordedOnly": n in script_backtest.RECORDED_ONLY}
             for n, d in script_docs.FIELD_DOCS.items()
         ],
         "builtins": sorted(
@@ -2478,12 +2837,7 @@ async def _h_script_api_docs(_p: dict) -> dict:
             "dailyLossUsd": float(cfg.get("script_daily_loss_usd") or 25.0),
             "defaultOrderSize": int(cfg.get("crypto15m_order_size") or 1),
         },
-        "examples": [
-            {"name": "Late Favorite Follow", "code": script_docs.EXAMPLE_SIMPLE},
-            {"name": "Momentum Confirm (stateful)", "code": script_docs.EXAMPLE_STATEFUL},
-            {"name": "Trailing Exit (manage hook)", "code": script_docs.EXAMPLE_MANAGE},
-            {"name": "Night Shift (supervisor)", "code": script_docs.EXAMPLE_SUPERVISOR},
-        ],
+        "examples": script_examples.EXAMPLES,
     }
 
 
@@ -2603,19 +2957,29 @@ async def _remote_command(text: str, sender: str) -> str:
     cfg = merge_with_defaults(dict(STATE.cfg or {}))
     first = (text or "").strip().split()[:1]
     verb = (first[0] if first else "?")[:24]
-    logger.info(f"[remote] {sender} -> {verb}")
+    # The transport, never the id. `sender` is "discord:<user id>" or
+    # "telegram:<chat id>", and this log is what Copy diagnostics pastes into a
+    # support chat, which masks those same ids as (set) / (paired).
+    via = str(sender or "").split(":", 1)[0] or "?"
+    logger.info(f"[remote] {via} -> {verb}")
     try:
         reply = await remote.handle(
             text, sender, cfg=cfg, authed=STATE.auth_ok,
             trading_enabled=bool(cfg.get("remote_trading_enabled")),
         )
     except Exception as e:
-        logger.warning(f"[remote] {sender} {verb} FAILED: {e}")
+        logger.warning(f"[remote] {via} {verb} FAILED: {e}")
         raise
-    # One line, first line only: replies carry positions and balances, and the
-    # log is the thing users paste into chat when asking for help.
-    head = (reply or "").strip().splitlines()[:1]
-    logger.info(f"[remote] {sender} {verb} ok — {(head[0] if head else '')[:80]}")
+    # A reply's first line is logged for the TRADING commands only: that line
+    # is the record of what the phone did ("Sent.", "Rejected.", the quote).
+    # For everything else the verb is the record. The first line of `balance`
+    # is the cash balance and of `history` the realised P&L, and both went
+    # into the log and from there into the diagnostics paste.
+    if verb.lstrip("/").lower() in remote.TRADE_COMMANDS:
+        head = (reply or "").strip().splitlines()[:1]
+        logger.info(f"[remote] {via} {verb} ok — {(head[0] if head else '')[:80]}")
+    else:
+        logger.info(f"[remote] {via} {verb} ok")
     return reply
 
 
@@ -2690,12 +3054,29 @@ async def _remote_push(text: str) -> None:
 
 async def _rule_event(name: str, data: Any) -> None:
     """A standing instruction fired: tell the window AND the phone. The whole
-    point of the remote is to hear about this when you are not at the desk."""
+    point of the remote is to hear about this when you are not at the desk.
+
+    Called from inside the rules pass, between one rule and the next, so
+    nothing here may wait on the network or raise.
+      * The phone push is NOT awaited. It was, and the pass is serial: with
+        two stops firing together, the second one's sell order waited behind
+        the first one's message for as long as Telegram or Discord took to
+        time out (35 s and 15 s) while the price kept moving.
+      * A stop that triggered and could not sell stays armed and comes back
+        every pass (3 s). It is told once per rule per change of reason, to
+        the window and the phone alike, not 1,200 times an hour."""
+    try:
+        if not remote.rule_event_is_news(data or {}):
+            return
+    except Exception as e:
+        logger.debug(f"rule event dedupe failed, sending it: {e}")
     await emit_event(name, data)
     try:
-        await _remote_push(remote.format_rule_event(data or {}))
+        text = remote.format_rule_event(data or {}, kalshi_auth.get_env())
     except Exception as e:
         logger.debug(f"remote rule push failed: {e}")
+        return
+    _fire_and_forget(_remote_push(text))
 
 
 # —— AI market analysis ────────────────────────────────────────
@@ -2760,7 +3141,13 @@ async def _h_ai_analyze(p: dict) -> dict:
     # declined fair value (None) is not a forecast and is not recorded —
     # scoring it as 50c would put a number in the model's mouth.
     fair = analysis.get("fairValueCents")
-    if fair is not None:
+    # Not for a market that is already closed or decided. The agent path
+    # refuses those (mcp_server._record_forecast) and this one did not, so a
+    # panel forecast made after the outcome was knowable was scored as if it
+    # had been a prediction. The analysis is still shown; it is just not put
+    # on the record.
+    m_status = str((detail.get("market") or {}).get("status") or "").lower()
+    if fair is not None and m_status not in mcp_server._DEAD_STATUSES:
         try:
             fid = forecast_ledger.record(
                 ticker=ticker, prob_yes=float(fair) / 100.0, source="panel",
@@ -2794,10 +3181,13 @@ async def _h_mcp_status(_p: dict) -> dict:
     return st
 
 
-async def _h_mcp_seen(_p: dict) -> dict:
+async def _h_mcp_seen(p: dict) -> dict:
     """Which agent clients connected or called this session — memory only.
     Onboarding asks this instead of mcpStatus, which runs the agent day-loss
-    check and so can fetch Kalshi marks when trade mode is on."""
+    check and so can fetch Kalshi marks when trade mode is on. `start`: try the
+    server again first, for a port that was taken and may be free now."""
+    if p.get("start"):
+        await mcp_server.sync(merge_with_defaults(dict(STATE.cfg or {})))
     return mcp_server.seen()
 
 
@@ -3015,7 +3405,7 @@ async def _h_health_check(p: dict) -> dict:
             logger.warning(f"[health] {label} check failed: {type(e).__name__}: {e}")
             return [health.row(label.lower().replace(" ", "-"), label, health.FAIL,
                                f"The check itself failed: {type(e).__name__}.",
-                               "Copy diagnostics from the Logs page if this persists.")]
+                               "Copy diagnostics from Settings, Privacy & logs, if this persists.")]
 
     async def _local() -> list:
         return await asyncio.to_thread(_health_local, cfg)
@@ -3076,7 +3466,25 @@ async def _h_paper_status(_p: dict) -> dict:
         "cashUsd": round(int(bal["balance"]) / 100.0, 2),
         "restingOrders": int(resting or 0),
         "hasKalshiKey": kalshi_auth.credentials_present(),
+        "liveData": _paper_live_data(cfg),
     }
+
+
+def _paper_live_data(cfg: dict) -> dict:
+    """"Live Kalshi data in Paper" as the screen shows it: the switch, whether
+    the data connection is up, and whether the settlement index is arriving
+    on it. Local only."""
+    try:
+        st = kalshi_ws.stats()
+    except Exception:
+        st = {}
+    paper = kalshi_auth.is_paper()
+    up = bool(st.get("connected")) and (not paper or bool(st.get("dataOnly")))
+    return {"on": cfg.get("paper_live_data") is True,
+            "available": bool(st.get("enabled")),
+            "connected": up,
+            "index": up and bool(cf_ws.fresh_spots()),
+            "books": int(st.get("books") or 0) if up else 0}
 
 
 async def _h_paper_reset(_p: dict) -> dict:
@@ -3144,6 +3552,8 @@ _MCP_RPC_ALLOWED = frozenset({
     "collectionStats", "c15Backtest", "mainBacktest", "terminalHistory",
     "c15History", "scriptContextPack", "scriptValidate", "scriptBacktest",
     "scriptSave", "scriptSetEnabled", "tradingStatus",
+    # get_crypto_markets: the live 15m snapshot a script reads, read-only.
+    "crypto15m",
     # get_cross_venue: the Terminal's own read-only Polymarket comparison, so
     # an agent sees the matcher's confidence rules, not a looser copy of them.
     "crossVenue",
@@ -3280,7 +3690,22 @@ async def _h_crossvenue(p: dict) -> dict:
     raw = await terminal._public_gate.run(kalshi_api.fetch_market, ticker)
     if not raw:
         raise RuntimeError(f"Kalshi has no market called {ticker}.")
-    krow = terminal._apply_live_quote(terminal.market_row(raw))
+    # The matcher reads the EVENT's title too: for a game it is the only place
+    # the other team is named ("Chicago wins" / "Green Bay vs Chicago").
+    # market_row knows it only once something in this process has read that
+    # event, so an agent's first call on a market compared one word. One
+    # public read when it is not known yet; without it the pair is merely
+    # judged on less, as before.
+    ev_ticker = str(raw.get("event_ticker") or "")
+    ev_title = terminal._EVENT_TITLES.get(ev_ticker)
+    if ev_ticker and not ev_title:
+        try:
+            ev = await terminal._public_gate.run(kalshi_api.fetch_event, ev_ticker, False)
+            ev_title = str((ev or {}).get("title") or "").strip() or None
+        except Exception as e:
+            logger.info("crossVenue: could not read the event %s: %s", ev_ticker, e)
+    krow = terminal._apply_live_quote(
+        terminal.market_row(raw, ctx={"eventTitle": ev_title} if ev_title else None))
 
     try:
         sweep = await polymarket_public.sweep()
@@ -3368,6 +3793,9 @@ async def _h_terminal_preview(p: dict) -> dict:
             kalshi_api.fetch_exchange_status)
     except Exception as e:
         logger.debug(f"terminal preview: exchange status read failed: {e}")
+    # This series' own fee, or the ticket quotes the general one for a market
+    # that charges none, or a quarter of it on an order that waits.
+    await kalshi_fees.learn(ticker)
     return terminal.preview(
         p or {}, cfg=cfg, authed=STATE.auth_ok, market=market,
         book_snapshot=book, position=position, exchange_status=ex_status,
@@ -3517,8 +3945,18 @@ _HANDLERS = {
     "crypto15mStatus": _h_crypto15mStatus,
     "tradingStatus": _h_trading_status,
     "c15Backtest": _h_c15_backtest,
+    "realityCheck": _h_reality_check,
+    "historyStatus": _h_history_status,
+    "historyStart": _h_history_start,
+    "historyStop": _h_history_stop,
+    "orderSpeed": _h_order_speed,
+    "orderSpeedTest": _h_order_speed_test,
     "mainBacktest": _h_main_backtest,
     "scriptsList": _h_scripts_list,
+    "brainList": _h_brain_list,
+    "brainSave": _h_brain_save,
+    "brainDelete": _h_brain_delete,
+    "brainPin": _h_brain_pin,
     "scriptSave": _h_script_save,
     "scriptDelete": _h_script_delete,
     "scriptSetEnabled": _h_script_set_enabled,
@@ -3620,6 +4058,18 @@ async def _shutdown() -> None:
     if _shutting_down:
         return
     _shutting_down = True
+    # Electron kills us after 1.5 s, so what matters most goes first: real perps
+    # quotes nobody would manage any more. The tape is saved alongside, and must
+    # never hold that up on a slow disk.
+    saving = asyncio.ensure_future(price_tape.flush())
+    try:
+        await perps_farmer.ensure_stopped()
+    except Exception:
+        pass
+    try:
+        await asyncio.wait({saving}, timeout=0.5)
+    except Exception:
+        pass
     try:
         await _stop_loop()
     except Exception:
@@ -3658,7 +4108,7 @@ async def _shutdown() -> None:
     except Exception:
         pass
     try:
-        await perps_farmer.ensure_stopped()  # cancel resting farm quotes
+        await price_tape.stop()  # save the last partial minute
     except Exception:
         pass
     try:
@@ -3698,6 +4148,7 @@ async def _main() -> None:
     active_env = scope_env(STATE.cfg)
     try:
         kalshi_auth.set_env(active_env)
+        kalshi_auth.set_paper_data_feed(STATE.cfg.get("paper_live_data") is True)
     except Exception:
         pass
 
@@ -3749,7 +4200,7 @@ async def _main() -> None:
         kalshi_ws.start(
             kalshi_auth.get_env(),
             on_fill=_on_ws_fill, on_lifecycle=_on_ws_lifecycle,
-            on_trade=_on_ws_trade,
+            on_trade=_on_ws_trade, on_quote=price_tape.on_quote,
         )
     except Exception as e:
         logger.warning(f"kalshi_ws start failed (staying on REST): {e}")
@@ -3813,10 +4264,12 @@ def _selftest() -> int:
     mods = [
         "db", "scanner", "trader", "kalshi_api", "kalshi_auth", "categorize",
         "config", "webhook", "kalshi_ws", "crypto15m", "crypto15m_trader",
-        "crypto15m_record", "backtest", "spot_ws", "cf_ws", "indicators",
+        "crypto15m_record", "price_tape", "market_history", "latency", "poll_clock", "public_prints",
+        "heavy_jobs", "reality_check", "backtest", "spot_ws", "cf_ws", "indicators",
+        "kalshi_index", "backtest_tries", "kalshi_fees", "outside_data", "brain",
         "replay", "rules", "turbine_import", "turbine_backtest",
         "crypto15m_backfill", "coin_optimizer", "strategy_generator",
-        "script_sandbox", "script_engine", "script_backtest", "script_docs",
+        "script_sandbox", "script_engine", "script_backtest", "script_docs", "script_examples",
         "statistics", "terminal", "crossvenue", "polymarket_public", "remote",
         "remote_discord", "remote_telegram", "logscrub", "kalshi_perps_api",
         "perps_ws", "perps_farmer", "ws_ssl", "certifi",

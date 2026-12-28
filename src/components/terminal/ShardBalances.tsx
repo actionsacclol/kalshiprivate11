@@ -106,16 +106,16 @@ function TransferControls({ t, transferUrl }: { t: Transfer; transferUrl: string
   const { sorted, src, dst, parsed, available, valid, busy } = t;
   return (
     <div className="flex flex-wrap items-center gap-1.5">
-      <span className="text-[10px] text-krypt-muted">Move</span>
+      <span className="text-xs text-krypt-muted">Move</span>
       <span className="flex items-center rounded border border-krypt-border bg-krypt-surface2 px-1.5">
-        <span className="text-[10px] opacity-70">$</span>
+        <span className="text-xs opacity-70">$</span>
         <input
           value={t.amount}
           onChange={(e) => t.setAmount(e.target.value)}
           inputMode="decimal"
           placeholder="0.00"
           aria-label="Amount to move"
-          className="w-20 bg-transparent px-1 py-0.5 text-[11px] outline-none"
+          className="w-20 bg-transparent px-1 py-0.5 text-xs outline-none"
         />
       </span>
 
@@ -123,7 +123,7 @@ function TransferControls({ t, transferUrl }: { t: Transfer; transferUrl: string
         value={src?.index ?? ''}
         onChange={(e) => t.setFrom(Number(e.target.value))}
         aria-label="Move from"
-        className="rounded border border-krypt-border bg-krypt-surface2 px-1.5 py-0.5 text-[11px]"
+        className="rounded border border-krypt-border bg-krypt-surface2 px-1.5 py-0.5 text-xs"
       >
         {sorted.map((s) => (
           <option key={s.index} value={s.index}>
@@ -138,7 +138,7 @@ function TransferControls({ t, transferUrl }: { t: Transfer; transferUrl: string
         value={dst?.index ?? ''}
         onChange={(e) => t.setTo(Number(e.target.value))}
         aria-label="Move to"
-        className="rounded border border-krypt-border bg-krypt-surface2 px-1.5 py-0.5 text-[11px]"
+        className="rounded border border-krypt-border bg-krypt-surface2 px-1.5 py-0.5 text-xs"
       >
         {sorted.map((s) => (
           <option key={s.index} value={s.index}>{s.name}</option>
@@ -148,7 +148,7 @@ function TransferControls({ t, transferUrl }: { t: Transfer; transferUrl: string
       <button
         disabled={!valid || busy}
         onClick={() => t.setConfirming(true)}
-        className="rounded border border-krypt-border px-2 py-0.5 text-[10px] font-medium hover:bg-krypt-surface2 disabled:cursor-not-allowed disabled:opacity-40"
+        className="rounded border border-krypt-border px-2 py-0.5 text-xs font-medium hover:bg-krypt-surface2 disabled:cursor-not-allowed disabled:opacity-40"
       >
         {busy ? 'Moving…' : 'Move'}
       </button>
@@ -158,7 +158,7 @@ function TransferControls({ t, transferUrl }: { t: Transfer; transferUrl: string
       {!!transferUrl && (
         <button
           onClick={() => void window.krypt.app.openExternal(transferUrl)}
-          className="inline-flex items-center gap-1 rounded border border-krypt-border px-2 py-0.5 text-[10px] hover:bg-krypt-surface2"
+          className="inline-flex items-center gap-1 rounded border border-krypt-border px-2 py-0.5 text-xs hover:bg-krypt-surface2"
           title="Do it on Kalshi instead"
         >
           On Kalshi
@@ -167,12 +167,12 @@ function TransferControls({ t, transferUrl }: { t: Transfer; transferUrl: string
       )}
 
       {src && dst && src.index === dst.index && (
-        <span className="text-[10px] text-krypt-muted">
+        <span className="text-xs text-krypt-muted">
           Pick two different exchanges.
         </span>
       )}
       {Number.isFinite(parsed) && parsed > available && (
-        <span className="text-[10px] text-krypt-muted">
+        <span className="text-xs text-krypt-muted">
           {src?.name} only holds ${available.toFixed(2)}.
         </span>
       )}
@@ -185,7 +185,7 @@ function TransferControls({ t, transferUrl }: { t: Transfer; transferUrl: string
  *
  * ConfirmDialog positions itself `fixed inset-0`, which means "the viewport"
  * only while no ancestor establishes a containing block. The top bar sets
- * `backdrop-blur`, and a non-`none` backdrop-filter makes an element the
+ * ``, and a non-`none` backdrop-filter makes an element the
  * containing block for its fixed-position descendants exactly like `transform`
  * does — so rendered in place, this confirmation would lay itself out inside a
  * ~60px header strip instead of centred on the screen. A modal that asks
@@ -244,7 +244,7 @@ function AutoMoveRow() {
   const save = (patch: Partial<typeof config>) =>
     void window.krypt.config.update(patch as never).then(() => refresh.state());
   return (
-    <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1.5 border-t border-krypt-border pt-2 text-[11px]">
+    <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1.5 border-t border-krypt-border pt-2 text-xs">
       <label className="flex cursor-pointer items-center gap-2">
         <input type="checkbox" checked={on} onChange={(e) => save({ shardAutoMove: e.target.checked })} />
         <span className="text-white">Move funds for live orders automatically</span>
@@ -259,7 +259,7 @@ function AutoMoveRow() {
           a day, with your AI agents' moves
         </span>
       )}
-      <span className="basis-full text-[10px] leading-relaxed text-krypt-muted">
+      <span className="basis-full text-xs leading-relaxed text-krypt-muted">
         {on
           ? "Before a live buy, if its market's exchange can't cover it, the app moves just the shortfall from the exchange with the most cash. The money stays in your account."
           : 'Off: an order on an exchange without enough cash is refused by Kalshi until you move funds yourself.'}
@@ -289,15 +289,15 @@ export function ShardBalances({
   const auto = autoMoveOn;
 
   return (
-    <div className={cls('rounded-xl border border-krypt-border bg-krypt-surface px-3 py-2', className)}>
+    <div className={cls('rounded-lg border border-krypt-border bg-krypt-surface px-3 py-2', className)}>
       <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
-        <span className="flex items-center gap-1.5 text-[10px] uppercase tracking-wider text-krypt-muted">
+        <span className="flex items-center gap-1.5 text-xs first-letter:uppercase text-krypt-muted">
           <Wallet className="h-3.5 w-3.5" />
           Cash by exchange
         </span>
 
         {sorted.map((s) => (
-          <span key={s.index} className="flex items-baseline gap-1.5 font-mono text-[11px]">
+          <span key={s.index} className="flex items-baseline gap-1.5 font-mono text-xs">
             <span className="text-krypt-dim">{s.name}</span>
             <span className={s.cashUsd > 0 ? 'text-white' : 'text-krypt-loss'}>
               ${s.cashUsd.toFixed(2)}
@@ -307,7 +307,7 @@ export function ShardBalances({
 
         <button
           onClick={() => setOpen((v) => !v)}
-          className="ml-auto rounded border border-krypt-border px-2 py-0.5 text-[10px] hover:bg-krypt-surface2"
+          className="ml-auto rounded border border-krypt-border px-2 py-0.5 text-xs hover:bg-krypt-surface2"
         >
           {open ? 'Close' : 'Move funds'}
         </button>
@@ -316,7 +316,7 @@ export function ShardBalances({
       {/* Kalshi does not rebalance for retail accounts, so an order can be
           refused for collateral while the account total looks healthy. */}
       {anyEmpty && !open && !auto && (
-        <div className="mt-1.5 flex items-start gap-1.5 text-[10px] leading-relaxed text-krypt-muted">
+        <div className="mt-1.5 flex items-start gap-1.5 text-xs leading-relaxed text-krypt-muted">
           <AlertTriangle className="mt-px h-3 w-3 shrink-0 text-krypt-warn" />
           <span>
             An exchange holding $0.00 cannot back an order on the markets it
@@ -365,7 +365,7 @@ export function ShardStrip({
   // Escape closes, and so does a click anywhere outside.
   //
   // The click-away is a document listener rather than the usual full-screen
-  // `fixed inset-0` catcher, because the top bar sets `backdrop-blur` and a
+  // `fixed inset-0` catcher, because the top bar sets `` and a
   // non-`none` backdrop-filter makes that element the containing block for its
   // fixed-position descendants. The catcher would therefore cover only the
   // header strip, and a click on the page below it would leave the popover
@@ -397,20 +397,30 @@ export function ShardStrip({
   if (sorted.length < 2) return null;
 
   return (
-    <div ref={wrapRef} className={cls('relative flex items-center gap-2', className)}>
+    <div ref={wrapRef} className={cls('relative flex min-w-0 items-center gap-2', className)}>
       {/* One line per exchange, not a label-over-value stack.
           Kalshi runs four engines today and adds them incrementally, so this
           list only grows — and it shares the header with the account stats,
           Restart and Start Trading. Stacked two-line entries measured wide
           enough to push those off at 1366px, which is a common laptop width
           and the one this was reported at. Inline chips fit four comfortably
-          and would fit six. */}
-      <div className="hidden items-center gap-2.5 lg:flex">
+          and would fit six.
+          That stopped holding once the bar also carried the Paper/Live switch
+          and Stop all: at the default 1380px window three funded exchanges
+          broke "Move cash" onto two lines, and at the 1100px minimum they
+          pushed Pause off the window (measured 2026-12-27). So this row is the
+          part that gives: it is one line high and wraps, and what wraps is
+          clipped, so a chip shows whole or not at all. Every exchange is in
+          the Move cash panel either way. */}
+      <div className="hidden h-4 min-w-0 flex-wrap items-center justify-end gap-x-2.5 gap-y-2 overflow-hidden lg:flex" data-testid="shard-chips">
+        {/* Holds the first line, so a first chip that does not fit wraps away
+            like the rest instead of showing its right half ("al $322.22"). */}
+        <span aria-hidden className="-mr-2.5 h-4 w-0" />
         {sorted.map((s) => (
           <span
             key={s.index}
             title={`${s.name}: $${s.cashUsd.toFixed(2)}`}
-            className="flex items-baseline gap-1 whitespace-nowrap font-mono text-[11px]"
+            className="flex items-baseline gap-1 whitespace-nowrap font-mono text-xs"
           >
             {/* The real Kalshi name, truncated for width rather than
                 abbreviated into something the exchange does not call itself
@@ -431,30 +441,30 @@ export function ShardStrip({
       <button
         onClick={() => setOpen((v) => !v)}
         aria-expanded={open}
-        aria-label="Swap cash between exchanges"
-        title="Swap cash between exchanges"
+        aria-label="Move cash between exchanges"
+        title="Move cash between exchanges"
         className={cls(
-          'inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] transition-colors',
+          'inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border px-2 py-1 text-xs transition-colors',
           open
             ? 'border-krypt-borderHi bg-white/5 text-white'
             : 'border-krypt-border text-krypt-muted hover:border-krypt-borderHi hover:bg-white/5 hover:text-white',
         )}
       >
         <ArrowLeftRight className="h-3.5 w-3.5" />
-        Swap
+        Move cash
       </button>
 
       {/* Near-opaque on purpose: this hangs out of the glass top bar,
           which is its backdrop root, so a backdrop blur here would frost
           only the bar and leave the part over the page see-through. */}
       {open && (
-        <div className="absolute right-0 top-full z-40 mt-2 w-[26rem] rounded-2xl border border-white/10 bg-[rgba(17,16,28,0.96)] p-3 shadow-[inset_0_1px_0_rgba(255,255,255,0.08),0_24px_48px_-20px_rgba(0,0,0,0.9)]">
-          <div className="mb-2 flex items-center gap-1.5 text-[10px] uppercase tracking-wider text-krypt-muted">
+        <div className="absolute right-0 top-full z-40 mt-2 w-[26rem] rounded-lg border border-white/10 bg-[rgba(17,16,28,0.96)] p-3">
+          <div className="mb-2 flex items-center gap-1.5 text-xs first-letter:uppercase text-krypt-muted">
             <Wallet className="h-3.5 w-3.5" />
             Move cash between exchanges
           </div>
           <TransferControls t={t} transferUrl={transferUrl} />
-          <p className="mt-2 text-[10px] leading-relaxed text-krypt-muted">
+          <p className="mt-2 text-xs leading-relaxed text-krypt-muted">
             Kalshi holds collateral per exchange and never moves it for you, so
             an order fills only against the exchange hosting its market — your
             total is not what any one order can spend.

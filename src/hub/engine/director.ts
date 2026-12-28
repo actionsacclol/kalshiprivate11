@@ -192,7 +192,9 @@ export class Director {
   get backtestSign(): string {
     if (this.lastRun) return `last ${this.lastRun.stamp}`;
     if (!this.library.length) return 'no saved runs';
-    return `${this.library.filter(hasEdge).length}/${this.library.length} edge`;
+    // Not "9/33 edge": a saved test with t over 2 is not an edge by the
+    // app's own verdict (replay.verdict), and the sign said it was.
+    return `${this.library.length} saved test${this.library.length === 1 ? '' : 's'}`;
   }
 
   get optimizerSign(): string {

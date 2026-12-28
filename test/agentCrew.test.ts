@@ -1,8 +1,7 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import * as THREE from 'three';
 import type { AccountSnapshot, SignalRow, TraderConfig } from '@shared/types';
 import { defaultAgent, type McpAgent } from '@shared/agents';
-import type { ForecastScoreboard, ForecasterScore } from '@shared/market';
 import {
   agentCallEvent, backtestEvent, createActivityBus, type AgentCallActivity,
 } from '../src/state/activity';
@@ -11,14 +10,8 @@ import { Director, type Stage } from '../src/hub/engine/director';
 import type { Step, Worker } from '../src/hub/engine/crew';
 import { NAV_NODES } from '../src/hub/engine/layout';
 import {
-  HUB_NAME_MAX, agentIdentity, guideMotto, hubAgentIdentity, hubName, kindOf, shortModel, tagLabel,
+  HUB_NAME_MAX, agentIdentity, hubAgentIdentity, hubName, kindOf, shortModel, tagLabel,
 } from '../src/utils/agents';
-import {
-  MIN_REAL_FORECASTERS, agentScoreView, assignSeats, councilMode, forecastersFrom, noteLiveForecast,
-  plateText, recentTickers, seatLine, seatValue, seatVote,
-} from '../src/hub/council/seats';
-import { Council, type CouncilHost } from '../src/hub/council/debate';
-import { MEMBER_IDS } from '../src/hub/council/roster';
 
 /**
  * The user's own agents in the Agent Hub. Pinned:
@@ -26,10 +19,7 @@ import { MEMBER_IDS } from '../src/hub/council/roster';
  *   - every tool maps to the room its work belongs to, and a refusal goes to
  *     Risk with the rails' own reason;
  *   - the push is re-read defensively, and a value nobody produced is absent;
- *   - agents come aboard only when a real call arrives (no timer makes one);
- *   - the Council seats real forecasters only on real forecasts: a seat with
- *     no call on the market shows "—", and under two forecasters the personas
- *     sit.
+ *   - agents come aboard only when a real call arrives (no timer makes one).
  */
 
 function call(over: Partial<AgentCallActivity> = {}): AgentCallActivity {
@@ -313,146 +303,6 @@ describe('director: the user\'s agents', () => {
   });
 });
 
-// ── the Council of real forecasters ────────────────────────────────────────
-
-function fRow(over: Partial<ForecasterScore>): ForecasterScore {
-  return {
-    source: 'mcp', client: 'claude-code 2.1', model: 'opus', total: 3, pending: 3, lastAt: '2026-10-06 12:00:00',
-    n: 0, nPaired: 0, brierAi: null, brierAiPaired: null, brierMarket: null, skill: null, diffMean: null, diffSe: null,
-    verdict: 'too-few', open: [], ...over,
-  };
-}
-
-function board(rows: ForecasterScore[]): ForecastScoreboard {
-  return {
-    totalForecasts: 0, pending: 0, resolved: 0, scoredMarkets: 0, minScored: 30,
-    overall: { n: 0, nPaired: 0, brierAi: null, brierAiPaired: null, brierMarket: null, skill: null, diffMean: null, diffSe: null, verdict: 'too-few' },
-    bySource: [], buckets: [], byForecaster: rows, recent: [],
-  };
-}
-
-const B2 = board([
-  fRow({ open: [{ ticker: 'KXFED', fairValueCents: 61, marketMidCents: 52, createdAt: '2026-10-06 12:00:00' }] }),
-  fRow({
-    client: 'cursor 1.7', model: null, lastAt: '2026-10-06 11:00:00',
-    n: 40, nPaired: 38, brierAi: 0.18, brierAiPaired: 0.18, brierMarket: 0.2, skill: 0.1, verdict: 'indistinguishable',
-    open: [{ ticker: 'KXOTHER', fairValueCents: 30, marketMidCents: null, createdAt: '2026-10-06 11:00:00' }],
-  }),
-  fRow({ source: 'panel', client: null, model: 'claude-sonnet-4-5', lastAt: '2026-10-06 10:00:00', open: [] }),
-]);
-
-describe('council seats from real forecasts', () => {
-  afterEach(() => vi.restoreAllMocks());
-
-  it('each distinct client/model takes a seat, labelled, busiest in the middle', () => {
-    const seats = assignSeats(forecastersFrom(B2));
-    expect(seats.map((x) => x.label)).toEqual(['Claude Code · opus', 'Cursor', 'Analyse · Claude']);
-    expect(seats.map((x) => x.member)).toEqual([MEMBER_IDS[2], MEMBER_IDS[3], MEMBER_IDS[1]]);
-  });
-
-  it('a seat with no forecast on the market shows a dash, never a number', () => {
-    const [cc, cursor, panel] = assignSeats(forecastersFrom(B2));
-    expect(plateText(cc, 'KXFED')).toBe('Claude Code · opus · 61¢');
-    expect(plateText(cursor, 'KXFED')).toBe('Cursor · —');
-    expect(plateText(panel, 'KXFED')).toBe('Analyse · Claude · —');
-    expect(seatValue(cursor, 'KXFED')).toBeNull();
-    expect(seatLine(cursor, 'KXFED')).toBeNull();
-    expect(seatLine(cc, 'KXFED')).toBe('fair 61¢ · mid was 52¢');
-    // a vote is a call against its own mid; no mid, no vote
-    expect(seatVote(cc, 'KXFED')).toBe(true);
-    expect(seatVote(cursor, 'KXOTHER')).toBeNull();
-  });
-
-  it('the personas sit under two real forecasters, and on request', () => {
-    expect(MIN_REAL_FORECASTERS).toBe(2);
-    expect(councilMode(null, 0)).toBe('personas');
-    expect(councilMode('agents', 1)).toBe('personas');
-    expect(councilMode(null, 2)).toBe('agents');
-    expect(councilMode('personas', 5)).toBe('personas');
-    expect(assignSeats(forecastersFrom(board([fRow({})])))).toHaveLength(1);
-    expect(assignSeats(forecastersFrom(null))).toHaveLength(0);
-    expect(assignSeats(forecastersFrom({ ...B2, byForecaster: undefined }))).toHaveLength(0);
-  });
-
-  it('WHO CALLED IT? shows real skill, coloured by the verdict; nothing scored is a dash', () => {
-    const v = agentScoreView(assignSeats(forecastersFrom(B2)));
-    expect(v.lines[0]).toMatchObject({ name: 'Cursor', value: '+10%', tone: 'neutral' });
-    expect(v.lines[0].sub).toBe('Brier 0.180 vs mkt 0.200 · 38 settled');
-    const cc = v.lines.find((l) => l.name === 'Claude Code · opus')!;
-    expect(cc).toMatchObject({ value: '—', bar: null, tone: 'none' });
-    expect(cc.sub).toBe('nothing settled yet · 1 open');
-  });
-
-  it('a live forecast joins the roster at once; a read with no number does not', () => {
-    const roster = forecastersFrom(board([]));
-    const at = Date.UTC(2026, 9, 6, 12);
-    expect(noteLiveForecast(roster, call({ tool: 'record_forecast', fairCents: 58, midCents: 50, ticker: 'KXA' }), at))
-      .toEqual({ ticker: 'KXA', seatId: 'claude-code||opus' });
-    expect(noteLiveForecast(roster, { kind: 'aiAnalysis', ticker: 'KXA', title: null, provider: 'anthropic', verdict: 'unclear', fairCents: null, confidence: 'low' }, at)).toBeNull();
-    expect(noteLiveForecast(roster, call({ tool: 'record_forecast', outcome: 'refused', fairCents: 58, ticker: 'KXA' }), at)).toBeNull();
-    expect(noteLiveForecast(roster, call({ tool: 'get_market' }), at)).toBeNull();
-    noteLiveForecast(roster, { kind: 'aiAnalysis', ticker: 'KXA', title: null, provider: 'openai', verdict: 'rich', fairCents: 44, confidence: 'low' }, at + 1);
-    const seats = assignSeats(roster);
-    expect(seats.map((x) => x.label)).toEqual(['Analyse · GPT', 'Claude Code · opus']);
-    expect(seats.map((x) => seatVote(x, 'KXA'))).toEqual([null, true]); // the panel's live read has no mid
-    expect(recentTickers(seats)).toEqual(['KXA']);
-  });
-});
-
-describe('council: the real forecasters debate real calls only', () => {
-  it('only seats with a call on the market speak, and only their own numbers', () => {
-    vi.spyOn(window, 'setTimeout');
-    const member = () => ({ pose: 'idle', talking: 0, set(p: string) { this.pose = p; }, climbTable() {} });
-    const said: [string, string][] = [];
-    const votes: (boolean | null)[] = [];
-    const host = {
-      members: Object.fromEntries(MEMBER_IDS.map((id) => [id, member()])),
-      bunker: {
-        holoPulse: 0, holoColor: { set() {} }, tableShake: { v: 0 },
-        feed() {}, setVote(_i: number, v: boolean | null) { votes.push(v); }, setMood() {}, bangGavel() {}, setScore() {},
-      },
-      say: (who: string, text: string) => { said.push([who, text]); return true; },
-      log() {}, speaking() {}, coins() {},
-    } as unknown as CouncilHost;
-    const c = new Council(host);
-    const seats = assignSeats(forecastersFrom(B2));
-    c.setSeats(seats);
-    expect(c.mode).toBe('agents');
-    // a bot signal does not reach the real council's table
-    c.ingest({ signals: [{ id: 1, source: 'whale', ticker: 'KXNBA', eventTicker: 'KXNBA', title: 't', category: '', direction: 'yes', priceCents: 40, confidence: 60, edgePts: 5, dollarValue: 9000, createdAt: '', resolved: false, outcomeCorrect: null, pnlEstimate: null, traded: true }], positions: [], account: null, scannerStats: null });
-    for (let i = 0; i < 40; i++) c.update(0.1);
-    expect(c.debate).toBeNull();
-    c.noteAgenda('KXFED');
-    for (let i = 0; i < 120; i++) c.update(0.1);
-    const lines = said.filter(([who]) => who !== 'chair');
-    expect(lines).toEqual([[seats[0].member, 'fair 61¢ · mid was 52¢']]);
-    expect(said.some(([who, t]) => who === 'chair' && t === 'THE FORECASTS ARE IN.')).toBe(true);
-    // one paddle: the one seat with a call and a mid
-    expect(votes.filter((v) => v !== null)).toEqual([true]);
-    // and with nothing new on the agenda, the council idles
-    said.length = 0;
-    for (let i = 0; i < 300; i++) c.update(0.1);
-    expect(said).toEqual([]);
-  });
-
-  it('switching back to personas ends the real item and clears the agenda', () => {
-    const member = () => ({ pose: 'idle', talking: 0, set(p: string) { this.pose = p; }, climbTable() {} });
-    const host = {
-      members: Object.fromEntries(MEMBER_IDS.map((id) => [id, member()])),
-      bunker: { holoPulse: 0, holoColor: { set() {} }, tableShake: { v: 0 }, feed() {}, setVote() {}, setMood() {}, bangGavel() {}, setScore() {} },
-      say: () => true, log() {}, speaking() {}, coins() {},
-    } as unknown as CouncilHost;
-    const c = new Council(host);
-    c.setSeats(assignSeats(forecastersFrom(B2)));
-    c.noteAgenda('KXFED');
-    c.update(1.5);
-    expect(c.currentTicker).toBe('KXFED');
-    c.setSeats(null);
-    expect(c.mode).toBe('personas');
-    expect(c.debate).toBeNull();
-  });
-});
-
 // ── the user's NAMED agents, as themselves ─────────────────────────────────
 
 function named(id: string, name: string, over: Partial<McpAgent> = {}): McpAgent {
@@ -517,13 +367,6 @@ describe('named agents: identity by agent id', () => {
     expect(UNSAFE.test(ev.agentName!)).toBe(false);
     expect(agentCallEvent({ client: 'cursor 1.7', summary: 's', outcome: 'ok', agentId: 'sam1' })!.agentId).toBe('sam1');
   });
-
-  it('a guide gives a few of the user\'s words, never a number', () => {
-    expect(guideMotto(SAM.guide)).toBe("I'm a patient researcher");
-    expect(guideMotto('Buy under 30c. You only work sports markets that settle within two days.')).toBe('I only work sports markets that…');
-    expect(guideMotto('Edge 5c. Size 2.')).toBeNull();
-    expect(guideMotto('')).toBeNull();
-  });
 });
 
 describe('named agents on the Spaceship', () => {
@@ -564,47 +407,5 @@ describe('named agents on the Spaceship', () => {
     expect([...aboard.keys()].sort()).toEqual(['agent|res1', 'claude-code|']);
     expect([...aboard.values()].map((w) => (w.tag as { label: string }).label).sort())
       .toEqual(['Claude Code · opus', '🔎 Researcher · opus']);
-  });
-});
-
-describe('named agents at the Council', () => {
-  const NB = board([
-    fRow({ agentId: 'sam1', open: [{ ticker: 'KXFED', fairValueCents: 61, marketMidCents: 52, createdAt: '2026-10-06 12:00:00' }] }),
-    fRow({ agentId: 'res1', lastAt: '2026-10-06 11:00:00', open: [{ ticker: 'KXOTHER', fairValueCents: 30, marketMidCents: null, createdAt: '2026-10-06 11:00:00' }] }),
-    fRow({ agentId: 'default', lastAt: '2026-10-06 10:00:00', open: [{ ticker: 'KXFED', fairValueCents: 58, marketMidCents: 52, createdAt: '2026-10-06 10:00:00' }] }),
-  ]);
-
-  it('each named agent with real forecasts sits as itself; the silent one has no seat', () => {
-    const seats = assignSeats(forecastersFrom(NB, AGENTS));
-    expect(seats.map((x) => x.label)).toEqual(['Sam · opus', 'Researcher · opus', 'Claude Code · opus']);
-    expect(seats.map((x) => x.f.who.color)).toEqual(['#F472B6', '#38BDF8', agentIdentity({ client: 'claude-code' }).color]);
-    expect(seats.some((x) => x.f.who.name === 'Quiet One')).toBe(false);
-    // without the config, the client seats stand (rows arrive newest first)
-    expect(assignSeats(forecastersFrom(NB, null)).map((x) => x.label)).toEqual(['Claude Code · opus']);
-  });
-
-  it('a seat shows ITS forecast on the market, or a dash, never a number it did not make', () => {
-    const [sam, res, def] = assignSeats(forecastersFrom(NB, AGENTS));
-    expect(plateText(sam, 'KXFED')).toBe('🦊 Sam · opus · 61¢');
-    expect(plateText(res, 'KXFED')).toBe('🔎 Researcher · opus · —');
-    expect(plateText(def, 'KXFED')).toBe('Claude Code · opus · 58¢');
-    expect(seatValue(res, 'KXFED')).toBeNull();
-    expect(seatLine(res, 'KXFED')).toBeNull();
-    // its guide adds words in quotes; the only numbers are still its own call
-    const line = seatLine(sam, 'KXFED')!;
-    expect(line).toBe('fair 61¢ · mid was 52¢ · “I\'m a patient researcher”');
-    expect(line.match(/\d+/g)).toEqual(['61', '52']);
-  });
-
-  it('a live record_forecast by a named agent lands on that agent\'s seat', () => {
-    const roster = forecastersFrom(board([]), AGENTS);
-    const at = Date.UTC(2026, 9, 6, 12);
-    expect(noteLiveForecast(roster, call({ agentId: 'res1', tool: 'record_forecast', fairCents: 44, midCents: 50, ticker: 'KXA' }), at, AGENTS))
-      .toEqual({ ticker: 'KXA', seatId: 'agent|res1|opus' });
-    expect(noteLiveForecast(roster, call({ tool: 'record_forecast', fairCents: 58, midCents: 50, ticker: 'KXA' }), at, AGENTS))
-      .toEqual({ ticker: 'KXA', seatId: 'claude-code||opus' });
-    // a read is not a forecast: Quiet One's calls seat nobody
-    expect(noteLiveForecast(roster, call({ agentId: 'quiet1', tool: 'get_market' }), at, AGENTS)).toBeNull();
-    expect(assignSeats(roster).map((x) => x.label).sort()).toEqual(['Claude Code · opus', 'Researcher · opus']);
   });
 });

@@ -185,6 +185,15 @@ def test_a_refused_transfer_is_recorded_not_retried_and_never_raises(live):
     assert shard_rail.moved_today_usd("production") == 0.0   # Kalshi said no: nothing moved
 
 
+def test_a_408_is_no_answer_not_a_refusal():
+    """Kalshi gave up on a request it had taken in: the money may have moved."""
+    assert shard_rail._refused(kalshi_api.KalshiAPIError(400, {"error": {"code": "bad"}}))
+    assert shard_rail._refused(kalshi_api.KalshiAPIError(409, {}))
+    assert not shard_rail._refused(kalshi_api.KalshiAPIError(408, {}))
+    assert not shard_rail._refused(kalshi_api.KalshiAPIError(503, {}))
+    assert not shard_rail._refused(RuntimeError("timeout"))
+
+
 def test_a_transfer_with_no_answer_counts_against_the_cap(live):
     """A timeout may have moved the money. Booked as plain failed it fell
     outside the daily cap, and the next buy moved the same shortfall again."""

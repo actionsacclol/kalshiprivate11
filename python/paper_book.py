@@ -186,13 +186,30 @@ def engine_paper_cash_usd(conn) -> float:
     this ledger. Realised P&L of what has resolved, minus the residual cost of
     what is still open (matched pairs excluded, as the live account total
     does). Paper rows a LIVE session's paper runners write are scoped
-    'production' and are not part of the paper account."""
+    'production' and are not part of the paper account.
+
+    An open row's money that has ALREADY moved is counted now, as Kalshi's own
+    balance would show it: the fees of what it bought, and for the part of it
+    that is sold, what the sale brought in less that part's cost. A paper row
+    used to sell all at once and resolve in the same breath, so nothing was
+    ever open and part sold. Now a sale takes only the contracts buyers show
+    (crypto15m_trader), and until the close the cash of a half-sold position
+    read as if the sold half had come back at exactly what it cost."""
     row = conn.execute(
         """SELECT COALESCE(SUM(pnl_usd), 0) FROM crypto15m_positions
            WHERE kalshi_env=? AND resolved=1 AND pnl_usd IS NOT NULL""",
         (db.PAPER_ENV,)).fetchone()
     realized = float(row[0] or 0.0)
-    return realized - float(db._c15_matched_adjusted_cost(conn, db.PAPER_ENV))
+    moved = conn.execute(
+        """SELECT COALESCE(SUM(
+              COALESCE(proceeds_usd, 0) - COALESCE(exit_fees_usd, 0) - COALESCE(fees_usd, 0)
+              - COALESCE(cost_usd, 0) * MIN(filled_contracts, COALESCE(exit_filled_contracts, 0))
+                / filled_contracts
+           ), 0) FROM crypto15m_positions
+           WHERE kalshi_env=? AND resolved=0 AND filled_contracts > 0""",
+        (db.PAPER_ENV,)).fetchone()
+    return (realized + float(moved[0] or 0.0)
+            - float(db._c15_matched_adjusted_cost(conn, db.PAPER_ENV)))
 
 
 def effective_bankroll(default_usd: float, seed: bool = True) -> float:

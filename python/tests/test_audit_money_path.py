@@ -324,3 +324,9 @@ def test_a_ticket_filled_in_on_paper_is_refused_after_a_switch(paper_db, no_sign
     assert terminal.mode_mismatch({"ticker": "KXA-8"}, "production") is None
     assert terminal.mode_mismatch(dict(ticket, expectMode="paper"), "production")
     assert terminal.mode_mismatch(dict(ticket, expectMode="bogus"), "production") is None
+
+
+def test_the_ticket_fee_never_rounds_down_to_nothing():
+    # The agents' minimum-edge check subtracts this. The backtest's sub-cent
+    # rounding once reached it and made these orders look free.
+    assert [terminal._fee_usd(p, 1) for p in (3, 95, 97)] == [.01, .01, .01]

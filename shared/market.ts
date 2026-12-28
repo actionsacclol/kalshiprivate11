@@ -22,6 +22,7 @@
  * below that can be absent is typed `| null` so the compiler keeps us honest.
  */
 
+import type { AiAppId, AiAppState, ConfigTarget } from './aiApps';
 import type { BookEnv } from './types';
 
 /** Where a specific number on a row actually came from. Carried per field so
@@ -92,6 +93,14 @@ export interface MarketSummary {
   /** Minutes from now until close. Negative once closed; `null` when Kalshi
    *  gave us no close time. */
   minutesToClose: number | null;
+  /** When the market is expected to be over: its close, or for a game the
+   *  expected end, which is days before the close Kalshi states (it keeps a
+   *  game open in case it runs late). `minutesToEnd` is 0 once that end has
+   *  passed while the market is still open. Trading runs until the close, so
+   *  order checks use `minutesToClose`. Absent on rows from an older engine. */
+  endsAt?: string | null;
+  minutesToEnd?: number | null;
+  endsBeforeClose?: boolean;
   /** Which Kalshi matching engine hosts this market. Since August 2026 there
    *  are several (0 general, 1 combos, 2 crypto, 3 tennis & baseball) and
    *  collateral is held PER SHARD — so a funded account can still be unable to
@@ -327,7 +336,13 @@ export interface TerminalPosition {
   title: string | null;
   eventTicker: string | null;
   side: MarketSideName;
+  /** Whole contracts, rounded DOWN: what a sell can be sized from. */
   contracts: number;
+  /** What Kalshi holds when it is not a whole number (10.6, 0.46): the cost
+   *  and the value are for all of it. null when `contracts` says it all. */
+  contractsExact?: number | null;
+  /** Why the part of a contract cannot be sold from the app. */
+  partNote?: string | null;
   /**
    * Average cost per contract in cents, RECONCILED against Kalshi's own fills
    * ledger — not against what we asked to pay. `null` when the fills that built
@@ -408,7 +423,15 @@ export interface TicketRequest {
  *  order costs and then sends the number back. */
 export interface TicketPreview extends TicketRequest {
   costUsd: number | null;
+  /** The fee if the order trades at once: the dearer case, and the one the
+   *  totals use. */
   feeUsd: number | null;
+  /** The fee if it waits and is filled later: nothing on most series, a
+   *  quarter of `feeUsd` on the big sports and Fed ones. */
+  feeRestingUsd?: number | null;
+  /** false = this series' own fee was not read; both are Kalshi's general
+   *  formula, an estimate. */
+  feeKnown?: boolean;
   totalUsd: number | null;
   maxPayoutUsd: number | null;
   maxProfitUsd: number | null;
@@ -950,18 +973,22 @@ export interface TerminalApi {
   /** Puts the client config — that agent's token included — on the
    *  clipboard from the main process. Returns only `{ ok }`: the renderer
    *  never holds a token. `agentId` defaults to the Default agent. */
-  mcpCopyConfig: (args: { client: McpClient; agentId?: string }) => Promise<{ ok: boolean }>;
+  mcpCopyConfig: (args: { client: ConfigTarget; agentId?: string }) => Promise<{ ok: boolean }>;
   /** curl + Python `requests` examples for the HTTP API, token included, put
    *  on the clipboard by main. Same rule as mcpCopyConfig: only `{ ok }` here. */
   mcpCopyHttpSnippet: (args?: { agentId?: string }) => Promise<{ ok: boolean }>;
-  /** One click: main merges this agent's server entry into Claude Desktop's
-   *  or Codex's own config file (timestamped backup first, every other entry
-   *  kept, an unreadable file refused). The renderer gets words and paths. */
-  mcpInstallConfig?: (args: { client: McpClient; agentId?: string }) => Promise<{
-    ok: boolean; message: string; files: string[]; backups: string[];
-  }>;
+  /** The AI apps on this computer, and whether each one holds a working entry
+   *  for this agent. */
+  mcpApps: (args: { agentId: string }) => Promise<AiAppState[]>;
+  /** Main writes (or takes out) this agent's entry in that app's own config
+   *  file: a dated backup first, everything else kept, a file with a mistake
+   *  in it refused. `message` says why when it did not work. */
+  mcpConnectApp: (args: { client: AiAppId; agentId: string }) => Promise<{ ok: boolean; message: string }>;
+  mcpDisconnectApp: (args: { client: AiAppId; agentId: string }) => Promise<{ ok: boolean; message: string }>;
+  /** llms.txt, for an AI that cannot connect: on the clipboard, or saved. */
+  aiGuide: (to: 'clipboard' | 'file') => Promise<{ ok: boolean; message?: string }>;
   /** Opens the folder that client reads its config from. Takes no path. */
-  mcpOpenConfigFolder?: (args: { client: McpClient }) => Promise<{ ok: boolean; message?: string }>;
+  mcpOpenConfigFolder: (args: { client: AiAppId }) => Promise<{ ok: boolean; message?: string }>;
   /** Close one agent's PAPER positions at the bid. Nothing live is touched. */
   agentsClosePaper?: (args: { agentId: string }) => Promise<{
     ok?: boolean; message?: string;
@@ -981,7 +1008,8 @@ export interface TerminalApi {
   autopilotStatus: () => Promise<AutopilotStatus>;
   /** Starts one run now (billed to the user's key). Budgets are re-checked. */
   autopilotRunNow: () => Promise<{ ok: boolean; message: string }>;
-  onMcpOrder: (cb: (d: { mode: McpTradeMode | 'action'; message: string }) => void) => () => void;
+  /** `approvalId`: only on a real order that waits for the user. */
+  onMcpOrder: (cb: (d: { mode: McpTradeMode | 'action'; message: string; approvalId?: number }) => void) => () => void;
   /** Agent clients seen this session (backend memory only — no network). */
   mcpSeen: () => Promise<McpSeen>;
   /** Every agent tool call, from the backend's one dispatcher. Throttled
@@ -1021,6 +1049,8 @@ export interface McpToolCallEvent {
   side: 'yes' | 'no' | null;
   /** Order tools: the trade mode the call ran under. */
   mode: 'paper' | 'live' | null;
+  /** place_order: it was queued for the user's OK, not sent. */
+  pending?: boolean;
   /** Events the backend's throttle dropped just before this one. */
   suppressed?: number;
   /** The named agent the caller's TOKEN resolved to (never what it claims). */
@@ -1033,6 +1063,7 @@ export interface McpSeen {
   clients: { client: string; firstAt: number; lastAt: number; calls: number; model: string | null; agentId?: string }[];
   /** Per named agent, this session: memory only. */
   agents?: { agentId: string; firstAt: number; lastAt: number; calls: number; clients: string[] }[];
+  server?: { running: boolean; error: string | null };
   now: number;
 }
 
@@ -1057,6 +1088,12 @@ export interface ForecastScore {
   diffMean: number | null;
   diffSe: number | null;
   verdict: ForecastVerdict;
+  /** Markets behind `nPaired`: the legs of one event count as one event.
+   *  Optional, like the next: an older backend does not send it. */
+  nPairedMarkets?: number;
+  /** Settled forecasts left out of the comparison because the market's bid
+   *  and ask were too far apart for their middle to be a price. */
+  nWideSpread?: number;
 }
 
 export interface ForecastRow {
@@ -1078,6 +1115,12 @@ export interface ForecastRow {
   resolvedAt: string | null;
   brierAi: number | null;
   brierMarket: number | null;
+  /** True when the quote was too wide to compare with (`marketMidCents` is
+   *  then null). Optional: an older backend does not send it. */
+  wideSpread?: boolean;
+  /** Where the quote it is scored against came from: the order book ('book',
+   *  'feed') or Kalshi's cached market page ('page'). Null: nobody said. */
+  quoteSource?: string | null;
 }
 
 export interface ForecastScoreboard {
@@ -1086,6 +1129,11 @@ export interface ForecastScoreboard {
   resolved: number;
   scoredMarkets: number;
   minScored: number;
+  /** Settled events needed before "ahead of the market" can be said (100),
+   *  and the widest bid-ask, in cents, whose middle counts as a price (10).
+   *  Optional: an older backend does not send them. */
+  minScoredAhead?: number;
+  maxSpreadCents?: number;
   overall: ForecastScore;
   bySource: (ForecastScore & { source: 'panel' | 'mcp' })[];
   buckets: { lo: number; hi: number; n: number; meanForecast: number; hitRate: number }[];
@@ -1124,13 +1172,6 @@ export interface ForecasterScore extends ForecastScore {
 // ── AI agents (MCP) ─────────────────────────────────────────────────────────
 
 export type McpTradeMode = 'off' | 'paper' | 'live';
-/** Every MCP client the AI Agents page offers. Mirrors mcp_server.CLIENTS:
- *  the backend builds each one's config (token included), main writes it. */
-export const MCP_CLIENTS = [
-  'claude-code', 'cursor', 'claude-desktop', 'codex', 'chatgpt', 'windsurf', 'gemini-cli', 'vscode', 'opencode',
-] as const;
-export type McpClient = typeof MCP_CLIENTS[number];
-
 export interface McpRails {
   maxOrderUsd: number;
   dailySpendUsd: number;

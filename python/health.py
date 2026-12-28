@@ -105,7 +105,7 @@ def kalshi_error_fix(env: str, err: BaseException) -> tuple[str, str]:
                 "check again. Kalshi's status page will say if it is down.")
     return (f"The signed read failed: {text[:160] or error_text(err)}",
             "Re-check the key under API Keys. If it persists, copy diagnostics "
-            "from the Logs page.")
+            "from Settings, Privacy & logs.")
 
 
 def check_kalshi(env: str, present: bool, auth_ok: bool, *,
@@ -136,7 +136,7 @@ def check_kalshi(env: str, present: bool, auth_ok: bool, *,
                    nav("api", "Open API Keys"), network=True, tested=True)
     if paper:
         return row("kalshi", label, OK,
-                   "Key saved. The app is in Paper mode, so nothing is signed with "
+                   "Key saved. The app is in Paper mode, so no request is signed with "
                    "it; Run checks tests it.", network=True)
     if auth_ok:
         return row("kalshi", label, OK,
@@ -240,7 +240,7 @@ def check_mcp(st: dict) -> dict:
         return row("mcp", "MCP server", FAIL,
                    st.get("lastError") or f"Not listening on 127.0.0.1:{port}.",
                    f"Another program may own port {port}. Find it with the command "
-                   f"below, or pick another port here and re-copy your client configs.",
+                   f"below, or pick another port here, then press Repair on each connected app.",
                    copy(port_owner_command(port or 0)))
     if not st.get("hasToken"):
         return row("mcp", "MCP server", FAIL, "Listening, but no token is saved.",
@@ -259,8 +259,7 @@ def check_mcp(st: dict) -> dict:
         return row("mcp", "MCP server", WARN,
                    f"Listening on 127.0.0.1:{port}. No client has connected this session."
                    + agents_txt,
-                   "Copy a client config from 'Connect a client' into Cursor, Claude "
-                   "or Codex, then restart that client.")
+                   "On AI Agents, press Connect next to your AI app, then restart that app.")
     return row("mcp", "MCP server", OK,
                f"Listening on 127.0.0.1:{port}. Last client: {seen['client']} at "
                f"{seen['at']} UTC." + agents_txt)
@@ -290,7 +289,7 @@ def check_http(st: dict, *, probed: bool = False, probe: Optional[dict] = None) 
     code = probe.get("status")
     if code == 401:
         return row("http", label, FAIL, "The server refused its own token (401).",
-                   "Rotate the token on this page, then re-copy every client config.",
+                   "Rotate the token on this page, then press Repair on each connected app.",
                    network=True, tested=True)
     return row("http", label, FAIL,
                f"No answer on 127.0.0.1:{st.get('port')}: {probe.get('error') or code}.",
@@ -419,7 +418,18 @@ def check_ws(stats: Optional[dict], *, authed: bool) -> dict:
                        f"Connected but silent for {age:.0f}s; quotes may be stale.",
                        "It reconnects by itself. If this persists, restart Krypt Trader.")
         return row("ws", label, OK,
-                   f"Connected ({stats.get('env')}), {stats.get('books', 0)} live books.")
+                   f"Connected ({'Paper, market data only' if stats.get('dataOnly') else stats.get('env')}), "
+                   f"{stats.get('books', 0)} live books.")
+    if stats.get("env") == "paper":
+        if not stats.get("paperOn"):
+            return row("ws", label, OFF,
+                       "Off in Paper: prices come from Kalshi's public pages, read a few times a second at most.",
+                       "With a Kalshi key saved, switch on \"Live Kalshi data in Paper\" "
+                       "(Settings) for the live order book and the real settlement index.")
+        return row("ws", label, WARN, "Live Kalshi data in Paper is on, and the connection is not up.",
+                   "It retries by itself. It needs a saved Kalshi key that Kalshi accepts; "
+                   "a VPN or firewall blocking wss:// connections is the other usual cause.",
+                   nav("api", "Open API Keys"))
     if not authed:
         return row("ws", label, WARN, "Not connected: the feed needs verified Kalshi credentials.",
                    "Fix the Kalshi row first. Prices fall back to REST meanwhile.",

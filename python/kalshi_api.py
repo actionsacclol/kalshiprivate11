@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import random
+from contextvars import ContextVar
 from decimal import Decimal
 import re
 from typing import Any, Optional
@@ -12,7 +14,9 @@ import uuid
 import httpx
 
 import kalshi_auth
+import kalshi_fees
 import kalshi_ws
+import latency
 from kalshi_auth import sign_headers, get_env, sync_server_time, ENV_LOCK, PAPER
 
 logger = logging.getLogger(__name__)
@@ -183,6 +187,12 @@ _signed_client: Optional[httpx.AsyncClient] = None
 _signed_env: str = ""
 
 
+# When the latest attempt of the current task's signed request left. A caller
+# that times an order needs this, not when it called: the waits between retries
+# are not the speed of the order.
+_sent_at: ContextVar[Optional[float]] = ContextVar("kalshi_sent_at", default=None)
+
+
 async def _get_pub_client() -> httpx.AsyncClient:
     global _pub_client
     if _pub_client is None or _pub_client.is_closed:
@@ -259,6 +269,17 @@ class KalshiTruncatedResult(Exception):
 
 
 
+def _wait_after_429(resp, default: float) -> float:
+    """Seconds to wait. Kalshi's own limiter sends no Retry-After, only how long
+    until the budget is full again."""
+    for name in ("retry-after", "x-ratelimit-reset"):
+        try:
+            return min(max(0.0, float(resp.headers[name])) + random.uniform(0.05, 0.25), 10.0)
+        except (KeyError, ValueError):
+            continue
+    return default
+
+
 async def _pub_get(url: str, params: dict | None = None) -> Any:
     """Public GET, or None. See `_pub_get_ex` when the caller needs to tell a
     404 apart from a failure."""
@@ -283,7 +304,11 @@ async def _pub_get_ex(url: str, params: dict | None = None) -> tuple[Any, Option
         t0 = time.monotonic()
         try:
             client = await _get_pub_client()
+            t_send = time.time()
             resp = await client.get(url, params=params)
+            # A cached answer carries the date of whoever asked first.
+            if "hit" not in resp.headers.get("x-cache", "").lower() and "age" not in resp.headers:
+                kalshi_auth.note_date(t_send, time.time(), resp.headers.get("date"))
             note_call(
                 host, ok=resp.status_code < 400,
                 ms=(time.monotonic() - t0) * 1000,
@@ -291,8 +316,7 @@ async def _pub_get_ex(url: str, params: dict | None = None) -> tuple[Any, Option
             )
             last_status = resp.status_code
             if resp.status_code == 429:
-                wait = float(resp.headers.get("retry-after", 5))
-                await asyncio.sleep(min(wait, 10))
+                await asyncio.sleep(_wait_after_429(resp, 5.0))
                 continue
             if resp.status_code >= 500 and attempt < MAX_RETRIES:
                 await asyncio.sleep(RETRY_BACKOFF * attempt)
@@ -431,6 +455,28 @@ async def fetch_all_open_markets(max_pages: int = 10) -> list:
     return out
 
 
+def _with_taker_side(rows: list) -> list:
+    """Public trade rows with `taker_side` filled in from its replacements.
+
+    Kalshi deprecated `taker_side` for `taker_outcome_side` (the same yes/no)
+    and `taker_book_side` (bid = yes, ask = no): order_direction.md, "will not
+    be removed before May 28, 2026", a date that has passed. The whale scanner
+    and the terminal tape read the old name off these rows with no fallback, so
+    on the day it goes every REST print has no side: no whale alert, no flow
+    count, and nothing raised. REST is the only tape a Paper account has.
+    Filled here, once, so every reader of these four lists gets it. A row that
+    carries none of the three is left as it came: its side is unknown."""
+    for t in rows:
+        if not isinstance(t, dict) or t.get("taker_side"):
+            continue
+        side = t.get("taker_outcome_side") or {
+            "bid": "yes", "ask": "no",
+        }.get(str(t.get("taker_book_side") or "").lower())
+        if side:
+            t["taker_side"] = side
+    return rows
+
+
 async def fetch_recent_trades(limit: int = 1000) -> list | None:
     """The public tape, or None when the endpoint did not answer.
 
@@ -441,7 +487,19 @@ async def fetch_recent_trades(limit: int = 1000) -> list | None:
     data = await _pub_get(f"{PUBLIC_BASE}/markets/trades", params={"limit": limit})
     if not isinstance(data, dict):
         return None
-    return data.get("trades", []) or []
+    return _with_taker_side(data.get("trades", []) or [])
+
+
+async def fetch_trades_page(cursor: str = "") -> tuple[list, str] | None:
+    """One page of the public tape, newest first, and the cursor to the one
+    before it. None when the endpoint did not answer."""
+    params: dict = {"limit": 1000}
+    if cursor:
+        params["cursor"] = cursor
+    data = await _pub_get(f"{PUBLIC_BASE}/markets/trades", params=params)
+    if not isinstance(data, dict):
+        return None
+    return _with_taker_side(data.get("trades") or []), data.get("cursor") or ""
 
 
 async def fetch_trades_for_market(ticker: str, limit: int = 100) -> list | None:
@@ -454,17 +512,46 @@ async def fetch_trades_for_market(ticker: str, limit: int = 100) -> list | None:
     )
     if not isinstance(data, dict):
         return None
-    return data.get("trades", []) or []
+    return _with_taker_side(data.get("trades", []) or [])
+
+
+async def fetch_trades_since(ticker: str, since_sec: int, pages: int = 2) -> list | None:
+    """ONE market's public trades from `since_sec` on, newest first (unsigned;
+    Kalshi does not cache this list, read 2026-12-25). None when a page did
+    not answer: a list with a hole in it must not be counted as the list. A
+    list longer than `pages` thousand comes back without its oldest part."""
+    out: list = []
+    cursor = ""
+    for _ in range(max(1, int(pages))):
+        params: dict = {"ticker": ticker, "limit": 1000, "min_ts": int(since_sec)}
+        if cursor:
+            params["cursor"] = cursor
+        data = await _pub_get(f"{PUBLIC_BASE}/markets/trades", params=params)
+        if not isinstance(data, dict):
+            return None
+        rows = data.get("trades") or []
+        out.extend(rows)
+        cursor = data.get("cursor") or ""
+        if not cursor or len(rows) < 1000:
+            break
+    return _with_taker_side(out)
 
 
 async def fetch_events(
     status: str = "open", limit: int = 200, cursor: str = "",
-    with_nested_markets: bool = False,
+    with_nested_markets: bool = False, *,
+    series_ticker: str = "", event_tickers: Optional[list] = None,
 ) -> tuple[list, str] | None:
     """One page of events. `with_nested_markets` is what makes /events usable
     as a discovery sweep: it returns each event's markets inline, so one
     request covers ~8 real markets instead of one, and the auto-generated
-    multivariate parlay shards that dominate /markets never appear."""
+    multivariate parlay shards that dominate /markets never appear.
+
+    `series_ticker` and `event_tickers` narrow it to one series or to named
+    events (Kalshi's `tickers` parameter here takes EVENT tickers). A series
+    Kalshi does not have answers 200 with no events (read 2026-12-25), so a
+    guessed name is an empty page, not a failure. Both are ticker characters
+    only: a caller's words never become anything but a filter value."""
     params: dict = {"limit": min(limit, 200)}
     if status:
         params["status"] = status
@@ -472,6 +559,14 @@ async def fetch_events(
         params["cursor"] = cursor
     if with_nested_markets:
         params["with_nested_markets"] = "true"
+    series_ticker = re.sub(r"[^A-Z0-9._\-]", "", str(series_ticker or "").upper())[:48]
+    if series_ticker:
+        params["series_ticker"] = series_ticker
+    wanted = [re.sub(r"[^A-Z0-9._\-]", "", str(t or "").upper())[:80]
+              for t in (event_tickers or [])]
+    wanted = [t for t in wanted if t][:100]
+    if wanted:
+        params["tickers"] = ",".join(wanted)
     data = await _pub_get(f"{PUBLIC_BASE}/events", params=params)
     if not isinstance(data, dict):
         # None, not ([], "") — an outage must not be indistinguishable from
@@ -480,28 +575,68 @@ async def fetch_events(
         # confident "0 markets" for the whole TTL and reset the 429 park on
         # the way (the gate reads a non-None return as success).
         return None
-    return data.get("events", []) or [], data.get("cursor", "")
+    events = data.get("events", []) or []
+    for ev in events:
+        kalshi_fees.note_event(ev)      # an event can carry its own fee
+    return events, data.get("cursor", "")
 
 
-async def fetch_markets_closing_before(
-    max_close_ts: int, min_close_ts: int = 0, limit: int = 200,
-) -> list | None:
-    """Markets closing inside a time window, filtered SERVER-side.
+async def fetch_markets_closing_page(
+    max_close_ts: int, min_close_ts: int = 0, cursor: str = "",
+) -> tuple[list, str] | None:
+    """One page of the open markets closing inside a time window, filtered
+    SERVER-side, and the cursor to the next page ("" on the last one). None
+    when Kalshi did not answer.
 
-    Verified honored (probe 2026-08-24), and it returns real listed markets
-    rather than the multivariate parlay shards — which is why "closing soon"
-    is a query here rather than a client-side rank over a sweep."""
-    params: dict = {"status": "open", "limit": min(int(limit), 1000),
+    This list is sorted by close time LATEST first and comes a thousand at a
+    time. The function it replaces read page 1 and dropped the cursor, so
+    whenever a window held more than a thousand markets the ones it never saw
+    were the ones closing NEXT: measured 2026-12-25, page 1 of the next six
+    hours ended 9 to 43 minutes out and the hourly BTC and ETH markets and
+    every 15-minute market sat on pages 3 to 6. Callers follow the cursor.
+
+    `mve_filter=exclude` keeps the multivariate combos out (0 KXMVE rows with
+    it, 94 to 117 in a page without, same day): the old note here that this
+    query returns no combos stopped being true, and they fill pages."""
+    params: dict = {"status": "open", "limit": 1000, "mve_filter": "exclude",
                     "max_close_ts": int(max_close_ts)}
     if min_close_ts:
         params["min_close_ts"] = int(min_close_ts)
+    if cursor:
+        params["cursor"] = cursor
     data = await _pub_get(f"{PUBLIC_BASE}/markets", params=params)
     if not isinstance(data, dict):
         return None
-    return data.get("markets", []) or []
+    return data.get("markets", []) or [], data.get("cursor") or ""
 
 
 _series_cache: dict[str, dict] = {}
+
+
+async def fetch_search_tags() -> dict | None:
+    """Kalshi's own tags, by category: {"Sports": ["Basketball", ...], ...}.
+    4.6 KB, public (read 2026-12-26). None = not read."""
+    data = await _pub_get(f"{PUBLIC_BASE}/search/tags_by_categories")
+    got = data.get("tags_by_categories") if isinstance(data, dict) else None
+    return got if isinstance(got, dict) else None
+
+
+async def fetch_series_tagged(tag: str) -> list | None:
+    """The series Kalshi files under one of ITS tags, with each series' total
+    volume: 21 KB for "Nasdaq", 74 KB for "Daily temperature", 1.3 MB for
+    "Basketball" (read 2026-12-26). The tag is a value from fetch_search_tags,
+    never a caller's words, and only ever a filter value on the fixed host.
+    None = not read."""
+    tag = re.sub(r"[^A-Za-z0-9 &'\-]", "", str(tag or ""))[:48].strip()
+    if not tag:
+        return []
+    data = await _pub_get(f"{PUBLIC_BASE}/series", params={"tags": tag, "include_volume": "true"})
+    if not isinstance(data, dict):
+        return None
+    series = data.get("series") or []
+    for s in series:
+        kalshi_fees.note_series(s)      # the record says what the series charges
+    return series
 
 
 async def fetch_series(series_ticker: str) -> dict | None:
@@ -513,7 +648,45 @@ async def fetch_series(series_ticker: str) -> dict | None:
     s = data.get("series", data)
     if len(_series_cache) < 5000:
         _series_cache[series_ticker] = s
+    # The series record is where Kalshi says what it charges (kalshi_fees).
+    kalshi_fees.note_series(s if not isinstance(s, dict) or s.get("ticker")
+                            else {**s, "ticker": series_ticker})
     return s
+
+
+# Kalshi's "live data" for one event: for a crypto event the last hour of the
+# number it settles on (see kalshi_index). In Kalshi's API reference with no
+# security requirement. 160 KB, so one try with a deadline and no retry: the
+# caller decides when another read is worth that much.
+_LIVE_DATA_DEADLINE_SEC = 6.0
+_EVENT_TICKER_RE = re.compile(r"^[A-Za-z0-9._-]{3,80}$")
+
+
+async def fetch_event_live_data(event_ticker: str) -> Optional[tuple[Optional[dict], int, int]]:
+    """(the answer's `live_data` or None, bytes received, HTTP status), or None
+    when nothing came back in time. The ticker is ticker characters only: it
+    becomes part of the address."""
+    if not _EVENT_TICKER_RE.match(str(event_ticker or "")):
+        return None
+    url = f"{PUBLIC_BASE}/live_data/events/{event_ticker}"
+    host, t0 = _host_of(url), time.monotonic()
+    try:
+        client = await _get_pub_client()
+        resp = await asyncio.wait_for(client.get(url), timeout=_LIVE_DATA_DEADLINE_SEC)
+    except (httpx.HTTPError, asyncio.TimeoutError) as e:
+        note_call(host, ok=False, ms=(time.monotonic() - t0) * 1000, error=f"{type(e).__name__}: {e}")
+        return None
+    note_call(host, ok=resp.status_code < 400, ms=(time.monotonic() - t0) * 1000,
+              error="" if resp.status_code < 400 else f"HTTP {resp.status_code}")
+    size = len(resp.content or b"")
+    if resp.status_code != 200:
+        return None, size, resp.status_code
+    try:
+        data = resp.json()
+    except Exception:
+        return None, size, resp.status_code
+    live = data.get("live_data") if isinstance(data, dict) else None
+    return (live if isinstance(live, dict) else None), size, resp.status_code
 
 
 async def fetch_event(event_ticker: str, with_nested: bool = True) -> dict | None:
@@ -525,12 +698,61 @@ async def fetch_event(event_ticker: str, with_nested: bool = True) -> dict | Non
     if not isinstance(data, dict):
         return None
     ev = data.get("event", data)
+    kalshi_fees.note_event(ev)
     if with_nested and isinstance(ev, dict) and "markets" not in ev:
         # Some responses put the markets alongside the event, not inside it.
         mk = data.get("markets")
         if isinstance(mk, list):
             ev = {**ev, "markets": mk}
     return ev
+
+
+def order_direction(o: Any) -> dict:
+    """Which way one of the account's own Orders points:
+    {"side": yes|no|None, "action": buy|sell|None, "outcome": yes|no|None}.
+    A part the row does not settle is None, never a default.
+
+    Kalshi deprecated an Order's `side` and `action` for `outcome_side`
+    (yes|no) and `book_side` (bid = yes, ask = no): order_direction.md, "will
+    not be removed before May 28, 2026", a date that has passed. The terminal
+    read only the old pair and defaulted a missing one to "buy yes", so on the
+    day they go a resting SELL of YES at 30c lists as "buy yes" and the rules'
+    over-sell guard, which counts resting sells, skips every one of them.
+
+    The two new fields are ONE bit, the outcome the order is long ("buy-yes
+    and sell-no produce 'yes'; buy-no and sell-yes produce 'no'"). They do not
+    say buy or sell, because on Kalshi's book those are the same order. So:
+
+      * outcome: `outcome_side`, else `book_side`, else worked out from the
+        old pair.
+      * action: only the old `action` says it. Without it, None.
+      * side (the contract bought or sold): the outcome for a buy, the other
+        one for a sell. Worked out from the outcome when there is one, as
+        trader._fill_contract_side does for fills, whose deprecated `side`
+        follows the outcome and once booked a sell of YES at 1c as NO at 99c.
+        Without an action, None.
+
+    A caller that must not over-sell treats action None as "may be a sell":
+    an order long one outcome takes contracts off a position in the other."""
+    if not isinstance(o, dict):
+        return {"side": None, "action": None, "outcome": None}
+    other = {"yes": "no", "no": "yes"}
+    outcome = str(o.get("outcome_side") or "").lower()
+    if outcome not in other:
+        outcome = {"bid": "yes", "ask": "no"}.get(
+            str(o.get("book_side") or "").lower())
+    action = str(o.get("action") or "").lower()
+    action = action if action in ("buy", "sell") else None
+    old_side = str(o.get("side") or "").lower()
+    old_side = old_side if old_side in other else None
+    if action is None:
+        return {"side": None, "action": None, "outcome": outcome}
+    if outcome is None:
+        if old_side is None:
+            return {"side": None, "action": None, "outcome": None}
+        outcome = old_side if action == "buy" else other[old_side]
+    side = outcome if action == "buy" else other[outcome]
+    return {"side": side, "action": action, "outcome": outcome}
 
 
 async def fetch_orders(
@@ -708,6 +930,7 @@ async def _signed_request(
             )
         if cur_env == PAPER:
             raise _paper_mode_error()
+        _sent_at.set(time.time())
         headers = sign_headers(method, signed_path)
         client = await _get_signed_client()
         signed_host = _host_of(_TRADE_BASES[env0])
@@ -992,6 +1215,7 @@ _series_shard: dict[str, int] = {}
 def _note_shard(m: Any) -> None:
     if not isinstance(m, dict):
         return
+    kalshi_fees.note_market(m)          # a fee waiver is on the market record
     idx = m.get("exchange_index")
     if idx is None:
         return
@@ -1140,6 +1364,58 @@ LOCATION_ATTESTATION_HELP = (
     "then send the order again. Nothing was placed.")
 
 
+# Kalshi's 409 codes that have a plain answer (order_errors.md and
+# maintenance_and_pauses.md, read 2026-12-25). Every Thursday from 3 to 5 AM
+# New York time new orders come back `trading_is_paused`; the terminal showed
+# Kalshi's own short message, which does not say that it ends by itself or
+# that cancels still go through. Matched on the code, never on the wording.
+_REFUSAL_TEXT = {
+    "trading_is_paused": (
+        "Kalshi has paused trading. It does this every Thursday from 3 to 5 AM "
+        "New York time for maintenance. New orders are refused until it "
+        "reopens; cancels still work."),
+    "exchange_is_paused": (
+        "Kalshi's exchange is paused, so it refuses every order request, "
+        "cancels included. Try again when it reopens."),
+    "order_in_progress": (
+        "Kalshi is still processing an order with this id. Do not send it "
+        "again; check your resting orders."),
+    "order_already_exists": (
+        "Kalshi already has an order with this id. Do not send it again; "
+        "check your resting orders."),
+}
+
+# The two of them that say an order with OUR client id is at Kalshi, or on its
+# way in: the answer to a retry of a send whose first reply was lost. Neither
+# response carries the order, and a new order takes 1 to 3 seconds to show in
+# the lists, so a lookup that finds nothing does not make it a rejection.
+MAYBE_PLACED_CODES = ("order_in_progress", "order_already_exists")
+
+
+def rejection_code(err: Exception) -> str:
+    """Kalshi's error code for a refused request, lower case, or "".
+
+    Read from `error.code`; if the body has another shape (the 409 bodies are
+    signed-only and were not seen), the known codes are looked for in it."""
+    if not isinstance(err, KalshiAPIError):
+        return ""
+    body = err.body
+    inner = body.get("error") if isinstance(body, dict) else None
+    code = ""
+    if isinstance(inner, dict):
+        code = str(inner.get("code") or "")
+    elif isinstance(body, dict):
+        code = str(body.get("code") or "")
+    code = code.strip().lower()
+    if code:
+        return code
+    text = str(body).lower()
+    for known in _REFUSAL_TEXT:
+        if known in text:
+            return known
+    return ""
+
+
 def rejection_text(err: Exception) -> str:
     """Kalshi's own words for a rejected request, not the HTTP dump around them.
 
@@ -1162,6 +1438,9 @@ def rejection_text(err: Exception) -> str:
         msg = inner
     if "location" in f"{code} {msg}".lower() and "attest" in f"{code} {msg}".lower():
         return LOCATION_ATTESTATION_HELP
+    known = _REFUSAL_TEXT.get(rejection_code(err))
+    if known:
+        return known
     msg = msg.strip()
     if msg:
         return msg if msg.endswith((".", "!", "?")) else msg + "."
@@ -1350,6 +1629,12 @@ async def get_order(order_id: str, *, pin_env: str | None = None) -> dict:
     )
 
 
+# Kalshi accepts an order before its order lists show it: a real order read back
+# straight away answered 404, and on 2026-12-24 it took 1 to 3 seconds to appear.
+# One look proves nothing.
+LOOKUP_WAITS_SEC = (0.0, 0.3, 0.7, 1.5, 3.0)
+
+
 async def find_order_by_client_id(
     client_order_id: str, *, ticker: str = "", limit: int = 200,
     pin_env: str | None = None,
@@ -1358,7 +1643,8 @@ async def find_order_by_client_id(
     response was lost (timeout / dropped connection): the order may be live on
     Kalshi even though place_limit_order raised, and booking it as 'error'
     would leave an untracked real-money position. Returns the order dict or
-    None when no order with that client id exists.
+    None when no order with that client id exists, after looking for longer than
+    a new order takes to show up: callers send again on None.
 
     Pass pin_env=<env the order was placed under> so an env switch mid-lookup
     aborts (env_changed) instead of silently querying the OTHER account —
@@ -1368,11 +1654,13 @@ async def find_order_by_client_id(
     params: dict = {"limit": int(limit)}
     if ticker:
         params["ticker"] = ticker
-    data = await _signed_request("GET", "/portfolio/orders", params=params, pin_env=pin_env)
-    orders = (data.get("orders") if isinstance(data, dict) else data) or []
-    for o in orders:
-        if isinstance(o, dict) and str(o.get("client_order_id") or "") == str(client_order_id):
-            return o
+    for wait in LOOKUP_WAITS_SEC:
+        await asyncio.sleep(wait)
+        data = await _signed_request("GET", "/portfolio/orders", params=params, pin_env=pin_env)
+        orders = (data.get("orders") if isinstance(data, dict) else data) or []
+        for o in orders:
+            if isinstance(o, dict) and str(o.get("client_order_id") or "") == str(client_order_id):
+                return o
     return None
 
 
@@ -1454,6 +1742,44 @@ def _normalize_orderbook(raw: Any) -> dict:
     return out
 
 
+def _orderbook_was_read(raw: Any) -> bool:
+    """Does this order book answer really say who stands in the book?
+
+    _normalize_orderbook turns anything it does not know into "nobody there":
+    ladders under a name it has not seen, ladders that are null, levels it
+    cannot parse. For a paper fill that only means no fill. But a held REAL
+    position is now priced on this answer before the market page
+    (crypto15m_trader.real_quote), and an empty book there means "judge
+    nothing": had Kalshi renamed a key once more (it has: `orderbook` became
+    `orderbook_fp`, `yes` became `yes_dollars`), every real stop with a quiet
+    ticker would have been switched off without a word. So "empty" is only
+    what Kalshi writes for it, a list that is there and has nothing in it
+    (`"yes_dollars": []`, read from its public answers 2026-12-24, also for a
+    market that has closed). Anything else is a book that could not be read,
+    and the caller goes to its next source."""
+    if not isinstance(raw, dict):
+        return False
+    book = raw.get("orderbook") or raw.get("orderbook_fp") or raw
+    if not isinstance(book, dict):
+        return False
+    lists = 0
+    for side in ("yes", "no"):
+        levels = book.get(side)
+        if levels is None:
+            levels = book.get(f"{side}_dollars")
+        if levels is None:
+            continue              # left out or null: this side says nothing
+        if not isinstance(levels, list):
+            return False
+        lists += 1
+        for lvl in levels:
+            try:                  # what _normalize_orderbook needs of a level
+                float(lvl[0]), float(lvl[1]) if len(lvl) > 1 else 0.0
+            except (TypeError, ValueError, IndexError, KeyError):
+                return False      # a level in a form nobody here can read
+    return lists > 0
+
+
 async def read_orderbook(ticker: str) -> Optional[dict]:
     """The order book, or None when NO book could be read at all.
 
@@ -1489,6 +1815,126 @@ async def read_orderbook(ticker: str) -> Optional[dict]:
 async def get_orderbook(ticker: str) -> dict:
     book = await read_orderbook(ticker)
     return book if book is not None else {"yes": [], "no": []}
+
+
+# A price that takes longer than this to arrive is no longer "now", and the 15m
+# pass that waits for it also runs the stops. It is the limit for the WHOLE
+# read: httpx's own timeout counts each wait on the wire apart, so an answer
+# that dribbled in piece by piece held a pass for 15 s (measured against a slow
+# local server) and was then used as a current price.
+_TOP_DEADLINE_SEC = 3.0
+_TOP_TIMEOUT = httpx.Timeout(_TOP_DEADLINE_SEC)
+# Kalshi does not cache the order book today. If it ever does, an answer older
+# than this is not a current price.
+_TOP_MAX_AGE_SEC = 2.0
+# After a 429 nobody asks for a top of book again before this (monotonic).
+_top_parked_until = 0.0
+# Monotonic time of the last warning about an answer that could not be read.
+_top_unread_warned = -1e9
+
+
+# Kalshi answers depth 1 to 100 and refuses 101 with a 400 (measured unsigned,
+# 2026-12-25). 100 is NOT the whole book: one side held 272 levels near a close.
+BOOK_DEPTH_MAX = 100
+
+
+def _top_of(book: dict, read_ms: int, depth: int = 1) -> dict:
+    bid, bid_size = max(book["yes"], default=(None, None))
+    no, ask_size = max(book["no"], default=(None, None))
+    top = {"yes_bid_cents": bid, "yes_ask_cents": None if no is None else round(100 - no, 1),
+           "yes_bid_size": bid_size, "yes_ask_size": ask_size, "read_ms": read_ms}
+    if depth > 1:
+        # Both ladders hold BIDS: a NO bid at 40c is a YES offer at 60c
+        # (paper_book._levels). `cut`: the ladder may go on below its last
+        # level here. An answer of exactly `depth` levels cannot be told from a
+        # longer book, so it counts as cut.
+        top["levels"] = {side: [[float(p), float(n)] for p, n in
+                                sorted(book[side], reverse=True)[:depth]]
+                         for side in ("yes", "no")}
+        top["cut"] = {side: len(book[side]) >= depth for side in ("yes", "no")}
+    return top
+
+
+async def fetch_top_of_book(ticker: str, *, deadline_sec: float = _TOP_DEADLINE_SEC,
+                            depth: Optional[int] = None) -> Optional[dict]:
+    """The best bid and ask of a market right now, with the contracts there:
+    {yes_bid_cents, yes_ask_cents, yes_bid_size, yes_ask_size, read_ms}. A side
+    nobody quotes is None; read_ms is the engine-clock time of the answer.
+    Returns None when no current book could be read, and then there is NO
+    current price: never fill the gap from the market list.
+
+    `depth` (Paper's fills): with more than 1 the SAME one request asks for that
+    many price levels a side (BOOK_DEPTH_MAX at most) and the answer also has
+    `levels` {"yes": [[cents, contracts], ...], "no": [...]}, the bids of each
+    ladder best first with Kalshi's own fractional sizes, and `cut` (see
+    _top_of). A paper order filled in full at the best price whatever size was
+    there, because the best level was all anybody read. Not given, it is
+    BOOK_DEPTH_MAX in a Paper account, where every read is for a paper fill,
+    and 1 in Live: there the request and the answer are what they always were,
+    for every real-money caller. (A Live account's paper runner names its own.)
+
+    The market list (and the single-market page) are cached and came out about
+    25 s behind the order book (measured 2026-12-24: list 44/45c while the book
+    and the trades of that second were 33/34c). Only the order book was current.
+    It is public, so Paper reads it unsigned. One try and no retry: a late
+    answer is not a current price, and after a 429 it stays away for as long as
+    Kalshi asks. The whole read has _TOP_DEADLINE_SEC: an answer that is not
+    complete by then is dropped and counted as a failed read. `deadline_sec`
+    can only shorten that (the Live 15m pass waits less: its stops come next)."""
+    global _top_parked_until, _top_unread_warned
+    if depth is None:
+        depth = BOOK_DEPTH_MAX if kalshi_auth.is_paper() else 1
+    depth = max(1, min(int(depth), BOOK_DEPTH_MAX))
+    wb = kalshi_ws.orderbook(ticker)
+    if wb is not None and (wb["yes"] or wb["no"]):
+        return _top_of(wb, latency.engine_now_ms(), depth)
+    if time.monotonic() < _top_parked_until:
+        return None
+    deadline = max(0.1, min(float(deadline_sec), _TOP_DEADLINE_SEC))
+    url = f"{PUBLIC_BASE}/markets/{ticker}/orderbook"
+    host, t0 = _host_of(url), time.monotonic()
+    try:
+        client = await _get_pub_client()
+        t_send = time.time()
+        # The top level is all a real-money caller reads, and a busy book is
+        # 200 levels. Paper asks for the levels its order could trade with.
+        resp = await asyncio.wait_for(
+            client.get(url, params={"depth": depth}, timeout=_TOP_TIMEOUT),
+            timeout=deadline)
+    except (httpx.HTTPError, asyncio.TimeoutError) as e:
+        # A late or broken answer is no price at all. wait_for has already
+        # cancelled the request, so what arrives after the deadline is unread.
+        late = isinstance(e, asyncio.TimeoutError) and not isinstance(e, httpx.HTTPError)
+        note_call(host, ok=False, ms=(time.monotonic() - t0) * 1000,
+                  error=f"TimeoutError: no complete answer in {deadline:g} s"
+                  if late else f"{type(e).__name__}: {e}")
+        return None
+    note_call(host, ok=resp.status_code < 400, ms=(time.monotonic() - t0) * 1000,
+              error="" if resp.status_code < 400 else f"HTTP {resp.status_code}")
+    if resp.status_code == 429:
+        _top_parked_until = time.monotonic() + _wait_after_429(resp, 5.0)
+        return None
+    if resp.status_code != 200:
+        return None
+    try:
+        age = float(resp.headers.get("age") or 0.0)
+        raw = resp.json()
+    except Exception:
+        return None
+    if age > _TOP_MAX_AGE_SEC or not isinstance(raw, dict) or not (
+            isinstance(raw.get("orderbook_fp"), dict) or isinstance(raw.get("orderbook"), dict)):
+        return None
+    if not _orderbook_was_read(raw):
+        # Not "nobody there": see _orderbook_was_read. Said once a minute, so a
+        # changed answer is found in the log and not by a stop that never fired.
+        if time.monotonic() - _top_unread_warned > 60.0:
+            _top_unread_warned = time.monotonic()
+            logger.warning(f"order book of {ticker} came in a form that cannot be read "
+                           "(no price ladder in it); treated as not read")
+        return None
+    if "hit" not in resp.headers.get("x-cache", "").lower() and "age" not in resp.headers:
+        kalshi_auth.note_date(t_send, time.time(), resp.headers.get("date"))
+    return _top_of(_normalize_orderbook(raw), latency.engine_now_ms() - round(age * 1000), depth)
 
 
 ORDERS_V2_PATH = "/portfolio/events/orders"
@@ -1575,9 +2021,12 @@ async def place_limit_order(
     # position, and nothing may stand in front of an exit. Never raises.
     shard_note = None
     if action != "buy":
+        sent = time.time()
+        _sent_at.set(None)
         res = await _signed_request(
             "POST", ORDERS_V2_PATH, json=body, timeout=HOT_TIMEOUT, pin_env=env0,
         )
+        latency.note_order(_sent_at.get() or sent, time.time(), res)
         return res
     import shard_rail  # deferred: shard_rail imports this module
     coid = body["client_order_id"]
@@ -1593,14 +2042,38 @@ async def place_limit_order(
             env1 = get_env()
         if env1 != env0:
             raise _scope_changed_error(env0, env1)
+        sent = time.time()
+        _sent_at.set(None)
         res = await _signed_request(
             "POST", ORDERS_V2_PATH, json=body, timeout=HOT_TIMEOUT, pin_env=env0,
         )
+        latency.note_order(_sent_at.get() or sent, time.time(), res)
     finally:
         shard_rail.mark_sent(coid)
     if shard_note and isinstance(res, dict):
         res["krypt_shard_note"] = shard_note
     return res
+
+
+async def place_probe_order(ticker: str, *, pin_env: str, client_order_id: str,
+                            expires_at: int) -> dict:
+    """One 1c, one-contract YES bid for the speed test (latency.py), nothing else.
+
+    Not place_limit_order: that path may move collateral between shards, and a
+    test must never move the user's money. Price and size are fixed here so no
+    caller can turn this into a second way to trade. No retry: a retry would be
+    timed as one slow order."""
+    async with ENV_LOCK:
+        env0 = get_env()
+    if pin_env != env0:
+        raise _scope_changed_error(pin_env, env0)
+    return await _signed_request("POST", ORDERS_V2_PATH, json={
+        "ticker": ticker, "client_order_id": client_order_id,
+        "side": "bid", "count": "1.00", "price": "0.0100",
+        "time_in_force": "good_till_canceled", "expiration_time": int(expires_at),
+        "post_only": True, "self_trade_prevention_type": "taker_at_cross",
+        "exchange_index": -1,
+    }, timeout=HOT_TIMEOUT, pin_env=env0, retry=False)
 
 
 async def cancel_order(order_id: str, *, ticker: str | None = None,

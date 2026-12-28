@@ -21,12 +21,6 @@ const app = vi.hoisted(() => ({ value: {} as Record<string, unknown> }));
 const toast = vi.hoisted(() => ({ success: vi.fn(), error: vi.fn(), warn: vi.fn(), info: vi.fn(), push: vi.fn() }));
 vi.mock('../src/state/AppStateProvider', () => ({ useApp: () => app.value }));
 vi.mock('../src/state/ToastProvider', () => ({ useToast: () => toast }));
-vi.mock('../src/components/KalshiKeyWizard', () => ({
-  KalshiKeyWizard: ({ onSkip }: { onSkip?: () => void }) => <button type="button" onClick={onSkip}>wizard-skip</button>,
-}));
-vi.mock('../src/components/AutopilotQuickstart', () => ({
-  AutopilotQuickstart: ({ onSkip }: { onSkip?: () => void }) => <button type="button" onClick={onSkip}>quickstart-skip</button>,
-}));
 
 describe('autoOnboarding', () => {
   it('first run, after an update, or nothing', () => {
@@ -87,13 +81,14 @@ describe('GuideHost after an update', () => {
         onMcpToolCall: vi.fn(() => () => {}),
         mcpSeen: vi.fn(async () => ({ clients: [] })),
         mcpCopyConfig: vi.fn(async () => ({ ok: true })),
+        mcpApps: vi.fn(async () => []),
       },
     };
     (window as unknown as { krypt: unknown }).krypt = krypt;
   });
   const flush = async (): Promise<void> => { await act(async () => { await Promise.resolve(); }); };
   const host = (setPage = vi.fn(), update = true) => (
-    <GuideHost needsOnboarding={false} needsUpdateOnboarding={update} setPage={setPage}><div>app</div></GuideHost>
+    <GuideHost needsOnboarding={false} needsUpdateOnboarding={update} page="terminal" setPage={setPage}><div>app</div></GuideHost>
   );
 
   it('opens by itself as a replay that says why, and closing it marks it seen and writes nothing else', async () => {
@@ -114,11 +109,9 @@ describe('GuideHost after an update', () => {
   it('finishing it keeps the user on their page and offers the (new) tour once', async () => {
     const setPage = vi.fn();
     render(host(setPage));
-    fireEvent.click(screen.getByTestId('onboarding-continue')); // welcome
     fireEvent.click(screen.getByTestId('onboarding-continue')); // disclaimer, already accepted
     await flush();
-    fireEvent.click(screen.getByRole('button', { name: 'Skip' })); // agent step
-    fireEvent.click(screen.getByTestId('onboarding-start-paper')); // Paper, already on it
+    fireEvent.click(screen.getByRole('button', { name: 'Skip' })); // the AI step
     await flush();
     expect(screen.queryByRole('dialog', { name: 'Onboarding (replay)' })).toBeNull();
     expect(setPage).not.toHaveBeenCalled();

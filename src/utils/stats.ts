@@ -14,6 +14,13 @@ export function hitRate(s: { resolved: number; winRate: number } | null | undefi
   return `${s.winRate.toFixed(1)}%`;
 }
 
+/** The same, with the count beside it while it is small: "100.0%" over two
+ *  settled signals read as a track record on the Dashboard. */
+export function hitRateCounted(s: { resolved: number; winRate: number } | null | undefined): string {
+  const rate = hitRate(s);
+  return s && rate !== '—' && s.resolved < 20 ? `${rate} (${s.resolved})` : rate;
+}
+
 /** Wins over decided trades, in percent, or null when nothing was decided. */
 export function winRatePct(wins: number | null | undefined, losses: number | null | undefined): number | null {
   const w = Number(wins ?? 0);

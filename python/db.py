@@ -151,6 +151,16 @@ CREATE TABLE IF NOT EXISTS whale_trades (
     created_at TEXT DEFAULT (datetime('now'))
 );
 
+-- How much of Kalshi's trade tape the scanners actually looked at, per hour:
+-- seen_sec of the gap_sec that passed between scans.
+CREATE TABLE IF NOT EXISTS scan_coverage (
+    hour TEXT NOT NULL,                 -- 'YYYY-MM-DD HH' UTC
+    source TEXT NOT NULL,               -- 'whale' | 'momentum'
+    seen_sec REAL NOT NULL,
+    gap_sec REAL NOT NULL,
+    PRIMARY KEY (hour, source)
+);
+
 CREATE TABLE IF NOT EXISTS market_snapshots (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ticker TEXT NOT NULL,
@@ -641,6 +651,59 @@ CREATE TABLE IF NOT EXISTS autopilot_runs (
     error TEXT DEFAULT NULL
 );
 
+-- Script tests that showed a result (backtest_tries.py): which version, on
+-- which stretch of time, by whom. The verdict of a script test counts the
+-- different versions tried on the same data from here.
+CREATE TABLE IF NOT EXISTS backtest_tries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at REAL NOT NULL,
+    who TEXT NOT NULL,                   -- 'you' | 'mcp' | 'mcp:<agent id>'
+    kind TEXT NOT NULL,                  -- script15m | signals
+    version TEXT NOT NULL,
+    part TEXT NOT NULL,                  -- work | held
+    from_ts REAL NOT NULL,
+    to_ts REAL NOT NULL,
+    source TEXT DEFAULT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_backtest_tries ON backtest_tries(kind, to_ts);
+
+-- The Brain (brain.py): what the user and their AI agents wrote down about
+-- making strategies, and what each strategy test came out as. A note is text
+-- to read and unlocks nothing.
+CREATE TABLE IF NOT EXISTS brain_notes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,                  -- research | failed | lesson | practice
+    title TEXT NOT NULL,
+    body TEXT NOT NULL DEFAULT '',
+    script_id TEXT DEFAULT NULL,         -- the strategy it is about, if one
+    who TEXT NOT NULL,                   -- 'you' | 'mcp' | 'mcp:<agent id>'
+    who_name TEXT DEFAULT NULL,          -- the agent's name when it wrote it
+    pinned INTEGER DEFAULT 0,            -- the user's, never an agent's
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_brain_notes ON brain_notes(kind, updated_at);
+CREATE TABLE IF NOT EXISTS brain_tests (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at REAL NOT NULL,
+    who TEXT NOT NULL,
+    who_name TEXT DEFAULT NULL,
+    script_id TEXT DEFAULT NULL,
+    script_name TEXT DEFAULT NULL,
+    version TEXT NOT NULL,               -- backtest_tries.version
+    part TEXT NOT NULL,                  -- work | held
+    data_kind TEXT DEFAULT NULL,
+    from_ts REAL, to_ts REAL,
+    verdict TEXT NOT NULL,               -- replay.verdict's id, or no-trades
+    lost_close INTEGER DEFAULT 0,        -- its title was replay.LOST_BUT_CLOSE_TITLE
+    orders INTEGER DEFAULT 0,
+    events INTEGER DEFAULT 0,
+    ev_cents REAL, low_cents REAL, high_cents REAL,
+    tries INTEGER DEFAULT NULL,
+    runs INTEGER DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS idx_brain_tests ON brain_tests(script_id, at);
+
 CREATE INDEX IF NOT EXISTS idx_aif_pending ON ai_forecasts(outcome, ticker);
 CREATE INDEX IF NOT EXISTS idx_paper_ticker ON paper_fills(ticker, side);
 CREATE INDEX IF NOT EXISTS idx_mcp_orders_day ON mcp_orders(mode, created_at);
@@ -707,6 +770,9 @@ def init_db() -> None:
             "ALTER TABLE crypto15m_positions ADD COLUMN exit_fees_usd REAL DEFAULT 0",
             # spot-vs-strike settlement model (detection-only recorded fields)
             "ALTER TABLE crypto15m_ticks ADD COLUMN strike REAL",
+            # Kalshi-clock milliseconds, to line ticks up with price_tape. NULL
+            # on older rows (observed_at is whole seconds on the PC's clock).
+            "ALTER TABLE crypto15m_ticks ADD COLUMN observed_ms INTEGER",
             "ALTER TABLE crypto15m_ticks ADD COLUMN delta_signed_pct REAL",
             "ALTER TABLE crypto15m_ticks ADD COLUMN sigma1m REAL",
             "ALTER TABLE crypto15m_ticks ADD COLUMN model_prob REAL",
@@ -798,6 +864,58 @@ def init_db() -> None:
             # NULL default here, not 'default': panel (Analyse button)
             # forecasts belong to no agent. The agent ones are claimed below.
             "ALTER TABLE ai_forecasts ADD COLUMN agent_id TEXT DEFAULT NULL",
+            # The event a forecast's market is one leg of. The scoreboard
+            # counts an event once: 30 strikes of one ladder settle on ONE
+            # outcome, and counted as 30 they gave "the AI beats the market".
+            # NULL = not known (older rows); forecast_ledger fills it in when
+            # it looks the market up, and reads the ticker until then.
+            "ALTER TABLE ai_forecasts ADD COLUMN event_ticker TEXT DEFAULT NULL",
+            # Where the bid and ask a forecast is scored against came from:
+            # book / feed (the order book then) or page (Kalshi's cached
+            # market page, up to about 25 s old on a fast market). NULL =
+            # nobody said (the Analyse button, older rows).
+            "ALTER TABLE ai_forecasts ADD COLUMN quote_source TEXT DEFAULT NULL",
+            # When the print behind a signal happened, when we saw it, and the
+            # best YES bid/ask (fractions) in the first book the trader fetched
+            # for it at book_ms. NULL = nobody looked, never "no quote".
+            *(f"ALTER TABLE {t} ADD COLUMN {c}"
+              for t in ("whale_trades", "alerts")
+              for c in ("print_ms INTEGER", "seen_ms INTEGER", "yes_bid REAL",
+                        "yes_ask REAL", "book_ms INTEGER",
+                        # The best bids of both sides, [[cents, contracts], ...]:
+                        # how much an order could buy, and at what prices.
+                        "book_levels TEXT",
+                        # Kalshi's own settlement time; resolved_at is only
+                        # when this app got round to noticing.
+                        "settled_at TEXT")),
+            # What the market settled on. settled_at on this table is OUR clock.
+            "ALTER TABLE crypto15m_signals ADD COLUMN expiration_value REAL",
+            "ALTER TABLE crypto15m_signals ADD COLUMN floor_strike REAL",
+            "ALTER TABLE crypto15m_signals ADD COLUMN settlement_ts TEXT",
+            # 'kalshi' = the market's own strike. 'open' = Kalshi had not
+            # published it yet and strike holds our spot price instead.
+            "ALTER TABLE crypto15m_ticks ADD COLUMN strike_source TEXT",
+            # Outside data read with the tick (outside_data.pack): JSON of the
+            # fields that held a value, NULL when none did.
+            "ALTER TABLE crypto15m_ticks ADD COLUMN ext TEXT",
+            # When the order went out, on Kalshi's clock (latency.py). The
+            # reality check replays the order from here; created_at only knows
+            # the second, on this PC's clock.
+            "ALTER TABLE crypto15m_positions ADD COLUMN sent_ms INTEGER DEFAULT NULL",
+            # Paper (dry_run) 15m rows trade only what the order book shows.
+            # A paper fill does not take anything out of the real book, so the
+            # same contracts are still on screen at the next read:
+            # seen_cross_qty is how many crossed this row's entry limit at the
+            # last book applied to it, exit_seen_qty the same for the unsold
+            # rest of its sale, and only depth beyond that is new (the rule of
+            # paper_orders.seen_cross_qty). Kept on the row so a restart cannot
+            # fill it again from an offer it has already used. NULL on every
+            # older row and on every real one: nothing seen yet.
+            "ALTER TABLE crypto15m_positions ADD COLUMN seen_cross_qty INTEGER DEFAULT NULL",
+            "ALTER TABLE crypto15m_positions ADD COLUMN exit_seen_qty INTEGER DEFAULT NULL",
+            # Why a paper row got fewer contracts than it asked for, or none
+            # yet, in plain words. NULL = nothing to say (every older row).
+            "ALTER TABLE crypto15m_positions ADD COLUMN fill_note TEXT DEFAULT NULL",
         ]:
             try:
                 conn.execute(migration)
@@ -813,10 +931,39 @@ def init_db() -> None:
             pass
 
 
-def factory_reset(*, wipe_markets: bool = False) -> dict:
+class ResearchCopyError(RuntimeError):
+    """The copy a reset promises could not be made, so nothing was wiped."""
+
+
+def _empty_file(path: Path) -> int:
+    """Every row out of a side database, without the copy its own clear() makes."""
+    if not path.exists():
+        return 0
+    conn = sqlite3.connect(str(path), timeout=30, isolation_level=None)
+    try:
+        tables = [r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")]
+        gone = sum(conn.execute(f'DELETE FROM "{t}"').rowcount or 0 for t in tables)
+        conn.execute("VACUUM")
+        return gone
+    finally:
+        conn.close()
+
+
+def factory_reset(*, wipe_markets: bool = False, without_copy: bool = False) -> dict:
     # The research tables are irreplaceable evidence — snapshot them before
-    # the wipe so "reset" is never "destroy the dataset".
-    backup_research()
+    # the wipe so "reset" is never "destroy the dataset". A failed copy stops
+    # the reset; `without_copy` is the user saying to go ahead anyway, or a
+    # full disk would make a reset impossible.
+    summary: dict[str, int] = {}
+    errors: dict[str, str] = {}
+    import price_tape  # it imports db
+    if not without_copy:
+        try:
+            copy_for_reset()
+            summary["price_tape"] = price_tape.clear()   # copies itself first
+        except Exception as e:
+            raise ResearchCopyError(str(e)) from e
     targets = [
         "bot_positions",
         "bot_runs",
@@ -828,6 +975,7 @@ def factory_reset(*, wipe_markets: bool = False) -> dict:
         "crypto15m_positions",
         "crypto15m_signals",
         "crypto15m_ticks",
+        "scan_coverage",
         "perp_farm_fills",
         # Standing instructions are the one thing here that can ACT later. A
         # reset that leaves an armed stop loss behind means a user who wiped
@@ -841,6 +989,12 @@ def factory_reset(*, wipe_markets: bool = False) -> dict:
         "mcp_orders",
         "mcp_actions",
         "autopilot_runs",
+        # The recordings those tries were made on go in this same reset.
+        "backtest_tries",
+        # The Brain's test log is about those recordings too. Its NOTES are
+        # not here: like ai_forecasts they are what months of work taught, and
+        # the user deletes them one by one in the Brain panel.
+        "brain_tests",
         # shard_transfers is NOT here: it is the audit trail of real money
         # moved between the user's Kalshi exchanges, and the daily cap on
         # automatic and agent moves is read from it — wiping it reset the cap
@@ -848,9 +1002,6 @@ def factory_reset(*, wipe_markets: bool = False) -> dict:
     ]
     if wipe_markets:
         targets.extend(["markets", "events", "trades", "market_snapshots"])
-
-    summary: dict[str, int] = {}
-    errors: dict[str, str] = {}
 
     for t in targets:
         try:
@@ -890,6 +1041,12 @@ def factory_reset(*, wipe_markets: bool = False) -> dict:
         conn.close()
     except sqlite3.OperationalError:
         pass
+
+    if without_copy:
+        try:
+            summary["price_tape"] = _empty_file(price_tape.path())
+        except Exception as e:
+            errors["price_tape"] = str(e)
 
     if errors:
         summary["_errors"] = errors  # type: ignore[assignment]
@@ -989,47 +1146,12 @@ def upsert_event(conn, event: dict) -> None:
     )
 
 
-def trade_exists(conn, trade_id: str) -> bool:
-    return (
-        conn.execute("SELECT 1 FROM trades WHERE trade_id = ?", (trade_id,)).fetchone()
-        is not None
-    )
-
-
-def insert_trade(conn, trade: dict) -> bool:
-    try:
-        conn.execute(
-            """
-            INSERT INTO trades (trade_id, ticker, event_ticker, count_fp, yes_price,
-                no_price, taker_side, dollar_value, category, created_time)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                trade.get("trade_id", ""),
-                trade.get("ticker", ""),
-                trade.get("event_ticker", ""),
-                _to_float(trade.get("count_fp", 0)),
-                _to_float(trade.get("yes_price", 0)),
-                _to_float(trade.get("no_price", 0)),
-                trade.get("taker_side", ""),
-                _to_float(trade.get("dollar_value", 0)),
-                trade.get("category", ""),
-                trade.get("created_time", ""),
-            ),
-        )
-        return True
-    except sqlite3.IntegrityError:
-        return False
-
-
-
-
 def insert_alert(conn, alert: dict) -> int:
     cur = conn.execute(
         """
         INSERT INTO alerts (ticker, event_ticker, title, yes_sub_title, category, signal_type,
-            direction, volume_24h, price, price_change, confidence)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            direction, volume_24h, price, price_change, confidence, print_ms, seen_ms)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             alert.get("ticker", ""),
@@ -1043,6 +1165,8 @@ def insert_alert(conn, alert: dict) -> int:
             alert.get("price", 0),
             alert.get("price_change", 0),
             alert.get("confidence", 0),
+            alert.get("print_ms"),
+            alert.get("seen_ms"),
         ),
     )
     return cur.lastrowid
@@ -1084,6 +1208,7 @@ def fetch_tradeable_momentum_signals(
         f"""SELECT a.* FROM alerts a
             WHERE a.confidence >= ?
               AND a.resolved = 0
+              AND a.ticker NOT LIKE 'KXMVE%'
               AND (julianday('now') - julianday(a.created_at)) * 86400 <= ?
               AND a.signal_type IN ({placeholders})
             ORDER BY a.created_at DESC
@@ -1118,8 +1243,9 @@ def insert_whale_trade(conn, trade: dict) -> int:
             """
             INSERT INTO whale_trades
                 (trade_id, ticker, event_ticker, title, yes_sub_title, category, taker_side,
-                 count_fp, price, dollar_value, market_volume, open_interest, confidence)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 count_fp, price, dollar_value, market_volume, open_interest, confidence,
+                 print_ms, seen_ms)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 trade.get("trade_id", ""),
@@ -1135,11 +1261,26 @@ def insert_whale_trade(conn, trade: dict) -> int:
                 _to_float(trade.get("market_volume", 0)),
                 _to_float(trade.get("open_interest", 0)),
                 trade.get("confidence", 0),
+                trade.get("print_ms"),
+                trade.get("seen_ms"),
             ),
         )
         return cur.lastrowid
     except sqlite3.IntegrityError:
         return 0
+
+
+def save_signal_book(conn, table: str, signal_id: int, book: dict) -> None:
+    """The first book the trader saw for a signal. Later tries keep it, but it
+    replaces a price that came without the contracts on offer (the scanner's)."""
+    if table not in ("whale_trades", "alerts"):
+        raise ValueError(table)
+    conn.execute(
+        f"UPDATE {table} SET yes_bid=?, yes_ask=?, book_ms=?, book_levels=? WHERE id=? "
+        "AND (book_ms IS NULL OR (book_levels IS NULL AND ? IS NOT NULL))",
+        (book.get("yes_bid"), book.get("yes_ask"), book["book_ms"], book.get("levels"),
+         int(signal_id), book.get("levels")),
+    )
 
 
 def mark_whale_discord_sent(conn, whale_id: int) -> None:
@@ -1158,6 +1299,7 @@ def fetch_tradeable_whale_signals(
         """SELECT * FROM whale_trades
            WHERE confidence >= ?
              AND resolved = 0
+             AND ticker NOT LIKE 'KXMVE%'
              AND (julianday('now') - julianday(created_at)) * 86400 <= ?
            ORDER BY created_at DESC
            LIMIT ?""",
@@ -1263,7 +1405,13 @@ def get_previous_snapshots_bulk(conn, tickers) -> dict:
 
 
 
-def get_unresolved_alerts(conn, days: int = 30) -> list:
+# Kept as long as a backtest may want them, and looked up for as long as they
+# are kept: a 30-day lookup limit left signals pending forever for anyone who
+# closed the app for a month.
+_SIGNAL_KEEP_DAYS = 180
+
+
+def get_unresolved_alerts(conn, days: int = _SIGNAL_KEEP_DAYS) -> list:
     cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).strftime(
         "%Y-%m-%d %H:%M:%S"
     )
@@ -1275,7 +1423,7 @@ def get_unresolved_alerts(conn, days: int = 30) -> list:
     return [dict(r) for r in rows]
 
 
-def get_unresolved_whale_trades(conn, days: int = 30) -> list:
+def get_unresolved_whale_trades(conn, days: int = _SIGNAL_KEEP_DAYS) -> list:
     cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).strftime(
         "%Y-%m-%d %H:%M:%S"
     )
@@ -1288,32 +1436,38 @@ def get_unresolved_whale_trades(conn, days: int = 30) -> list:
 
 
 def mark_alert_resolved(
-    conn, alert_id: int, correct: bool, resolved_price: float, pnl_est: float
+    conn, alert_id: int, correct: bool | None, resolved_price: float, pnl_est: float,
+    settled_at: str | None = None,
 ) -> None:
+    """`correct` is None when the market paid out a fraction: neither side won."""
     conn.execute(
         """UPDATE alerts SET resolved = 1, outcome_correct = ?, resolved_price = ?,
-              pnl_estimate = ?, resolved_at = ? WHERE id = ?""",
+              pnl_estimate = ?, resolved_at = ?, settled_at = ? WHERE id = ?""",
         (
-            1 if correct else 0,
+            None if correct is None else int(correct),
             resolved_price,
             pnl_est,
             datetime.now(timezone.utc).isoformat(),
+            settled_at,
             alert_id,
         ),
     )
 
 
 def mark_whale_resolved(
-    conn, trade_id: int, correct: bool, resolved_price: float, pnl_est: float
+    conn, trade_id: int, correct: bool | None, resolved_price: float, pnl_est: float,
+    settled_at: str | None = None,
 ) -> None:
+    """`correct` is None when the market paid out a fraction: neither side won."""
     conn.execute(
         """UPDATE whale_trades SET resolved = 1, outcome_correct = ?, resolved_price = ?,
-              pnl_estimate = ?, resolved_at = ? WHERE id = ?""",
+              pnl_estimate = ?, resolved_at = ?, settled_at = ? WHERE id = ?""",
         (
-            1 if correct else 0,
+            None if correct is None else int(correct),
             resolved_price,
             pnl_est,
             datetime.now(timezone.utc).isoformat(),
+            settled_at,
             trade_id,
         ),
     )
@@ -1726,8 +1880,8 @@ def insert_crypto15m_position(conn, row: dict) -> int:
               filled_contracts, entry_limit_cents, avg_entry_cents, cost_usd,
               client_order_id, kalshi_order_id, status, exit_reason, close_time,
               confidence, entry_delta_usd, kalshi_env, dry_run, error, strategy,
-              runner_id, mgmt_config, script_id, tp_pct, sl_cents
-           ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+              runner_id, mgmt_config, script_id, tp_pct, sl_cents, sent_ms
+           ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (
             row["asset"], row["series"], row["ticker"], row["side"],
             row["direction"], int(row["target_contracts"]),
@@ -1748,6 +1902,7 @@ def insert_crypto15m_position(conn, row: dict) -> int:
             row.get("script_id"),
             row.get("tp_pct"),
             row.get("sl_cents"),
+            row.get("sent_ms"),
         ),
     )
     return cur.lastrowid
@@ -1810,13 +1965,16 @@ def crypto15m_errored_tickers(conn, env: str) -> set:
     return {r["ticker"] for r in rows}
 
 
-def crypto15m_stopped_tickers(conn, env: str) -> set:
-    """Tickers whose position exited via stop-loss — excluded from re-entry so
-    chop can't churn stop → re-enter → stop within one window (each ticker IS
-    one 15-minute window, so the exclusion expires naturally with it)."""
+def crypto15m_exited_tickers(conn, env: str) -> set:
+    """Tickers already sold before the close — excluded from re-entry so chop
+    can't churn stop → re-enter → stop within one window (each ticker IS one
+    15-minute window, so the exclusion expires naturally with it). Take-profits
+    count too: buying the same market back pays both fees again, at a price the
+    strategy had just called good enough to sell."""
     rows = conn.execute(
         """SELECT DISTINCT ticker FROM crypto15m_positions
-           WHERE kalshi_env=? AND exit_reason='stop_loss' AND ticker IS NOT NULL""",
+           WHERE kalshi_env=? AND exit_reason IN ('stop_loss','take_profit')
+             AND ticker IS NOT NULL""",
         (env,),
     ).fetchall()
     return {r["ticker"] for r in rows}
@@ -1881,12 +2039,11 @@ def delete_user_script(conn, sid: str) -> None:
 
 
 def script_live_stats(conn, env: str) -> dict[str, dict]:
-    """Per-script LIVE P&L across BOTH position tables (crypto windows +
-    main-market signal follows): {script_id: {n, open, wins, losses, pnlUsd}}
-    — the Scripts list's at-a-glance numbers. Paper (dry_run) rows are
-    excluded: the label says live, and mixing simulated wins into it would
-    misrepresent a script's real record. bot_positions has no dry_run column
-    (signal follows are live-only)."""
+    """Each script's record in the account the app is in, across BOTH position
+    tables: {script_id: {n, open, wins, losses, pnlUsd}}, the Strategies list's
+    numbers. In Live, simulated (dry_run) rows stay out: mixing simulated wins in
+    would misrepresent a real record. In Paper every row is simulated, and
+    leaving them out showed no result at all for a script that had been trading."""
     agg = """SELECT script_id,
                     COUNT(*) AS n,
                     SUM(CASE WHEN resolved=0 THEN 1 ELSE 0 END) AS open_n,
@@ -1899,7 +2056,7 @@ def script_live_stats(conn, env: str) -> dict[str, dict]:
              GROUP BY script_id"""
     out: dict[str, dict] = {}
     for table, live_only in (
-        ("crypto15m_positions", "AND COALESCE(dry_run,0)=0"),
+        ("crypto15m_positions", "" if env == "paper" else "AND COALESCE(dry_run,0)=0"),
         ("bot_positions", ""),
     ):
         for r in conn.execute(
@@ -2033,19 +2190,82 @@ def unresolved_crypto15m_signals(conn, limit: int = 50) -> list[dict]:
     rows = conn.execute(
         """SELECT * FROM crypto15m_signals
            WHERE resolved=0
-           ORDER BY close_time ASC LIMIT ?""",
+           ORDER BY close_time DESC LIMIT ?""",
         (int(limit),),
     ).fetchall()
     return [dict(r) for r in rows]
 
 
-def resolve_crypto15m_signal(conn, ticker: str, up_won: int) -> None:
+def resolve_crypto15m_signal(
+    conn, ticker: str, up_won: int | None, expiration_value: float | None = None,
+    floor_strike: float | None = None, settlement_ts: str | None = None,
+) -> None:
+    """up_won None = settled, but not to a clean win for either side; every
+    backtest reads `up_won IS NOT NULL`, so the window stays out of them."""
     conn.execute(
         """UPDATE crypto15m_signals
-              SET resolved=1, up_won=?, settled_at=datetime('now')
+              SET resolved=1, up_won=?, settled_at=datetime('now'),
+                  expiration_value=?, floor_strike=?, settlement_ts=?
             WHERE ticker=?""",
-        (int(up_won), ticker),
+        (None if up_won is None else int(up_won), expiration_value, floor_strike,
+         settlement_ts, ticker),
     )
+
+
+def crypto15m_signals_without_settlement(conn, below_id: int, limit: int) -> list[dict]:
+    """Rows settled before the settlement value was kept, newest first."""
+    rows = conn.execute(
+        """SELECT id, ticker, up_won FROM crypto15m_signals
+           WHERE id < ? AND resolved=1 AND settlement_ts IS NULL
+           ORDER BY id DESC LIMIT ?""",
+        (int(below_id), int(limit)),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def save_crypto15m_settlement(
+    conn, ticker: str, expiration_value: float | None,
+    floor_strike: float | None, settlement_ts: str | None,
+) -> None:
+    conn.execute(
+        """UPDATE crypto15m_signals
+              SET expiration_value=?, floor_strike=?, settlement_ts=? WHERE ticker=?""",
+        (expiration_value, floor_strike, settlement_ts, ticker),
+    )
+
+
+def add_scan_coverage(conn, hour: str, source: str, seen_sec: float, gap_sec: float) -> None:
+    conn.execute(
+        """INSERT INTO scan_coverage (hour, source, seen_sec, gap_sec) VALUES (?,?,?,?)
+           ON CONFLICT(hour, source) DO UPDATE SET
+               seen_sec = seen_sec + excluded.seen_sec,
+               gap_sec = gap_sec + excluded.gap_sec""",
+        (hour, source, float(seen_sec), float(gap_sec)),
+    )
+
+
+def nothing_at_risk(conn) -> bool:
+    """No open position and no resting order in any account scope that trades."""
+    for table in ("bot_positions", "crypto15m_positions"):
+        if conn.execute(
+            f"""SELECT 1 FROM {table} WHERE resolved=0 AND kalshi_env IN (?,?)
+                AND status IN ('submitted','placing','partial','filled','exiting') LIMIT 1""",
+            (LIVE_ENV, PAPER_ENV),
+        ).fetchone():
+            return False
+    return True
+
+
+def order_resting(conn, env: str) -> bool:
+    """Is a 15m or bot order of this account waiting to fill, or being sent?"""
+    for table in ("bot_positions", "crypto15m_positions"):
+        if conn.execute(
+            f"""SELECT 1 FROM {table} WHERE resolved=0 AND kalshi_env=?
+                AND status IN ('submitted','placing','partial','exiting') LIMIT 1""",
+            (env,),
+        ).fetchone():
+            return True
+    return False
 
 
 def fetch_resolved_crypto15m_signals(conn) -> list[dict]:
@@ -2086,8 +2306,8 @@ def insert_crypto15m_tick(conn, row: dict) -> None:
               model_prob, edge_net_cents, settle_prints, no_ask, spot_source,
               kalshi_env, vwap1h, ema12, sma20, sma50, price_vs_vwap_pct,
               ema12_vs_sma20_pct, ema1_vs_sma5_pct, velocity1m_pct,
-              change5m_pct, change15m_pct
-           ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+              change5m_pct, change15m_pct, observed_ms, strike_source, ext
+           ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (
             row["ticker"], row["asset"], row.get("mins_left"),
             row.get("yes_bid"), row.get("yes_ask"), row.get("up_prob"),
@@ -2101,7 +2321,8 @@ def insert_crypto15m_tick(conn, row: dict) -> None:
             row.get("vwap1h"), row.get("ema12"), row.get("sma20"), row.get("sma50"),
             row.get("price_vs_vwap_pct"), row.get("ema12_vs_sma20_pct"),
             row.get("ema1_vs_sma5_pct"), row.get("velocity1m_pct"),
-            row.get("change5m_pct"), row.get("change15m_pct"),
+            row.get("change5m_pct"), row.get("change15m_pct"), row.get("observed_ms"),
+            row.get("strike_source"), row.get("ext"),
         ),
     )
 
@@ -2715,7 +2936,7 @@ def _delete_batched(
 
 
 def cleanup_old_data(
-    conn=None, *, trade_hours: int = 48, alert_days: int = 45,
+    conn=None, *, trade_hours: int = 48, alert_days: int = _SIGNAL_KEEP_DAYS,
     snapshot_hours: int = 6, pnl_days: int = 45,
     event_days: int = 30, c15_signal_days: int = 60,
 ) -> int:
@@ -2752,14 +2973,17 @@ def cleanup_old_data(
         deleted += c.execute(
             "DELETE FROM whale_trades WHERE resolved = 1 AND created_at < ?", (alert_cutoff,)
         ).rowcount or 0
-        # UNRESOLVED alerts/whales must age out too: the resolvers only look
-        # back 30 days, so a signal on a delisted/never-settling market stays
-        # resolved=0 FOREVER — permanent growth the resolved-only sweep missed.
+        # UNRESOLVED alerts/whales must age out too: a signal on a delisted/
+        # never-settling market stays resolved=0 FOREVER — permanent growth
+        # the resolved-only sweep missed.
         deleted += c.execute(
             "DELETE FROM alerts WHERE resolved = 0 AND created_at < ?", (alert_cutoff,)
         ).rowcount or 0
         deleted += c.execute(
             "DELETE FROM whale_trades WHERE resolved = 0 AND created_at < ?", (alert_cutoff,)
+        ).rowcount or 0
+        deleted += c.execute(
+            "DELETE FROM scan_coverage WHERE hour < ?", (alert_cutoff,)
         ).rowcount or 0
         # Keep one ANCHOR row per env — the first-ever positive-total
         # snapshot. earliest_pnl_total() is the all-time P&L/ROI baseline;
@@ -2799,47 +3023,101 @@ def vacuum() -> None:
         conn.close()
 
 
-def backup_research(keep: int = 7) -> str | None:
-    """Nightly copy of the whole DB into data/backups (rotated). The research
-    tables (ticks/signals/positions) are the irreplaceable evidence every
-    strategy verdict came from — before this there was NO backup anywhere and
-    factory_reset wiped them permanently. sqlite3's online backup API is safe
-    against concurrent writers."""
+def _backup_dir() -> Path:
+    d = db_path().parent / "backups"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _copy_db(dest: Path) -> None:
+    """The whole database without its empty pages, in place only once complete.
+    VACUUM INTO reads one snapshot, so nothing that trades waits for it."""
+    tmp = dest.with_suffix(".tmp")
+    tmp.unlink(missing_ok=True)          # left behind by a crash
+    conn = sqlite3.connect(str(db_path()), timeout=30, isolation_level=None)
     try:
-        src = str(db_path())
-        bdir = os.path.join(os.path.dirname(src), "backups")
-        os.makedirs(bdir, exist_ok=True)
-        stamp = datetime.utcnow().strftime("%Y%m%d")
-        dest = os.path.join(bdir, f"research-{stamp}.db")
-        if os.path.exists(dest):
-            return dest  # already taken today
-        with get_db() as conn:
-            out = sqlite3.connect(dest)
+        conn.execute("VACUUM INTO ?", (str(tmp),))
+        os.replace(tmp, dest)
+    finally:
+        conn.close()
+        tmp.unlink(missing_ok=True)
+
+
+def _dated(bdir: Path) -> list[tuple[datetime, Path]]:
+    """Nightly copies, newest first. Reset copies are named differently on
+    purpose: the nightly rotation must never push one out."""
+    out = []
+    for f in bdir.glob("research-*.db"):
+        try:
+            out.append((datetime.strptime(f.stem, "research-%Y%m%d"), f))
+        except ValueError:
+            continue
+    return sorted(out, reverse=True)
+
+
+def backup_research(daily: int = 3, weekly: int = 2) -> str | None:
+    """Nightly copy of the whole DB into data/backups: the newest `daily`, then
+    one from each of the `weekly` weeks before them. The research tables
+    (ticks/signals/positions) are the irreplaceable evidence every strategy
+    verdict came from."""
+    try:
+        bdir = _backup_dir()
+        dest = bdir / f"research-{datetime.now(timezone.utc):%Y%m%d}.db"
+        if dest.exists():
+            return str(dest)  # already taken today
+        _copy_db(dest)
+        copies = _dated(bdir)
+        weeks: set = {d.isocalendar()[:2] for d, _f in copies[:daily]}
+        keep_weeks = len(weeks) + weekly
+        for day, old in copies[daily:]:
+            week = day.isocalendar()[:2]
+            if week not in weeks and len(weeks) < keep_weeks:
+                weeks.add(week)
+                continue
             try:
-                conn.backup(out)
-            finally:
-                out.close()
-        # rotate: keep the newest `keep`
-        snaps = sorted(
-            f for f in os.listdir(bdir)
-            if f.startswith("research-") and f.endswith(".db")
-        )
-        for old_f in snaps[:-keep]:
-            try:
-                os.remove(os.path.join(bdir, old_f))
+                old.unlink()
             except OSError:
                 pass
-        return dest
-    except Exception:
+        return str(dest)
+    except Exception as e:
+        logger.warning(f"nightly backup failed: {e}")
         return None
 
 
-def run_maintenance(*, vacuum_min_free_mb: float = 50.0, force_vacuum: bool = False) -> dict:
+def copy_for_reset(keep: int = 2) -> str:
+    """The copy a factory reset promises: taken now, whatever last night's copy
+    holds, and raising when it can't be made."""
+    bdir = _backup_dir()
+    dest = bdir / f"research-reset-{datetime.now(timezone.utc):%Y%m%d-%H%M%S}.db"
+    _copy_db(dest)
+    for old in sorted(bdir.glob("research-reset-*.db"), reverse=True)[keep:]:
+        try:
+            old.unlink()
+        except OSError:
+            pass
+    return str(dest)
+
+
+def _worth_vacuuming(free_mb: float) -> bool:
+    """VACUUM rewrites the file and blocks every writer meanwhile, the stop-loss
+    loop's included. So only for real space, and only with no money in play."""
+    if free_mb < max(200.0, 0.3 * db_path().stat().st_size / 1e6):
+        return False
+    with get_db() as conn:
+        return nothing_at_risk(conn)
+
+
+def run_maintenance(*, force_vacuum: bool = False) -> dict:
     deleted = cleanup_old_data()
+    try:
+        import price_tape  # it imports db
+        deleted += price_tape.prune()
+    except Exception as e:  # never at the cost of the backup below
+        logger.warning(f"price tape prune failed: {e}")
     backed_up = backup_research()
     free_mb = _reclaimable_mb()
     vacuumed = False
-    if force_vacuum or free_mb >= vacuum_min_free_mb:
+    if force_vacuum or _worth_vacuuming(free_mb):
         vacuum()
         vacuumed = True
     return {"deleted": deleted, "reclaimable_mb": round(free_mb, 1), "vacuumed": vacuumed,

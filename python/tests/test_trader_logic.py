@@ -10,7 +10,9 @@ from config import merge_with_defaults
 
 @pytest.fixture
 def cfg() -> dict:
-    return merge_with_defaults({})
+    # Both signal switches are off on a new install; these tests are about a
+    # bot that follows them.
+    return merge_with_defaults({"trade_whales": True, "trade_momentum": True})
 
 
 

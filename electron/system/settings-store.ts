@@ -16,13 +16,21 @@ export const DEFAULT_CONFIG: TraderConfig = {
   // Live is the deliberate switch (Go live).
   accountMode: 'paper',
   paperBankrollUsd: 1000,
+  // Paper uses the saved Kalshi key for the live data connection only when
+  // the user switched this on.
+  paperLiveData: false,
   shardAutoMove: true,
   shardAutoMoveMaxUsdDay: 1000,
   enableTrading: false,
   autoUpgradeApiLevel: true,
 
-  tradeWhales: true,
-  tradeMomentum: true,
+  // Off on a new install since 7.0.0. Both are starter examples with no proven
+  // edge, and they shipped ON at 2 to 6% of the bankroll per trade: a new user
+  // who pressed Start Trading was sizing real positions on a "confidence" that
+  // is mostly the price. A settings file that exists keeps what it had
+  // (legacy-settings.migrateConfig).
+  tradeWhales: false,
+  tradeMomentum: false,
   tradeConvergence: false,
 
   minEdgePtsWhale: 5.0,
@@ -129,6 +137,8 @@ export const DEFAULT_CONFIG: TraderConfig = {
   crypto15mHoursEndUtc: 24,
   crypto15mRecordSignals: true,
   mainRecordSignals: true,
+  crypto15mFastExits: true,
+  paperFullTape: false,
   perpsWsEnabled: true,
   perpsFarmEnabled: false,
   perpsFarmSymbol: 'KXBTCPERP',
@@ -140,6 +150,8 @@ export const DEFAULT_CONFIG: TraderConfig = {
   perpsFarmMaxCostBps: 4,
   crypto15mIndicatorDetect: true,
   crypto15mSpotWs: true,
+  crypto15mIndexReads: true,
+  crypto15mOutsideData: true,
   crypto15mArbDetect: true,
   crypto15mArbMinEdgeCents: 3,
   crypto15mUseRules: false,
@@ -164,7 +176,7 @@ export const DEFAULT_CONFIG: TraderConfig = {
   remoteTelegramChatId: '',
 
   aiProvider: 'anthropic' as const,
-  aiModel: 'claude-opus-5',
+  aiModel: 'claude-opus-5-6',
   aiWebSearch: false,
 
   mcpEnabled: false,
@@ -177,6 +189,7 @@ export const DEFAULT_CONFIG: TraderConfig = {
   mcpDailyLossUsd: 50,
   mcpLiveApproval: true,
   mcpHttpEnabled: false,
+  mcpBrain: true,
   autopilotEnabled: false,
   autopilotIntervalMin: 60,
   autopilotMaxRunsPerDay: 12,
@@ -216,6 +229,7 @@ export const DEFAULT_STATE: AppState = {
   terminalWatchlist: [],
   trayHintShown: false,
   onboardingSeen: 0,
+  kalshiAccountKnown: false,
 };
 
 let cached: AppState | null = null;
@@ -265,6 +279,7 @@ function mergeState(loaded: any): AppState {
     acceptedDisclaimer: !!loaded.acceptedDisclaimer,
     windowBounds: loaded.windowBounds || null,
     trayHintShown: !!loaded.trayHintShown,
+    kalshiAccountKnown: !!loaded.kalshiAccountKnown,
     // Missing in every pre-6.4 settings.json: 0, so an upgrade sees onboarding once.
     onboardingSeen: Number.isInteger(loaded.onboardingSeen) && loaded.onboardingSeen > 0
       ? Math.min(loaded.onboardingSeen, 1000) : 0,

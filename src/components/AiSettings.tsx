@@ -156,7 +156,7 @@ export function AiSettings({
                   className={cls(
                     'flex items-center justify-center gap-1.5 rounded-lg border px-3 py-2 text-sm font-medium transition',
                     provider === p.id
-                      ? 'border-krypt-purple/50 bg-krypt-purple/15 text-white'
+                      ? 'border-krypt-accent/50 bg-krypt-accent/15 text-white'
                       : 'border-krypt-border text-krypt-dim hover:text-white',
                   )}
                 >
@@ -182,7 +182,7 @@ export function AiSettings({
               <select
                 value={modelValue}
                 onChange={(e) => void update('aiModel', e.target.value).then(load)}
-                className="w-full rounded-lg border border-krypt-border bg-krypt-surface2 px-3 py-2 text-sm text-white outline-none focus:border-krypt-purple/50"
+                className="w-full rounded-lg border border-krypt-border bg-krypt-surface2 px-3 py-2 text-sm text-white outline-none focus:border-krypt-accent/50"
               >
                 {models.map((m) => <option key={m} value={m}>{m}</option>)}
               </select>
@@ -199,7 +199,7 @@ export function AiSettings({
                   onChange={(e) => setModelDraft(e.target.value)}
                   onBlur={() => void commitModel()}
                   onKeyDown={(e) => { if (e.key === 'Enter') void commitModel(); }}
-                  className="w-full rounded-lg border border-krypt-border bg-krypt-surface2 px-3 py-2 font-mono text-sm text-white outline-none placeholder:text-krypt-dim focus:border-krypt-purple/50"
+                  className="w-full rounded-lg border border-krypt-border bg-krypt-surface2 px-3 py-2 font-mono text-sm text-white outline-none placeholder:text-krypt-dim focus:border-krypt-accent/50"
                 />
                 <datalist id={`ai-models-${provider}`}>
                   {models.map((m) => {
@@ -227,7 +227,7 @@ export function AiSettings({
                 'inline-flex w-full items-center justify-center gap-2 rounded-lg border px-3 py-2 text-sm font-medium transition',
                 checking || (needsKey && !hasKey)
                   ? 'cursor-not-allowed border-krypt-border text-krypt-dim'
-                  : 'border-krypt-purple/40 bg-krypt-purple/15 text-krypt-purple hover:bg-krypt-purple/25',
+                  : 'border-krypt-accent/40 bg-krypt-accent/15 text-krypt-accent hover:bg-krypt-accent/25',
               )}
             >
               <PlugZap className="h-4 w-4" />
@@ -265,7 +265,7 @@ export function AiSettings({
                     ? 'A key is saved. Type a new one to replace it.'
                     : `Paste your ${label} API key (${PROVIDERS.find((p) => p.id === provider)?.keyHint ?? ''})`}
                   onChange={(e) => setDraft(e.target.value)}
-                  className="min-w-0 flex-1 rounded-lg border border-krypt-border bg-krypt-surface2 px-3 py-2 font-mono text-sm text-white outline-none placeholder:text-krypt-dim focus:border-krypt-purple/50"
+                  className="min-w-0 flex-1 rounded-lg border border-krypt-border bg-krypt-surface2 px-3 py-2 font-mono text-sm text-white outline-none placeholder:text-krypt-dim focus:border-krypt-accent/50"
                 />
                 <button
                   type="button"
@@ -275,7 +275,7 @@ export function AiSettings({
                     'rounded-lg border px-3 py-2 text-sm font-medium transition',
                     busy || !draft.trim()
                       ? 'cursor-not-allowed border-krypt-border text-krypt-dim'
-                      : 'border-krypt-purple/40 bg-krypt-purple/15 text-krypt-purple hover:bg-krypt-purple/25',
+                      : 'border-krypt-accent/40 bg-krypt-accent/15 text-krypt-accent hover:bg-krypt-accent/25',
                   )}
                 >
                   Save

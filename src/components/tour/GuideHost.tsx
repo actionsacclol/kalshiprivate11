@@ -3,8 +3,8 @@ import { Compass } from 'lucide-react';
 import type { PageId } from '../../state/lastPage';
 import { OnboardingModal } from '../../pages/Onboarding';
 import { GlassPanel } from '../glass/GlassPanel';
-import { GlassButton } from '../glass/GlassButton';
 import { GLASS_TINTS } from '../glass/glassPresets';
+import { GlassButton } from '../glass/GlassButton';
 import { Tour } from './Tour';
 import { ErrorBoundary } from '../ErrorBoundary';
 import { GuideContext, markTourOffered, wasTourOffered, type GuideApi } from './useTour';
@@ -15,14 +15,15 @@ import { GuideContext, markTourOffered, wasTourOffered, type GuideApi } from './
  *
  * Onboarding is opened once when the disclaimer is unaccepted and closed only
  * by its own onDone. It records the disclaimer as soon as it is accepted,
- * mid-flow, with the Kalshi key and Autopilot steps still to come; keying the
- * modal straight off acceptedDisclaimer would close it on them.
+ * mid-flow, with the AI step still to come; keying the modal straight off
+ * acceptedDisclaimer would close it on that step.
  *
  * A replay is UI state and nothing else. It is a different mode from first
  * run, not a reset of the condition that triggers first run: no setting,
  * key, profile or the disclaimer is touched to show it, and closing it does
  * not move the user off the page they were on (first run lands on AI Agents
- * because a new user has no page yet; a returning one does).
+ * because a new user has no page yet; a returning one does). Setting an AI up
+ * in it does go there, in every mode: its next step waits on that page.
  *
  * After an update that changed onboarding (shared/onboarding.ts), it opens
  * once by itself in that same replay mode — an existing user has accepted
@@ -30,9 +31,11 @@ import { GuideContext, markTourOffered, wasTourOffered, type GuideApi } from './
  * close (done, X, Escape, a crash skip) records it seen, so it is once.
  */
 export function GuideHost({
-  needsOnboarding, needsUpdateOnboarding = false, setPage, children,
+  needsOnboarding, needsUpdateOnboarding = false, page, setPage, children,
 }: {
   needsOnboarding: boolean;
+  /** The page on screen: the tour offer waits while it is AI Agents. */
+  page: PageId;
   /** Disclaimer accepted, but this onboarding revision not seen yet. */
   needsUpdateOnboarding?: boolean;
   setPage: (p: PageId) => void;
@@ -71,21 +74,24 @@ export function GuideHost({
   }, []);
   const api = useMemo<GuideApi>(() => ({ startTour, replayOnboarding }), [startTour, replayOnboarding]);
 
-  const onboardingDone = (page: PageId): void => {
+  const onboardingDone = (to: PageId, acted: boolean): void => {
     const mode = onboarding;
     closeOnboarding();
+    // On Skip, a returning user stays on their page; only first run moves.
+    if (acted || mode === 'first') setPage(to);
     if (mode === 'replay') return;
-    // After an update the user already has a page; only first run moves them.
-    if (mode === 'first') setPage(page);
     // Offered once, after a first-run or post-update onboarding finishes (the
     // tour is new in 6.4, so an upgrading user has never been offered it) —
     // never on a launch, never after a manual replay, and never again once
     // seen (Start or Not now alike).
-    if (!wasTourOffered()) {
-      markTourOffered();
-      setOffer(true);
-    }
+    if (!wasTourOffered()) setOffer(true);
   };
+
+  // Not over AI Agents: right after onboarding that page has the user's next
+  // step on it, and a pop-up beside it fought for the same first minute. It is
+  // marked as offered only once it is really on screen.
+  const showOffer = offer && page !== 'aiAgents' && !tourOpen && !onboarding;
+  useEffect(() => { if (showOffer) markTourOffered(); }, [showOffer]);
 
   return (
     <GuideContext.Provider value={api}>
@@ -111,7 +117,7 @@ export function GuideHost({
           />
         </ErrorBoundary>
       )}
-      {offer && !tourOpen && !onboarding && (
+      {showOffer && (
         <TourOffer onStart={startTour} onDismiss={() => setOffer(false)} />
       )}
       <ErrorBoundary
@@ -142,7 +148,7 @@ export function SetupCrash({ firstRun, onSkip }: { firstRun: boolean; onSkip: ()
   return (
     <div className="fixed inset-0 z-50 grid place-items-center bg-black/60 p-4" data-testid="setup-crash">
       <div role="alertdialog" aria-labelledby="setup-crash-title"
-        className="w-[460px] max-w-full rounded-2xl border border-krypt-border bg-krypt-panel p-5 text-sm">
+        className="w-[460px] max-w-full krypt-flat p-5 text-sm">
         <h2 id="setup-crash-title" className="text-base font-semibold text-white">Setup hit a problem</h2>
         <p className="mt-2 text-xs leading-relaxed text-krypt-muted">
           The setup screens couldn&apos;t open. You can skip them: the app starts on Paper (real
@@ -179,13 +185,11 @@ function TourOffer({ onStart, onDismiss }: { onStart: () => void; onDismiss: () 
       className="fixed bottom-5 right-5 z-[60] w-[300px] max-w-[calc(100vw-24px)]"
     >
       <GlassPanel
-        preset="card"
         tint={GLASS_TINTS.modal}
         className="glass-pop rounded-2xl border border-white/[0.08] p-4 motion-reduce:[animation:none]"
-        style={{ boxShadow: '0 0 60px -18px rgba(168,85,247,0.6), var(--glass-shadow)' }}
       >
         <div className="flex items-start gap-3">
-          <div className="grid h-8 w-8 shrink-0 place-items-center rounded-lg bg-krypt-glow shadow-krypt-soft">
+          <div className="grid h-8 w-8 shrink-0 place-items-center rounded-lg bg-krypt-accent">
             <Compass className="h-4 w-4 text-white" />
           </div>
           <div>
@@ -193,8 +197,8 @@ function TourOffer({ onStart, onDismiss }: { onStart: () => void; onDismiss: () 
               Take a 1-minute tour of the app?
             </h2>
             <p id="tour-offer-body" className="mt-0.5 text-xs leading-relaxed text-krypt-muted">
-              It points at each tab and says what it is for. You can start it later from the ⓘ
-              next to the auth pill at the top.
+              It points at each section and says what it is for. You can start it later from the ⓘ
+              at the top left.
             </p>
           </div>
         </div>

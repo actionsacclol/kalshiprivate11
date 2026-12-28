@@ -1,7 +1,7 @@
 """Backtest the imported Turbine strategy library on OUR recorded ticks.
 
 Runs each importable strategy through replay.replay (the live entry gate over
-recorded ticks, held to settlement, fee-adjusted) and ranks them by
+recorded ticks, with the exits it is saved with, fee-adjusted) and ranks them by
 risk-adjusted net edge on our own data. Requires the trend/VWAP fields to be
 present on the ticks — run crypto15m_backfill first, or the VWAP/momentum rules
 match nothing (0 trades).
@@ -61,8 +61,9 @@ def run(env: str = "production", since_days: int = 90) -> list[dict]:
             out.append({**_meta(item), "error": str(e)[:120]})
             continue
         time.sleep(0.001)  # yield the GIL so the service loop keeps serving RPCs
-        trades = res.get("trades") or []
-        t = _tstat(trades)
+        # From ALL trades: `trades` is only the last 50, so scoring those put
+        # one sample's confidence next to another sample's edge.
+        t = res.get("tStat")
         net = float(res.get("netEvCentsPerContract") or 0.0)
         out.append({
             **_meta(item),

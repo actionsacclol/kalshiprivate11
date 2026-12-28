@@ -28,6 +28,14 @@ import time
 from typing import Any, Callable, Optional
 
 MAX_CODE_BYTES = 128 * 1024
+# The end of the import error below. Trusted mode exists in the app (the
+# Sandboxed / Trusted switch on a script, Strategies page), so the hint is true
+# for the user at the desk. An AI agent's scripts are always sandboxed, so
+# mcp_workbench cuts exactly this text from what an agent reads.
+# It used to read "flip the script to Trusted for full Python": the error a new
+# user meets first told them to switch the sandbox off, with no word on what that means.
+TRUSTED_HINT = ("; Trusted mode allows imports but takes the safety sandbox off, "
+                "so use it only for code you wrote or have read")
 HOOK_NAMES = ("decide", "manage", "decide_signal", "supervise",
               "on_start", "on_fill", "on_settle")
 # A script must define at least one of these to DO anything.
@@ -152,6 +160,29 @@ def find_ctx_fields(code: str) -> list[str]:
     return sorted(fields)
 
 
+def find_key_reads(code: str, names) -> list[str]:
+    """Which of `names` the script reads as a key of ANY variable: x["name"] or
+    x.get("name"). find_ctx_fields only sees a variable spelt `ctx`, so the same
+    read inside a helper, `def pick(c): c["quoteMs"]`, got no warning. Only for
+    a short list of known names: on any name it would report state and position
+    keys as fields."""
+    names, found = set(names), set()
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return []
+    for node in ast.walk(tree):
+        key = None
+        if isinstance(node, ast.Subscript):
+            key = node.slice
+        elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+              and node.func.attr == "get" and node.args):
+            key = node.args[0]
+        if isinstance(key, ast.Constant) and key.value in names:
+            found.add(key.value)
+    return sorted(found)
+
+
 # ───────── AST validation (sandboxed mode) ───────────────────────────────
 
 
@@ -201,8 +232,7 @@ def validate_sandboxed(code: str) -> list[str]:
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             errors.append(
                 f"line {line}: imports are not allowed in sandboxed scripts "
-                "(math and statistics are already available; flip the script "
-                "to Trusted for full Python)"
+                f"(math and statistics are already available{TRUSTED_HINT})"
             )
         elif isinstance(node, ast.ClassDef):
             errors.append(f"line {line}: classes are not supported — use dicts and functions")
@@ -309,6 +339,40 @@ def call_budgeted(fn: Callable, *args: Any, budget_ms: float = 50.0,
         sys.settrace(old)
 
 
+def first_answer(fn: Callable, args: list, *, budget_ms: float = 50.0,
+                 traced: bool = True) -> tuple[int, Any]:
+    """fn(a) for each of `args` until one answers something other than None:
+    (its index, the answer), or (len(args), None). Every call has its own full
+    budget, exactly as in call_budgeted. For backtests: switching tracing on and
+    off costs more than a typical script, and this does it once per snapshot
+    instead of once per coin."""
+    count, deadline = 0, 0.0
+
+    def tracer(frame, event, arg):  # noqa: ANN001 - trace signature
+        nonlocal count
+        count += 1
+        if count > MAX_TRACE_EVENTS:
+            raise ScriptBudgetExceeded(
+                f"script exceeded its per-call CPU budget ({MAX_TRACE_EVENTS} steps)")
+        if count % 64 == 0 and time.perf_counter() > deadline:
+            raise ScriptBudgetExceeded("script exceeded its per-call time budget")
+        return tracer
+
+    old = sys.gettrace()
+    if traced:
+        sys.settrace(tracer)
+    try:
+        for i, a in enumerate(args):
+            count, deadline = 0, time.perf_counter() + budget_ms / 1000.0
+            answer = fn(a)
+            if answer is not None:
+                return i, answer
+        return len(args), None
+    finally:
+        if traced:
+            sys.settrace(old)
+
+
 # ───────── compile / module container ────────────────────────────────────
 
 
@@ -366,7 +430,9 @@ class CompiledScript:
         })
         self.globals = g
 
-        code_obj = compile(code, f"<script:{script_id[:8]}>", "exec")
+        # The name the script's own lines carry in a traceback (see _where).
+        self._file = f"<script:{script_id[:8]}>"
+        code_obj = compile(code, self._file, "exec")
         # Module body executes once, under the same budget as a hook call.
         call_budgeted(
             eval, code_obj, g, budget_ms=100.0, traced=not trusted,
@@ -392,10 +458,33 @@ class CompiledScript:
         fn = self.hooks.get(hook)
         if fn is None:
             return None
+        return self._guard(hook, call_budgeted, fn, *args, budget_ms=budget_ms)
+
+    def first_answer(self, hook: str, args: list, budget_ms: float = 50.0) -> tuple[int, Any]:
+        fn = self.hooks.get(hook)
+        if fn is None:
+            return len(args), None
+        return self._guard(hook, first_answer, fn, args, budget_ms=budget_ms)
+
+    def _guard(self, hook: str, how: Callable, *args: Any, budget_ms: float) -> Any:
         try:
-            return call_budgeted(fn, *args, budget_ms=budget_ms,
-                                 traced=not self.trusted)
+            return how(*args, budget_ms=budget_ms, traced=not self.trusted)
         except ScriptBudgetExceeded:
             raise
         except Exception as e:
-            raise ScriptError(f"{hook}() raised {type(e).__name__}: {e}") from e
+            raise ScriptError(f"{hook}() raised {type(e).__name__}: {e}{self._where(e)}") from e
+
+    def _where(self, e: BaseException) -> str:
+        """" (line N of the script)" for an error a hook raised: the innermost
+        line of the script's own code in the traceback. An AI was told "decide()
+        raised KeyError: 'cashUsd'" and had to guess where, at the cost of
+        another test run. Read here, outside the sandbox, from an exception
+        that is already caught: the script itself still cannot reach a frame or
+        a traceback (_FORBIDDEN_ATTRS). Empty when no line of the script is in
+        it."""
+        line, tb = None, e.__traceback__
+        while tb is not None:
+            if tb.tb_frame.f_code.co_filename == self._file:
+                line = tb.tb_lineno
+            tb = tb.tb_next
+        return f" (line {line} of the script)" if line else ""

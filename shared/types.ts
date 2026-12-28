@@ -39,6 +39,11 @@ export interface TraderConfig {
   accountMode: AccountMode;
   /** The paper account's starting balance; Reset puts the book back on it. */
   paperBankrollUsd: number;
+  /** Paper: use Kalshi's live data connection with the saved key (the real
+   *  settlement index, the live order book, every trade). The key signs the
+   *  opening of that connection and nothing else. Off until switched on;
+   *  personal, and no AI agent can write it. */
+  paperLiveData?: boolean;
   /** Live: before a buy, move the shortfall onto the exchange shard the market
    *  trades on (python/shard_rail.py). On unless switched off. Personal, and
    *  no AI agent can write it or its cap. */
@@ -174,7 +179,11 @@ export interface TraderConfig {
   perpsFarmMaxCostBps?: number;
   perpsFarmMaxFeeBps?: number;             // pre-trade gate: only farm while the charged maker fee ≤ this (0 = off)
   crypto15mIndicatorDetect?: boolean;            // compute underlying MACD/RSI (rule fields, detection-only)
+  crypto15mFastExits?: boolean;            // 15m stops and take-profits checked on every new price
+  paperFullTape?: boolean;                 // Paper experiment: whale scanner reads every public trade
   crypto15mSpotWs?: boolean;                     // Coinbase WS spot feed (BRTI proxy) + final-minute settlement tracker
+  crypto15mOutsideData?: boolean;                // read each coin's perp funding, premium and open interest (Hyperliquid, one read a minute)
+  crypto15mIndexReads?: boolean;                 // read Kalshi's public settlement index series (about 160 KB per coin per quarter-hour)
   crypto15mArbDetect?: boolean;                  // detect Up+Down ≠ $1 arbitrage
   crypto15mArbMinEdgeCents?: number;             // minimum edge (cents) to flag an arb
   crypto15mUseRules?: boolean;                   // use the composed rule-set as the entry gate
@@ -241,6 +250,9 @@ export interface TraderConfig {
   /** The plain HTTP API (/api/v1) on the same loopback listener and token.
    *  Off by default; every call runs through the MCP dispatcher's rails. */
   mcpHttpEnabled?: boolean;
+  /** The Brain: connected AIs read the shared notes and add their own. On
+   *  unless the user switched it off on the Brain page. */
+  mcpBrain?: boolean;
   /** Autopilot: an agent run on a timer with the AI analysis key. Off by
    *  default; the only AI call that happens without a click. */
   autopilotEnabled?: boolean;
@@ -320,6 +332,9 @@ export interface PaperStatus {
   cashUsd: number;
   restingOrders: number;
   hasKalshiKey: boolean;
+  /** "Live Kalshi data in Paper": the switch, and what the connection gives
+   *  right now. `available` false = this build has no live feed at all. */
+  liveData?: { on: boolean; available: boolean; connected: boolean; index: boolean; books: number };
 }
 
 
@@ -359,6 +374,10 @@ export interface AppState {
   /** The onboarding revision this user has been through (shared/onboarding.ts).
    *  Lower than ONBOARDING_REVISION → it opens once more on launch. */
   onboardingSeen?: number;
+  /** This install has a Kalshi account: a saved key, a Live account, or the
+   *  user said so. Until then no page of Kalshi's website opens without the
+   *  app asking first (shared/kalshiGate.ts). */
+  kalshiAccountKnown?: boolean;
 }
 
 
@@ -595,12 +614,58 @@ export interface Crypto15mAsset {
   entryCost: number | null;
   yesBid?: number | null;
   yesAsk?: number | null;
+  /** Where this pass's price came from: the live feed, the order book read in
+   *  this pass, or (Live, last resort, never recorded) Kalshi's cached list. */
+  quoteSource?: 'feed' | 'book' | 'list' | null;
+  quoteMs?: number | null;       // when that price was read
+  /** Where this coin's spotUsd came from: 'kalshi-cf' (the settlement index),
+   *  'coinbase-ws', 'coinbase-ws+index' (moved onto the index by the measured
+   *  gap), or a polled source's name. */
+  spotSource?: string | null;
+  /** Kalshi's public 60-second average of the settlement index, and its age. */
+  indexAvg60Usd?: number | null;
+  indexAgeSec?: number | null;
+  /** Coinbase's price above (+) or below (-) the index, basis points. */
+  spotVsIndexBp?: number | null;
+  /** The coin's own futures market (python/outside_data.py, Hyperliquid's
+   *  public numbers): the last hourly funding paid and the one running now,
+   *  both as percent a year; the perp over (+) or under (-) the coin in basis
+   *  points; open interest in USD and its change over 15 minutes in percent. */
+  perpFundingAprPct?: number | null;
+  perpFundingNextAprPct?: number | null;
+  perpPremiumBp?: number | null;
+  perpOiUsd?: number | null;
+  perpOiChange15mPct?: number | null;
+  /** The same coin's perpetual at Kraken Futures, from five-minute buckets
+   *  that are over (so up to 5.5 minutes old), and downloadable as history:
+   *  taker buying minus selling in percent of volume (-100..+100) over 5 and
+   *  15 minutes, USD traded, mark over (+) or under (-) its index in basis
+   *  points, open-interest change and forced closes over 15 minutes, and the
+   *  percent of accounts that are long. */
+  futFlow5mPct?: number | null;
+  futFlow15mPct?: number | null;
+  futVolume5mUsd?: number | null;
+  futPremiumBp?: number | null;
+  futOiChange15mPct?: number | null;
+  futLiq15mUsd?: number | null;
+  futLongPct?: number | null;
+  /** Kalshi's own perpetual on this coin, from the same five-minute buckets:
+   *  USD traded in the last one, and its open-interest change over three. */
+  kalshiPerpVolume5mUsd?: number | null;
+  kalshiPerpOiChange15mPct?: number | null;
+  /** BTC only: the volatility Kalshi's hourly price ladder is pricing in, in
+   *  the unit of sigma1m, and the minutes to that ladder's close. */
+  ladderSigma1m?: number | null;
+  ladderMinsLeft?: number | null;
+  yesBidSize?: number | null;    // contracts at the best bid / ask, when known
+  yesAskSize?: number | null;
   inWindow: boolean;
   signal: boolean;
   openMarketCount: number;
   error: string | null;
   // timing + cross-asset correlation (optional rule-builder fields)
   hourUtc?: number | null;       // current UTC hour 0-23
+  weekdayUtc?: number | null;    // day of the week in UTC, 0 = Monday … 6 = Sunday
   peersAgree?: number | null;    // 0..1 — fraction of other coins favoring the same side
   marketBias?: number | null;    // -1..1 — market-wide up/down lean (breadth)
   // Up+Down ≠ $1 arbitrage (market-neutral edge, detection-only)
@@ -616,6 +681,9 @@ export interface Crypto15mAsset {
   rsi?: number | null;           // Wilder RSI(14), 0..100
   // spot-vs-strike settlement model (detection-only rule fields)
   strikeUsd?: number | null;       // Kalshi strike (fallback: tracked window open)
+  /** Where strikeUsd came from: Kalshi's own strike, or the first price this
+   *  app saw in the window while Kalshi had not published one. */
+  strikeSource?: 'kalshi' | 'open' | null;
   deltaSignedPct?: number | null;  // (spot − strike)/strike; + = above strike
   sigma1m?: number | null;         // realized 1-min return vol (fraction/√min)
   modelProb?: number | null;       // model P(up) under Kalshi's 60s-average settlement rule
@@ -666,6 +734,8 @@ export interface Crypto15mPosition {
   createdAt: string;
   resolvedAt: string | null;
   error: string | null;
+  /** Paper only: why this order or sale is part-filled or not booked yet (engine's words). */
+  fillNote?: string | null;
 }
 
 export interface Crypto15mStats {
@@ -725,9 +795,14 @@ export interface CoinOptimizeAgg {
   n: number;
   wins: number;
   winRate: number | null;
-  netCents: number;
+  netCents: number | null;   // null = no trades, never 0
   t: number | null;
   pnlUsd: number;
+  /** 95% range, on held-out results only. null = too little data to give one. */
+  evLowCents?: number | null;
+  evHighCents?: number | null;
+  /** The engine's judgement of a held-out result, the same one a backtest gets. */
+  verdict?: BacktestVerdictData | null;
 }
 
 export interface CoinOptimizeSlot {
@@ -740,6 +815,10 @@ export interface CoinOptimizeSlot {
   holdout: CoinOptimizeAgg | null;
 }
 
+export type CoinOptimizePick = CoinOptimizeAgg & {
+  name: string; score: number; holdout?: CoinOptimizeAgg | null;
+};
+
 export interface CoinOptimizeResult {
   coin: string;
   granularityH: number;
@@ -747,8 +826,23 @@ export interface CoinOptimizeResult {
   holdoutDays: number;
   strategiesSwept: number;
   schedule: CoinOptimizeSlot[];
-  coinWinner: (CoinOptimizeAgg & { name: string; score: number }) | null;
+  /** Its own numbers come from the data it was picked on; `holdout` does not. */
+  coinWinner: CoinOptimizePick | null;
+  /** Best try when nobody was picked, so the user sees how close it came. */
+  closest?: CoinOptimizePick | null;
+  /** Held-out trades of the picked schedule. n = 0: there were none. */
   assembled: CoinOptimizeAgg;
+  trainWindows?: number;       // quarter-hours picked on
+  holdoutWindows?: number;     // quarter-hours kept back
+  holdoutFrom?: string | null;
+  holdoutTo?: string | null;
+  skippedBelowStop?: number;
+  /** The exits every strategy was scored with (snake_case config keys). */
+  execution?: Record<string, number>;
+  /** Share of fair-bet replays whose best strategy looked at least this good. */
+  luckPct?: number | null;
+  /** What the prices were; 'late-snapshots' flatters anything that follows the coin. */
+  dataKind?: 'recorded' | 'late-snapshots' | 'history' | 'mixed';
   caveat: string;
 }
 
@@ -781,11 +875,200 @@ export interface Crypto15mSizing {
   note: string;
 }
 
+/** How long the user's orders take to reach Kalshi (python/latency.py). */
+export interface OrderSpeed {
+  /** From a price changing at Kalshi to our order arriving there. */
+  delayMs: number;
+  /** Send to answer, one order. */
+  roundMs: number;
+  /** false = no live price feed to compare with, so delayMs is the round trip. */
+  exact: boolean;
+  samples: number;
+  /** Newest sample, epoch seconds. */
+  at: number;
+}
+
+/** One past order of the bot: what happened, or what a backtest says of it. */
+export interface RealityResult {
+  /** Average entry price. null = it never filled. */
+  cents: number | null;
+  contracts: number;
+  exit: string;
+  pnlUsd: number;
+}
+
+export interface RealitySummary {
+  /** Every finished 15m order. */
+  orders: number;
+  /** Those with recorded prices, so the backtest could replay them. */
+  checked: number;
+  /** Of those, how many had the detailed recording. */
+  detailed: number;
+  sameFill: number;
+  onlyReal: number;
+  onlyTest: number;
+  bothFilled: number;
+  sameExit: number;
+  /** Positive: you paid more than the backtest thought. */
+  entryGapCents: number | null;
+  realPnlUsd: number | null;
+  testPnlUsd: number | null;
+  /** Per contract ordered. Positive: the backtest promised more than you got.
+   *  Decides nothing any more: the headline is `verdict`. */
+  tooGoodCents: number | null;
+  /** Checked orders that filled, for the user or in the backtest. */
+  filled?: number;
+  /** python/reality_check.py `_verdict`: the engine decides, the card picks words. */
+  verdict?: {
+    id: 'too-few' | 'nothing-filled' | 'better' | 'worse' | 'fills-differ' | 'exits-differ' | 'orders-differ' | 'match';
+    tone: 'good' | 'bad' | 'warn';
+    needOrders: number;
+  } | null;
+  /** (backtest - you) per contract that traded on either side. */
+  gapPerTradedCents?: number | null;
+  /** The average size of that gap order by order: opposite errors do not cancel. */
+  typicalGapCents?: number | null;
+  /** Newest first, at most 50. */
+  rows: {
+    id: number; at: string; asset: string; side: 'up' | 'down'; ordered: number;
+    limitCents: number; detailed: boolean; real: RealityResult; test: RealityResult;
+  }[];
+}
+
+/** python/reality_check.py. Live and Paper apart: Paper's fills are simulated. */
+export interface RealityCheck {
+  sinceDays: number;
+  ranAt: number;
+  live: RealitySummary;
+  paper: RealitySummary;
+}
+
+/** python/market_history.py: what was downloaded, and the download under way. */
+export interface PriceHistory {
+  running: boolean;
+  kind: 'markets' | 'moments' | 'trades' | null;
+  done: number;
+  total: number;
+  message: string | null;
+  markets: number;
+  moments: number;
+  from: string | null;
+  to: string | null;
+  bytes: number;
+  /** This download so far. Optional: an older engine does not send them. */
+  requests?: number;
+  downloaded?: number;                  // bytes on the wire
+  /** Downloaded markets that also have Kalshi's list of their trades. */
+  trades?: { markets: number; from: string | null };
+  /** Per coin: [requests, megabytes] for one day of trades. Measured estimates. */
+  tradeCostPerDay?: Record<string, [number, number]>;
+  tradeSecPerRequest?: number;
+  maxTradeDays?: number;
+}
+
+/** The engine's judgement of a backtest (python/replay.py `verdict`). Made
+ *  there, once; the screen only picks translated words for `id`, and an AI
+ *  agent reads the same one. */
+export interface BacktestVerdictData {
+  id: 'no-trades' | 'cannot-judge' | 'too-few' | 'depends-on-fills' | 'within-data-error'
+    | 'profitable' | 'losing' | 'could-be-luck';
+  /** English, for agents. The screen has its own translated words per id. */
+  title: string;
+  reason: string;
+  text: string;
+  tone: 'good' | 'bad' | 'warn';
+  /** Independent events: quarter-hours or games, not trades. */
+  events: number;
+  eventsWon: number;
+  eventsLost: number;
+  lowCents: number | null;
+  highCents: number | null;
+  allFilledCents: number | null;
+  /** How far results on this data were from real trades when measured. null = not measured. */
+  dataErrorCents: number | null;
+  /** false: the data only flatters a result. */
+  dataErrorBothWays: boolean;
+  /** Filled orders for more than one contract with no record of the size on
+   *  offer: each was assumed to fill whole at one price. `sizeAssumed`: most of
+   *  them, so a profit is "depends-on-fills", never "profitable". */
+  sizeAssumed?: boolean;
+  sizeAssumedOrders?: number;
+  filledOrders?: number;
+  /** Script tests: different script versions shown a result on this data, this
+   *  one included, by the user and their AIs together. null: not counted. */
+  tries?: number | null;
+  /** Where the range starts when that many tries are allowed for. With
+   *  lowCents above zero and this at or under it, the id is could-be-luck. */
+  triesLowCents?: number | null;
+  /** The engine's answer to "did a range above zero stay above it with the
+   *  tries allowed for?"; null when the tries did not decide the verdict. */
+  triesHeld?: boolean | null;
+  /** This is the result on the held-back newest third of the data. */
+  heldBack?: boolean;
+  data: {
+    kind: 'recorded' | 'late-snapshots' | 'mixed' | 'history' | 'history-trades' | 'history-mixed' | 'signals';
+    orders: number;
+    lateOrders: number;
+    /** Orders in downloaded markets tested on the market's own trades; the rest of a history run had one price a minute. */
+    tradeOrders?: number;
+    /** Downloaded markets by how they were tested; null for other data. */
+    historyMarkets?: { withTrades: number; partTrades?: number; minutesOnly: number } | null;
+    /** Orders in recorded markets with only saved snapshots: nothing says whether their prices were current. */
+    bareOrders?: number;
+    /** What downloaded history was checked against: results were between lowCents and highCents of real trades. */
+    measured?: { markets: number; lowCents: number; highCents: number } | null;
+  };
+}
+
 export interface Crypto15mBacktest {
   n: number;
   wins: number;
-  winRate: number;
-  netEvCentsPerContract: number;
+  /** null with zero trades: a rate of nothing is not 0%. */
+  winRate: number | null;
+  netEvCentsPerContract: number | null;
+  verdict?: BacktestVerdictData | null;
+  /** Separate events (quarter-hours or games) behind the trades. */
+  events?: number;
+  eventsWon?: number;
+  eventsLost?: number;
+  /** What the prices were: the app's recordings, old late ones, downloaded, or a mix.
+   *  Downloaded: 'history' is one price a minute, 'history-trades' the same with the
+   *  market's own trades, 'history-mixed' some orders on each. */
+  dataKind?: 'recorded' | 'late-snapshots' | 'history' | 'history-trades' | 'history-mixed' | 'mixed';
+  /** Downloaded markets by how they were tested. Only on a test of downloaded history. */
+  historyMarkets?: { withTrades: number; partTrades?: number; minutesOnly: number } | null;
+  source?: 'recorded' | 'history';
+  /** Contracts that really traded. `contracts` is the order-size setting. */
+  contractsTraded?: number;
+  /** 95% range for the edge. null = too little data to give one, never 0. */
+  evLowCents?: number | null;
+  evHighCents?: number | null;
+  /** 15m only: what happened to the simulated orders. */
+  fills?: {
+    orders: number; unfilled: number; stopLoss: number; takeProfit: number; blind: number;
+    /** Orders tested on the recorded live order book. */
+    taped?: number;
+    /** Orders with only price snapshots behind them. */
+    snapshots?: number;
+    /** Orders on old recordings whose prices were about 25 s late. */
+    late?: number;
+    /** Orders in downloaded markets tested on the market's own list of trades. */
+    traded?: number;
+    /** Orders with no record of the size on offer: assumed to fill whole at one price. */
+    noSize?: number;
+    /** Orders with no list of Kalshi's trades behind them. */
+    noTrades?: number;
+    /** Orders in markets with no price recording at all, only saved snapshots. */
+    noTape?: number;
+    /** Exits sent while no prices were being recorded, so the sale price is a guess. */
+    exitUnknown?: number;
+    /** Exits that never found a buyer before the market closed. */
+    exitMissed?: number;
+    /** Edge if every resting order had filled; null when none went unfilled. */
+    allFilledCents: number | null;
+  };
+  /** Why these numbers must not be judged, when they cannot be. */
+  noVerdict?: string | null;
   totalPnlUsd: number;
   maxDrawdownUsd: number;
   contracts: number;
@@ -833,7 +1116,7 @@ export interface ScriptValidation {
   ctxFields: string[];
 }
 
-// Structured script-API reference (rendered by the Scripts page docs panel;
+// Structured script-API reference (rendered by the Strategies page;
 // generated backend-side from the same sources as the AI context pack).
 export interface ScriptApiDocs {
   contract: string;
@@ -843,7 +1126,16 @@ export interface ScriptApiDocs {
     maxEntryCents: number; maxContracts: number; maxOpen: number;
     dailyLossUsd: number; defaultOrderSize: number;
   };
-  examples: { name: string; code: string }[];
+  examples: ScriptExample[];
+}
+
+/** A starter strategy (python/script_examples.py). */
+export interface ScriptExample {
+  id: string;
+  group: 'crypto15m' | 'signals' | 'app';
+  name: string;
+  description: string;
+  code: string;
 }
 
 // Same shape as a replay backtest plus the script run extras.
@@ -853,7 +1145,33 @@ export interface ScriptBacktest extends Crypto15mBacktest {
   scriptLogs?: string[];
   /** Present when the script has a decide_signal hook: the whale/momentum
    *  signal replay (follower economics), separate from the crypto result. */
-  signalResult?: (Crypto15mBacktest & { tStat?: number | null; scriptError?: string | null }) | null;
+  /** Set when the numbers at this level are empty (a script with no decide()). */
+  note?: string;
+  /** What this result was made on: the older part of the period (`work`), its
+   *  held-back newest third (`held`), or all of it when there is too little to
+   *  hold any back. */
+  part?: 'work' | 'held' | 'all';
+  /** Different script versions shown a result on this data (python/backtest_tries.py). */
+  tries?: { total: number; byAgents: number } | null;
+  /** The newest third of the period, which a normal test does not read. */
+  heldBack?: {
+    available: boolean;
+    /** This result IS the held-back part's. */
+    shown: boolean;
+    quarterHours: number;
+    from?: string;
+    to?: string;
+    workQuarterHours?: number;
+    haveQuarterHours?: number;
+    needQuarterHours?: number;
+    /** Versions already checked on this held-back part, this one included when shown. */
+    looks?: number;
+  } | null;
+  signalResult?: (Crypto15mBacktest & {
+    tStat?: number | null; scriptError?: string | null;
+    /** Follows whose signal has no result yet: they hold a place, outside the profit. */
+    stillOpen?: number;
+  }) | null;
 }
 
 export interface CollectionStats {
@@ -869,6 +1187,25 @@ export interface CollectionStats {
     recent: { ticker: string; category: string; taker_side: string; price: number; dollar_value: number; outcome_correct: number | null; resolved: number; created_at: string }[];
   };
   collecting: { c15: boolean; main: boolean };
+  quality: CollectionQuality;
+  /** What the downloaded history file holds. null = it could not be read. */
+  downloaded?: { markets15m: number; from: string | null; to: string | null; signalMoments: number; downloadRunning: boolean } | null;
+}
+
+/** How good the recording was over the last `days`. null = not known, a dash. */
+export interface CollectionQuality {
+  days: number;
+  medianGapSec: number | null;          // between two saved prices of one market
+  p90GapSec: number | null;
+  windows: number;                      // finished 15-minute windows recorded
+  followedPct: number | null;           // of those, seen in the first and last 90s
+  pendingOverHour: number;              // finished over an hour ago, result unknown
+  tape: { sinceMs: number | null; bytes: number | null; markets: number | null };
+  /** Trades on the tape. `listed`: markets with Kalshi's own list of them.
+   *  `fit` false: the tape is full of prices and keeps no trades at all. */
+  tapeTrades?: { sinceMs: number | null; markets: number | null; listed: number | null; fit: boolean | null };
+  whaleTapeSeenPct: number | null;      // share of Kalshi's trades the scanner looked at
+  momentumTapeSeenPct: number | null;
 }
 
 export interface PerpsWallet {
@@ -1096,7 +1433,16 @@ export interface KryptApi {
     /** Really quits (closing the window only hides it to the tray). */
     quit: () => Promise<ActionResult>;
     getReferralUrl: () => Promise<string>;
-    factoryReset: () => Promise<ActionResult<{ deleted: Record<string, number> }>>;
+    /** Main is holding a link to Kalshi's website and asks "do you have a
+     *  Kalshi account?" first. No link crosses: main keeps it. */
+    onKalshiAsk?: (cb: () => void) => () => void;
+    /** The answer. `new` opens the sign-up link and keeps the held link;
+     *  `have` opens the held link; `cancel` drops it. */
+    kalshiAccount: (answer: 'new' | 'have' | 'cancel') => Promise<void>;
+    /** `copyFailed`: nothing was wiped, because the copy it takes first could not
+     *  be saved. Ask the user, then call again with `withoutCopy` to go ahead. */
+    factoryReset: (opts?: { withoutCopy?: boolean }) =>
+      Promise<ActionResult<{ deleted: Record<string, number>; copyFailed?: boolean }>>;
     onDataReset: (cb: (payload: unknown) => void) => () => void;
     /** Main asks the window to show a page (the tray's Live "Resume" opens
      *  the Dashboard rather than arming real-money trading unasked). */
@@ -1136,6 +1482,14 @@ export interface KryptApi {
     clear: () => Promise<ActionResult>;
     onChanged: (cb: (payload: unknown) => void) => () => void;
   };
+  /** The Brain: saved notes about making strategies, and the log of tests. */
+  brain: {
+    list: (args?: { kind?: string; query?: string; scriptId?: string }) =>
+      Promise<import('./brain').BrainData | null>;
+    save: (note: import('./brain').BrainNoteDraft) => Promise<{ note: import('./brain').BrainNote }>;
+    delete: (id: number) => Promise<{ ok: boolean }>;
+    pin: (id: number, on: boolean) => Promise<{ note: import('./brain').BrainNote }>;
+  };
   /** The paper account: real prices, imaginary money. */
   paper: {
     status: () => Promise<PaperStatus | null>;
@@ -1166,7 +1520,11 @@ export interface KryptApi {
     cancelAllOpen: () => Promise<ActionResult<{ canceled: number }>>;
     status: () => Promise<TradingStatus | null>;
     collection: () => Promise<CollectionStats | null>;
-    exportData: () => Promise<{ dir: string; files: string[] } | null>;
+    /** `tape` adds the millisecond prices, which can be hundreds of MB. */
+    exportData: (opts?: { tape?: boolean }) => Promise<{ dir: string; files: string[] } | null>;
+    orderSpeed: () => Promise<{ latency: OrderSpeed | null } | null>;
+    /** Sends real 1¢ orders in Live. Only ever from the user's confirmed click. */
+    testOrderSpeed: () => Promise<{ ok: boolean; message: string; latency: OrderSpeed | null } | null>;
     flatten: () => Promise<ActionResult<{ closed: number }>>;
   };
   data: {
@@ -1185,8 +1543,16 @@ export interface KryptApi {
     snapshot: () => Promise<Crypto15mSnapshot>;
     status: () => Promise<Crypto15mStatus>;
     edgeHealth: () => Promise<EdgeHealth | null>;
-    backtest: (args?: { sinceDays?: number; config?: Partial<TraderConfig> }) => Promise<Crypto15mBacktest | null>;
+    backtest: (args?: { sinceDays?: number; config?: Partial<TraderConfig>; source?: 'recorded' | 'history' }) =>
+      Promise<Crypto15mBacktest | null>;
+    priceHistory: () => Promise<PriceHistory | null>;
+    /** `markets`: finished 15m markets. `moments`: prices around the main bot's signals.
+     *  `trades`: every trade of the downloaded markets, a week at most. */
+    downloadHistory: (args: { kind: 'markets' | 'moments' | 'trades'; sinceDays: number; config?: Partial<TraderConfig> }) =>
+      Promise<PriceHistory | null>;
+    stopHistory: () => Promise<PriceHistory | null>;
     backtestMain: (args?: { sinceDays?: number; config?: Partial<TraderConfig> }) => Promise<Crypto15mBacktest | null>;
+    realityCheck: (args?: { sinceDays?: number }) => Promise<RealityCheck | null>;
     history: (args?: { limit?: number; includePaper?: boolean }) => Promise<{ rows: Crypto15mPosition[] } | null>;
   };
   scripts: {
@@ -1197,8 +1563,11 @@ export interface KryptApi {
     setEnabled: (id: string, enabled: boolean) => Promise<{ script: UserScript }>;
     setTrusted: (id: string, trusted: boolean) => Promise<{ script: UserScript }>;
     validate: (code: string, trusted?: boolean) => Promise<ScriptValidation>;
-    backtest: (args: { id?: string; code?: string; sinceDays?: number; config?: Record<string, unknown> }) =>
-      Promise<ScriptBacktest | null>;
+    backtest: (args: {
+      id?: string; code?: string; sinceDays?: number; config?: Record<string, unknown>;
+      /** true: the result on the held-back newest third alone. */
+      heldBack?: boolean;
+    }) => Promise<ScriptBacktest | null>;
     contextPack: () => Promise<{ text: string }>;
     /** Structured API reference for the in-app docs panel. */
     docs: () => Promise<ScriptApiDocs>;

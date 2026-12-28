@@ -38,9 +38,12 @@ import crypto15m_trader
 import db
 import kalshi_api
 import kalshi_auth
+import kalshi_index
+import latency
 import script_sandbox
 import trader
 from script_backtest import (
+    DECIDE_BUDGET_MS, live_ctx, portfolio_ctx, position_lite,
     sanitize_intent, sanitize_manage, sanitize_signal_action, signal_to_js,
 )
 
@@ -72,7 +75,8 @@ _last_patch_t: dict[str, float] = {}
 # historical backlog as "new" signals.
 _sig_marks: dict[str, Optional[int]] = {"whale": None, "momentum": None}
 
-DECIDE_BUDGET_MS = 50.0
+# DECIDE_BUDGET_MS (50 ms a call) is script_backtest's: one number for the test
+# and for live, so a script cannot pass one and be stopped by the other.
 TRUSTED_TIMEOUT_S = 0.25       # coarse containment for untraced trusted hooks
 # Compile (module body) + on_start get a one-time generous budget: trusted
 # scripts legitimately `import requests`/`numpy` at top level and a cold
@@ -231,8 +235,9 @@ def _script_daily_pnl(conn, sid: str, env: str, *, paper: bool) -> float:
 
     Scoped to the CURRENT mode: paper (dry_run) and live rows must never share
     the breaker's bucket, or a morning of simulated paper wins would let real
-    live losses run past script_daily_loss_usd the same day. bot_positions
-    signal follows are live-only, so they only count in live mode."""
+    live losses run past script_daily_loss_usd the same day. Signal follows
+    (bot_positions) are real orders in Live, and paper orders in a Paper account
+    (env 'paper'); a Live account's own paper mode has none."""
     total = 0.0
     try:
         row = conn.execute(
@@ -244,7 +249,7 @@ def _script_daily_pnl(conn, sid: str, env: str, *, paper: bool) -> float:
         total += float(row[0] or 0.0)
     except Exception:
         pass
-    if not paper:
+    if not paper or env == kalshi_auth.PAPER:
         try:
             row = conn.execute(
                 """SELECT COALESCE(SUM(pnl_usd), 0) FROM bot_positions
@@ -270,7 +275,7 @@ def _count_open_for_script(conn, sid: str, env: str, *, paper: bool) -> int:
         ).fetchone()[0]
     except Exception:
         pass
-    if not paper:
+    if not paper or env == kalshi_auth.PAPER:
         try:
             n += conn.execute(
                 """SELECT COUNT(*) FROM bot_positions
@@ -327,6 +332,11 @@ async def _place_intent(s: dict, a: dict, intent: dict, cfg: dict,
     Mirrors _open_entry's crash-safety: the row is inserted BEFORE the POST
     so a lost response can always be reconciled via the client_order_id."""
     sid = str(s["id"])
+    if crypto15m_trader.on_list_price(a):
+        # run_tick does not ask decide() on Kalshi's cached list price; this is
+        # for any other caller. A quiet skip: not an attempt, so the script is
+        # asked again once the coin has a current price.
+        return None
     side = intent["side"]
     direction = crypto15m_trader.direction_for_favorite(side)
     ticker = a.get("ticker")
@@ -377,13 +387,23 @@ async def _place_intent(s: dict, a: dict, intent: dict, cfg: dict,
         # Paper mode: rest a dry_run row at the same limit the live path would
         # have placed — _paper_manage_position simulates the fill against live
         # quotes on the next crypto15m tick, exactly like paper runners.
-        row.update({"status": "submitted", "dry_run": True})
+        # sent_ms: a paper order that RESTS fills only on an order book read
+        # after it was placed (crypto15m_trader.paper_quote).
+        row.update({"status": "submitted", "dry_run": True,
+                    "sent_ms": latency.engine_now_ms()})
         with db.get_db() as conn:
             pid = db.insert_crypto15m_position(conn, row)
             logger.info(
                 f"[scripts] {sid[:8]} PAPER entry {a['asset']} {direction} "
                 f"x{contracts} @ {limit_cents}c ({intent.get('reason') or 'no reason'})"
             )
+        # An order at or over the ask it was decided on trades at once with
+        # the taker fee (when that price is at most 2 s old): as many
+        # contracts as the order book showed inside the limit, each at its own
+        # price, and the rest waits. Left to the next pass it bought at
+        # whatever the ask was by then.
+        crypto15m_trader.paper_cross_at_once(pid, a, side, limit_cents, contracts)
+        with db.get_db() as conn:
             return db.fetch_crypto15m_by_id(conn, pid)
 
     # Insert BEFORE the POST (see _open_entry: a crash between POST and insert
@@ -438,14 +458,12 @@ async def _place_intent(s: dict, a: dict, intent: dict, cfg: dict,
 
 
 def _pos_lite(r: dict) -> dict:
-    """Compact position dict handed to on_fill / on_settle hooks."""
-    return {
-        "id": r.get("id"), "ticker": r.get("ticker"), "asset": r.get("asset"),
-        "side": r.get("side"), "contracts": r.get("filled_contracts") or 0,
-        "avgEntryCents": r.get("avg_entry_cents"),
-        "status": r.get("status"), "pnlUsd": r.get("pnl_usd"),
-        "exitReason": r.get("exit_reason"), "won": r.get("outcome_correct"),
-    }
+    """Compact position dict handed to on_fill / on_settle hooks. Built by the
+    function the backtest uses, so the two cannot grow different keys."""
+    return position_lite(
+        r.get("id"), r.get("ticker"), r.get("asset"), r.get("side"),
+        r.get("filled_contracts") or 0, r.get("avg_entry_cents"), r.get("status"),
+        r.get("pnl_usd"), r.get("exit_reason"), r.get("outcome_correct"))
 
 
 def _snake_to_camel(k: str) -> str:
@@ -528,29 +546,42 @@ async def _run_supervise(s: dict, mod: script_sandbox.CompiledScript,
 async def _paper_script_sell(pos: dict, env: str) -> None:
     """Book a simulated sell for a dry_run script position at the current
     executable bid — the paper counterpart of _place_exit, same booking shape
-    as _paper_manage_position's tp/sl sells."""
-    market = crypto15m_trader._ws_quote_market(pos["ticker"])
-    if market is None:
-        try:
-            market = await kalshi_api.fetch_market(pos["ticker"])
-        except Exception:
-            market = None
-    bid_c = crypto15m_trader._paper_side_bid_cents(market, pos.get("side") or "")
-    if bid_c is None:
-        return  # no quote to exit against — manage() will re-ask next tick
-    filled = int(pos.get("filled_contracts") or 0)
-    cost = float(pos.get("cost_usd") or 0.0)
-    proceeds = filled * bid_c / 100.0
-    fee = crypto15m_trader._paper_fee_usd(bid_c, filled, "taker")
-    pnl = proceeds - cost - float(pos.get("fees_usd") or 0.0) - fee
-    with db.get_db() as conn:
-        crypto15m_trader._mark_resolved(
-            conn, int(pos["id"]), status="settled", exit_reason="script_exit",
-            settlement_usd=proceeds, proceeds_usd=proceeds,
-            exit_filled_contracts=filled, exit_fees_usd=fee, pnl_usd=pnl,
-            outcome_correct=1 if pnl > 0.01 else 0,
-        )
-    logger.info(f"[scripts] PAPER script_exit {pos.get('asset')} pnl=${pnl:+.2f}")
+    as _paper_manage_position's tp/sl sells.
+
+    The bid is the order book's (crypto15m_trader.paper_quote), the price
+    manage() was shown. It used to be the single-market page, which Kalshi
+    caches: measured 5 to 9c behind the book. No current book, or a market
+    that has closed, books nothing: manage() asks again next tick, and after
+    the close the 15m pass books the settlement.
+
+    Only the contracts that bid shows are sold (crypto15m_trader.paper_sell):
+    the whole position used to sell at the best bid, however few stood there.
+    The unsold rest waits at that price as status 'exiting' until it sells or
+    the market closes, which is what a real script sale does, and like a real
+    one it is no longer handed to manage()."""
+    close = crypto15m._parse_close_epoch(pos.get("close_time") or "")
+    if close is not None and kalshi_auth.server_now() >= close:
+        return
+    # The paper stop of the 15m pass and its fast exits book the same row from
+    # their own tasks: one at a time, and look at the row again first.
+    async with crypto15m_trader.position_lock(int(pos["id"])):
+        with db.get_db() as conn:
+            pos = db.fetch_crypto15m_by_id(conn, int(pos["id"])) or pos
+        if pos.get("resolved") or pos.get("status") != "filled":
+            return
+        market = await crypto15m_trader.paper_quote(pos["ticker"])
+        # None: no quote to exit against (or no contracts shown at it).
+        # manage() will re-ask next tick.
+        row = crypto15m_trader.paper_sell(pos, market, "script_exit")
+    if row is None:
+        return
+    if row.get("resolved"):
+        logger.info(f"[scripts] PAPER script_exit {pos.get('asset')} "
+                    f"pnl=${float(row.get('pnl_usd') or 0.0):+.2f}")
+    else:
+        logger.info(f"[scripts] PAPER script_exit {pos.get('asset')}: sold "
+                    f"{row.get('exit_filled_contracts')} of {row.get('filled_contracts')}, "
+                    "the rest waits for a buyer")
 
 
 async def _manage_pass(s: dict, mod: script_sandbox.CompiledScript, cfg: dict,
@@ -566,19 +597,32 @@ async def _manage_pass(s: dict, mod: script_sandbox.CompiledScript, cfg: dict,
         if pos.get("status") != "filled" or int(pos.get("filled_contracts") or 0) <= 0:
             continue
         a = assets_by_ticker.get(str(pos.get("ticker")))
-        ctx = dict(a) if a else {
-            "ticker": pos.get("ticker"), "asset": pos.get("asset"),
-            "hasMarket": False, "minsLeft": None,
-        }
-        ctx["portfolio"] = portfolio
+        if a is None:
+            # The market is not in this pass's snapshot: the coin has no price
+            # right now (Paper: "No current price from Kalshi right now."), or
+            # the market has closed and its result is not booked yet. manage()
+            # would get a position with no minsLeft and no bid; a script that
+            # compares them raised and was switched off, for one failed read or
+            # after every close, and a script that is off no longer manages
+            # what it holds. There is nothing it could sell on either: not
+            # called this pass. The row's own stop and take-profit, and the
+            # settlement, are the 15m pass's work and carry on.
+            logger.debug(
+                f"[scripts] {sid[:8]} manage {pos.get('asset')}: no market data "
+                "this pass, not called")
+            continue
+        ctx = live_ctx(a, portfolio)
         bid_cents = None
-        if a:
-            if pos.get("side") == "up":
-                yb = a.get("yesBid")
-                bid_cents = round(float(yb) * 100, 1) if yb else None
-            else:
-                ya = a.get("yesAsk")
-                bid_cents = round((1.0 - float(ya)) * 100, 1) if ya else None
+        if pos.get("side") == "up":
+            yb = a.get("yesBid")
+            bid_cents = round(float(yb) * 100, 1) if yb else None
+        else:
+            ya = a.get("yesAsk")
+            # An ask of 1.00 is nobody offering YES: no bid for DOWN, so None,
+            # as the guide says and as an UP position has always had it. It
+            # came out as a bid of 0.0 and unrealizedPct -1.0.
+            bid_cents = (round((1.0 - float(ya)) * 100, 1)
+                         if ya and float(ya) < 1.0 else None)
         entry_c = float(pos.get("avg_entry_cents") or pos.get("entry_limit_cents") or 0)
         pos_lite = {
             "ticker": pos.get("ticker"), "asset": pos.get("asset"),
@@ -601,17 +645,15 @@ async def _manage_pass(s: dict, mod: script_sandbox.CompiledScript, cfg: dict,
                 await _paper_script_sell(pos, env)
             else:
                 # _place_exit prices at the real orderbook bid, falling back to
-                # the market quote mid. With market=None AND a failed orderbook
-                # fetch it bottoms out at its 0.1c floor — a fire-sale of the
-                # whole position — so REQUIRE a market dict (a stale snapshot
-                # bid is not a substitute: it can't price _place_exit's
-                # fallback) and retry next tick when no quote is reachable.
-                market = crypto15m_trader._ws_quote_market(pos["ticker"])
-                if market is None:
-                    try:
-                        market = await kalshi_api.fetch_market(pos["ticker"])
-                    except Exception:
-                        market = None
+                # the quote handed to it. That quote is the live ticker, else
+                # the order book, and the cached market page only when neither
+                # can be read (crypto15m_trader.exit_quote): it used to be the
+                # page whenever the ticker was quiet, about 25 s behind. With
+                # no quote at all nothing is sent (a stale snapshot bid is not
+                # a substitute) and manage() is asked again next tick;
+                # _place_exit itself sends nothing when nobody quotes the
+                # market, where it once rested the whole position at 0.1c.
+                market = await crypto15m_trader.exit_quote(pos["ticker"])
                 if market is None:
                     logger.info(
                         f"[scripts] {sid[:8]} manage sell {pos.get('asset')}: "
@@ -619,8 +661,13 @@ async def _manage_pass(s: dict, mod: script_sandbox.CompiledScript, cfg: dict,
                     continue
                 # 'script_exit' sells AT the bid — slippage-through only
                 # applies to stop_loss.
-                await crypto15m_trader._place_exit(
-                    pos, market, cfg, reason="script_exit")
+                async with crypto15m_trader.position_lock(pos["id"]):
+                    with db.get_db() as conn:
+                        now_pos = db.fetch_crypto15m_by_id(conn, pos["id"])
+                    # Its stop may have sold it while the script was thinking.
+                    if now_pos and now_pos.get("status") == "filled" and not now_pos.get("resolved"):
+                        await crypto15m_trader._place_exit(
+                            now_pos, market, cfg, reason="script_exit")
         else:  # update
             fields = {}
             if "take_profit_pct" in act:
@@ -676,9 +723,9 @@ async def _place_signal_follow(s: dict, sig: dict, source: str, act: dict,
             ya = crypto15m._price_dollars(m, "yes_ask")
             yb = crypto15m._price_dollars(m, "yes_bid")
             if direction == "yes":
-                ask = int(round(ya * 100)) if ya else None
+                ask = trader.reach_cents(ya * 100) if ya else None
             else:
-                ask = int(round((1.0 - yb) * 100)) if yb else None
+                ask = trader.reach_cents((1.0 - yb) * 100) if yb else None
     except Exception as e:
         logger.debug(f"[scripts] signal quote {ticker}: {e}")
     if not ask or not (1 <= int(ask) <= 99):
@@ -867,7 +914,11 @@ async def run_tick(cfg: dict, *, authed: bool) -> None:
     # must respect it too. Blocks NEW live entries only: manage()/exits,
     # lifecycle hooks, and paper simulation all keep running.
     risk_blocked = False
-    if not paper:
+    # A signal follow is an ordinary order, and in a Paper account orders go to
+    # the paper exchange like the main bot's. Only a Live account's own "Paper
+    # mode" cannot simulate one, so there the hook is not called.
+    follows = authed and (not paper or env == kalshi_auth.PAPER)
+    if not paper or follows:
         try:
             risk_blocked, risk_reason = trader._is_blocked_by_daily_risk(cfg, env)
             if risk_blocked:
@@ -881,9 +932,12 @@ async def run_tick(cfg: dict, *, authed: bool) -> None:
     except Exception as e:
         logger.debug(f"[scripts] lifecycle notify: {e}")
 
+    kalshi_index.touch()            # a script is about to decide on these prices
     snap = await crypto15m.snapshot(cfg)
     assets = [a for a in (snap.get("assets") or [])
               if a.get("hasMarket") and a.get("ticker")]
+    # A paper sale a script asks for below is booked on the book it was shown.
+    crypto15m_trader.note_snapshot_books(assets, snap.get("fetchedMs"))
     assets_by_ticker = {str(a.get("ticker")): a for a in assets}
     # Fetched once per tick, shared by every signal script.
     new_signals = _fetch_new_signals()
@@ -925,12 +979,8 @@ async def run_tick(cfg: dict, *, authed: bool) -> None:
             logger.debug(f"[scripts] risk query {sid[:8]}: {e}")
             continue
 
-        portfolio = {
-            "balanceUsd": balance_usd,
-            "openCount": open_count,
-            "openPositions": [_pos_lite(p) for p in open_crypto],
-            "todayPnlUsd": round(day_pnl, 2),
-        }
+        portfolio = portfolio_ctx(
+            balance_usd, [_pos_lite(p) for p in open_crypto], open_count, day_pnl)
 
         # ── manage(): dynamic exits over open crypto positions ────────
         try:
@@ -946,11 +996,24 @@ async def run_tick(cfg: dict, *, authed: bool) -> None:
         # ── decide(): crypto window entries ───────────────────────────
         max_open = int(cfg.get("script_max_open") or 2)
         died = False
-        if "decide" in mod.hooks and not risk_blocked:
+        if "decide" in mod.hooks and (paper or not risk_blocked):
             for a in assets:
                 if open_count >= max_open:
                     break
                 if not crypto15m.asset_enabled(cfg, str(a.get("asset") or "")):
+                    continue
+                if crypto15m_trader.on_list_price(a):
+                    # Kalshi's cached market list, about 25 s behind (the
+                    # ticker is quiet and the order book could not be read):
+                    # decide() is not asked on it, in Live or in a Live
+                    # account's Paper mode, as it is not asked about a coin
+                    # with no market. Scripts bought on that old price. Not an
+                    # attempt: the coin is offered again in the next pass.
+                    # manage() and the row's own stop are not touched.
+                    if crypto15m_trader._warn_once(f"script-list:{a.get('asset')}", 60.0):
+                        logger.info(
+                            f"[scripts] {a.get('asset')}: no current price from "
+                            "Kalshi this pass, so decide() is not asked about it")
                     continue
                 try:
                     with db.get_db() as conn:
@@ -958,8 +1021,7 @@ async def run_tick(cfg: dict, *, authed: bool) -> None:
                             continue
                 except Exception:
                     continue
-                ctx = dict(a)
-                ctx["portfolio"] = portfolio
+                ctx = live_ctx(a, portfolio)
                 try:
                     raw = await _call_hook(mod, "decide", ctx)
                 except script_sandbox.ScriptError as e:
@@ -990,9 +1052,8 @@ async def run_tick(cfg: dict, *, authed: bool) -> None:
             continue
 
         # ── decide_signal(): whale/momentum signal follows ────────────
-        # Signal follows are LIVE-only (bot_positions has no paper machinery).
         if ("decide_signal" in mod.hooks and new_signals
-                and authed and not paper and not risk_blocked):
+                and follows and not risk_blocked):
             for sig, source in new_signals:
                 if open_count >= max_open:
                     break

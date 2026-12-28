@@ -1,16 +1,21 @@
 import { useEffect, useRef, useState } from 'react';
-import { AlertTriangle, Bitcoin, FolderPlus, RefreshCw, RotateCcw, SlidersHorizontal, Wallet, Zap } from 'lucide-react';
+import { say } from '../utils/words';
+import { AlertTriangle, Bitcoin, FolderPlus, LayoutGrid, RefreshCw, RotateCcw, SlidersHorizontal, Wallet, Zap } from 'lucide-react';
 import type {
   Crypto15mAsset, Crypto15mPosition,
   Crypto15mSizing, Crypto15mSnapshot, Crypto15mStatus, RuleCondition, TraderConfig,
 } from '@shared/types';
 import { useApp } from '../state/AppStateProvider';
 import { useToast } from '../state/ToastProvider';
-import { Empty, NameDialog, Page, Switch, useOptimisticValue } from '../components/common';
+import { Advanced, Empty, NameDialog, Page, Switch, useOptimisticValue } from '../components/common';
 import { TickerLink } from '../components/KalshiTicker';
+import { GlassButton } from '../components/glass/GlassButton';
+import { GlassSegmented } from '../components/glass/GlassSegmented';
+import { MultiRunPanel } from '../components/MultiRunPanel';
 import { BacktestPanel } from '../components/BacktestPanel';
 import { ShardBalances } from '../components/terminal/ShardBalances';
-import { cls, fmtUsd } from '../utils/format';
+import { PaperLiveData } from '../components/PaperLiveData';
+import { cls, fmtSigned, fmtUsd } from '../utils/format';
 import { c15WaitingLiveRunners } from '../utils/c15Live';
 import { userMessage } from '../utils/errors';
 
@@ -22,10 +27,11 @@ function fmtSpot(v: number | null | undefined): string {
   return `$${v.toLocaleString(undefined, { maximumFractionDigits: dp })}`;
 }
 
-function fmtDelta(v: number | null | undefined): string {
+function fmtDelta(v: number | null | undefined, signed = false): string {
   if (v === null || v === undefined || Number.isNaN(v)) return '—';
-  const dp = v >= 100 ? 2 : v >= 1 ? 3 : 5;
-  return `$${v.toLocaleString(undefined, { maximumFractionDigits: dp })}`;
+  const m = Math.abs(v);
+  const dp = m >= 100 ? 2 : m >= 1 ? 3 : 5;
+  return `${v < 0 ? '-' : signed && v > 0 ? '+' : ''}$${m.toLocaleString(undefined, { maximumFractionDigits: dp })}`;
 }
 
 function fmtMins(v: number | null | undefined): string {
@@ -38,6 +44,24 @@ function pct(v: number | null | undefined): string {
   return `${Math.round(v * 100)}%`;
 }
 
+/** True when a snapshot's coin prices are Coinbase's last trade and not the
+ *  index Kalshi settles on. `source` is the backend's own code for where the
+ *  prices came from: "kalshi-cf", "coinbase-ws", "coinbase", joined by "+".
+ *  Paper never has "kalshi-cf" (that feed is on the signed socket), and the
+ *  page said nothing of it: measured 2026-12-25, Coinbase's price was 0.5 bp
+ *  from the settlement average for BTC but 2 to 5 bp for XRP and BNB, which
+ *  near the strike is the whole difference between Up and Down. */
+export function spotIsCoinbaseTrade(source: string | null | undefined): boolean {
+  const parts = (source ?? '').split('+');
+  return !parts.includes('kalshi-cf') && parts.some((p) => p.startsWith('coinbase'));
+}
+
+type Tab = 'markets' | 'strategy';
+const TABS: { value: Tab; label: string }[] = [
+  { value: 'markets', label: 'Markets and positions' },
+  { value: 'strategy', label: 'Strategy' },
+];
+
 export function Crypto15mPage() {
   const { config } = useApp();
   const [snap, setSnap] = useState<Crypto15mSnapshot | null>(null);
@@ -45,6 +69,8 @@ export function Crypto15mPage() {
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [tab, setTab] = useState<Tab>('markets');
+  const [showMultiRun, setShowMultiRun] = useState(false);
   const timer = useRef<number | null>(null);
 
   async function load() {
@@ -109,6 +135,7 @@ export function Crypto15mPage() {
     await patchAndReload({ crypto15mLive: next });
   }
 
+  const enabledRunners = roster.filter((r) => r.enabled).length;
   const live = snap?.assets.filter((a) => a.signal).length ?? 0;
   const enabled = !!config?.crypto15mEnabled;
   const liveArmed = !!config?.crypto15mLive;
@@ -119,7 +146,11 @@ export function Crypto15mPage() {
   const authed = !!status?.authed;
   const liveSupported = status?.liveSupported ?? true;
   const paperRunning = (status?.runners ?? []).some((r) => r.enabled && r.mode === 'paper');
-  const mode: Mode = !enabled ? 'OFF' : isLive ? 'LIVE' : paperRunning ? 'PAPER' : 'MONITOR';
+  // In Paper the engine forces every runner, the built-in one included, onto the
+  // practice account (crypto15m_trader: force_paper). The page said "Monitor
+  // only — not placing orders" there while paper orders were going out.
+  const paperAccount = !!status?.paperAccount;
+  const mode: Mode = !enabled ? 'OFF' : isLive ? 'LIVE' : paperRunning || paperAccount ? 'PAPER' : 'MONITOR';
   const openPos = status?.open ?? [];
   const recentPos = (status?.recent ?? []).filter((p) => p.resolved);
   // runnerId → display name, for the Multi-Run attribution column.
@@ -130,19 +161,22 @@ export function Crypto15mPage() {
   return (
     <Page
       title="15m Crypto"
-      subtitle="Kalshi 15-minute crypto markets. Settlement Sniper is the evidence-backed preset (it buys what the live settlement feed says is near-certain while the quote lags); everything else is experimental. Validate any change on the Backtest page before arming, and start small — one bad tail erases many small wins."
+      subtitle="The starter examples have no proven edge. Backtest any change before arming it, and start small: one bad loss can erase many small wins."
       actions={
-        <button
-          onClick={() => void load()}
-          className="inline-flex items-center gap-2 rounded-md border border-krypt-border bg-krypt-surface2 px-3 py-1.5 text-xs text-krypt-muted transition-colors hover:border-krypt-purple/40 hover:text-white"
-        >
-          <RefreshCw className="h-3.5 w-3.5" />
-          Refresh
-        </button>
+        <>
+          <GlassButton onClick={() => setShowMultiRun(true)} title="Run different 15m strategies on different coins at once">
+            <LayoutGrid className="h-4 w-4" />
+            Multi-Run{enabledRunners > 0 && ` (${enabledRunners})`}
+          </GlassButton>
+          <GlassButton onClick={() => void load()}>
+            <RefreshCw className="h-4 w-4" />
+            Refresh
+          </GlassButton>
+        </>
       }
     >
-      { }
-      <div className="mb-4 rounded-xl border border-krypt-border bg-krypt-surface p-3">
+      {showMultiRun && <MultiRunPanel onClose={() => setShowMultiRun(false)} />}
+      <div className="mb-4 rounded-lg border border-krypt-border bg-krypt-surface p-3">
         <div className="flex flex-wrap items-center gap-x-5 gap-y-3">
           <div className="min-w-[260px] flex-1">
             <Switch
@@ -156,7 +190,9 @@ export function Crypto15mPage() {
                     ? `LIVE — ${status?.liveRunners ?? 0} runner${(status?.liveRunners ?? 0) === 1 ? '' : 's'} placing real orders on your Kalshi account.`
                     : 'LIVE — placing real orders on your Kalshi account.')
                   : mode === 'PAPER'
-                    ? 'Paper — Multi-Run paper runners simulate fills; no real orders.'
+                    ? (paperAccount
+                      ? 'Paper — trading practice money on the real 15-minute markets. No real orders.'
+                      : 'Paper — Multi-Run paper runners simulate fills; no real orders.')
                     : mode === 'MONITOR'
                       ? 'Monitor only — tracking signals but not placing orders.'
                       : 'Off — monitor only.'
@@ -170,7 +206,9 @@ export function Crypto15mPage() {
                 disabled={busy}
                 onChange={(v) => void toggleLive(v)}
                 label="Real orders (LIVE)"
-                description={roster.length > 0
+                description={paperAccount
+                  ? 'Does nothing while the app is in Paper. After you Go live, it lets this engine place real orders.'
+                  : roster.length > 0
                   ? 'Master switch for Multi-Run: a runner set to LIVE places real orders only while this is on. Off stops them all.'
                   : "Runs on its own — the main bot's Start Trading switch is not required."}
               />
@@ -215,7 +253,7 @@ export function Crypto15mPage() {
             where the user is looking when that happens. Shown only on an
             affirmative zero — never on a balance we could not read. */}
         {enabled && status?.shardFunding?.starved && (
-          <div className="mt-2 flex items-start gap-2 rounded-lg border border-krypt-loss/40 bg-krypt-loss/[0.07] px-3 py-2 text-[11px] leading-relaxed text-krypt-loss">
+          <div className="mt-2 flex items-start gap-2 rounded-lg border border-krypt-loss/40 bg-krypt-loss/[0.07] px-3 py-2 text-xs leading-relaxed text-krypt-loss">
             <AlertTriangle className="mt-px h-3.5 w-3.5 shrink-0" />
             <div>
               <div>
@@ -226,7 +264,7 @@ export function Crypto15mPage() {
                 markets settle on {status.shardFunding.name} — so entries are
                 rejected there even though your total balance looks fine.
               </div>
-              <div className="mt-1 font-mono text-[10px] text-krypt-loss/80">
+              <div className="mt-1 font-mono text-xs text-krypt-loss/80">
                 {status.shardFunding.shards.map((sh) => (
                   <span key={sh.index} className="mr-3">
                     {sh.name} ${sh.cashUsd.toFixed(2)}
@@ -255,7 +293,7 @@ export function Crypto15mPage() {
           </div>
         )}
         {enabled && status?.modelCalibration && !status.modelCalibration.ok && (
-          <div className="mt-2 text-[11px] text-krypt-loss">
+          <div className="mt-2 text-xs text-krypt-loss">
             ⛔ Model calibration degraded — high-confidence predictions hit{' '}
             {Math.round((status.modelCalibration.rate ?? 0) * 100)}% over the last {status.modelCalibration.n} windows,
             and the statistical floor on that record ({Math.round((status.modelCalibration.lb ?? 0) * 100)}%)
@@ -266,65 +304,55 @@ export function Crypto15mPage() {
         {enabled && (status?.byStrategy?.length ?? 0) > 0 && (
           <div className="mt-2 flex flex-wrap gap-1.5">
             {status!.byStrategy!.map((st) => (
-              <span key={st.strategy} className="rounded bg-krypt-surface2 px-1.5 py-0.5 font-mono text-[10px] text-krypt-dim" title={`fees $${st.fees_usd.toFixed(2)}`}>
+              <span key={st.strategy} className="rounded bg-krypt-surface2 px-1.5 py-0.5 font-mono text-xs text-krypt-dim" title={`fees $${st.fees_usd.toFixed(2)}`}>
                 {st.strategy} {st.wins}/{st.n}{' '}
                 <span className={st.pnl_usd >= 0 ? 'text-krypt-win' : 'text-krypt-loss'}>
-                  {st.pnl_usd >= 0 ? '+' : ''}${st.pnl_usd.toFixed(2)}
+                  {fmtUsd(st.pnl_usd, { sign: true })}
                 </span>
               </span>
             ))}
           </div>
         )}
         {enabled && status?.takeProfitHalted && (
-          <div className="mt-2 text-[11px] text-krypt-win">
+          <div className="mt-2 text-xs text-krypt-win">
             🎯 Session take-profit reached ({fmtUsd(status.sessionPnlUsd, { sign: true })} ≥ {fmtUsd(status.sessionTakeProfitUsd)}).
             Not opening new 15-minute bets; open positions are still managed.
             Restart the app or raise “Stop at profit” to resume.
           </div>
         )}
         {enabled && !liveSupported && (
-          <div className="mt-2 text-[11px] text-krypt-warn">
+          <div className="mt-2 text-xs text-krypt-warn">
             The app is in <span className="text-krypt-muted">Paper</span>: every runner trades the paper
             simulation on the real 15-minute markets, whatever its own mode. Go live in
             Settings → Account to trade them for real.
           </div>
         )}
         {enabled && liveSupported && liveArmed && !authed && (
-          <div className="mt-2 text-[11px] text-krypt-warn">
+          <div className="mt-2 text-xs text-krypt-warn">
             Live is armed but Kalshi isn't connected — not trading until you connect your account in
-            <span className="text-krypt-muted"> Settings → Credentials</span>.
+            <span className="text-krypt-muted"> Settings → API Keys</span>.
           </div>
         )}
-        {enabled && liveSupported && !liveArmed && waitingLive.length > 0 && (
-          <div className="mt-2 text-[11px] text-krypt-warn">
+        {enabled && liveSupported && !liveArmed && !paperAccount && waitingLive.length > 0 && (
+          <div className="mt-2 text-xs text-krypt-warn">
             {waitingLive.length} Multi-Run runner{waitingLive.length === 1 ? ' is' : 's are'} set to LIVE
             ({waitingLive.map((r) => r.name).join(', ')}) but place nothing — not even paper — until you flip
             <span className="text-krypt-muted"> Real orders (LIVE)</span>.
           </div>
         )}
-        {enabled && liveSupported && !liveArmed && waitingLive.length === 0 && (
-          <div className="mt-2 text-[11px] text-krypt-dim">
+        {enabled && liveSupported && !liveArmed && !paperAccount && waitingLive.length === 0 && (
+          <div className="mt-2 text-xs text-krypt-dim">
             {roster.length > 0 ? 'No real orders.' : 'Monitor only.'} Flip{' '}
             <span className="text-krypt-muted">Real orders (LIVE)</span> to trade your Kalshi
             balance{roster.length > 0 ? ' with runners set to LIVE.' : ' — no other settings needed.'}
           </div>
         )}
         {enabled && liveSupported && liveArmed && authed && roster.length > 0 && rosterLive.length === 0 && (
-          <div className="mt-2 text-[11px] text-krypt-dim">
+          <div className="mt-2 text-xs text-krypt-dim">
             Real orders are armed, but no enabled Multi-Run runner is set to LIVE — nothing is placing real orders.
           </div>
         )}
       </div>
-
-      { }
-      <StrategySettings
-        config={config}
-        liveSignals={live}
-        spotSource={snap?.spotSource ?? 'cryptocompare'}
-        spotOk={snap?.spotOk ?? true}
-        hoursOk={snap?.hoursOk ?? true}
-        sizing={status?.sizing ?? null}
-      />
 
       {err && (
         <div className="mb-4 rounded-lg border border-krypt-loss/40 bg-krypt-loss/10 px-3 py-2 text-xs text-krypt-loss">
@@ -332,25 +360,51 @@ export function Crypto15mPage() {
         </div>
       )}
 
-      <AssetTradeToggles config={config} busy={busy} onPatch={patchAndReload} />
-      <HourTradeToggles config={config} busy={busy} onPatch={patchAndReload} />
+      <GlassSegmented value={tab} onChange={setTab} options={TABS} className="mb-4" />
 
-      {!snap && loading ? (
-        <Empty title="Loading 15-minute crypto markets…" description="Fetching Kalshi markets and spot prices." />
-      ) : snap && snap.assets.length === 0 ? (
-        <Empty title="No data" description="Could not load any 15-minute crypto series." />
-      ) : (
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3">
-          {snap?.assets.map((a) => <AssetCard key={a.series} a={a} />)}
-        </div>
+      {tab === 'markets' && (
+        <>
+          <PaperLiveData className="mb-3" />
+          {!snap && loading ? (
+            <Empty title="Loading 15-minute crypto markets…" description="Fetching Kalshi markets and spot prices." />
+          ) : snap && snap.assets.length === 0 ? (
+            <Empty title="No data" description="Could not load any 15-minute crypto series." />
+          ) : (
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3">
+              {snap?.assets.map((a) => <AssetCard key={a.series} a={a} />)}
+            </div>
+          )}
+          {spotIsCoinbaseTrade(snap?.spotSource) && (
+            <p className="mt-2 text-xs text-krypt-dim">
+              {snap?.assets.some((a) => (a.spotSource ?? '').endsWith('+index'))
+                ? "Spot is Coinbase's price. Where a coin stood clearly off the index Kalshi settles on, it is moved by the gap measured between the two in the last minutes. It is still not the index itself: close to the strike they can disagree."
+                : "Spot is Coinbase's price, not the index Kalshi settles these markets on. Close to the strike the two can disagree."}
+            </p>
+          )}
+
+          {(openPos.length > 0 || recentPos.length > 0) && (
+            <div className="mt-6 space-y-4">
+              {openPos.length > 0 && <PositionsTable title="Open positions" rows={openPos} runnerNames={runnerNames} showRunner={hasRunners} />}
+              {recentPos.length > 0 && <PositionsTable title="Recent (resolved)" rows={recentPos.slice(0, 20)} runnerNames={runnerNames} showRunner={hasRunners} />}
+            </div>
+          )}
+        </>
       )}
 
-      { }
-      {(openPos.length > 0 || recentPos.length > 0) && (
-        <div className="mt-6 space-y-4">
-          {openPos.length > 0 && <PositionsTable title="Open positions" rows={openPos} runnerNames={runnerNames} showRunner={hasRunners} />}
-          {recentPos.length > 0 && <PositionsTable title="Recent (resolved)" rows={recentPos.slice(0, 20)} runnerNames={runnerNames} showRunner={hasRunners} />}
-        </div>
+      {tab === 'strategy' && (
+        <>
+          <AssetTradeToggles config={config} busy={busy} onPatch={patchAndReload} />
+          <HourTradeToggles config={config} busy={busy} onPatch={patchAndReload} />
+
+          <StrategySettings
+            config={config}
+            liveSignals={live}
+            spotSource={snap?.spotSource ?? '—'}
+            spotOk={snap?.spotOk ?? true}
+            hoursOk={snap?.hoursOk ?? true}
+            sizing={status?.sizing ?? null}
+          />
+        </>
       )}
     </Page>
   );
@@ -380,15 +434,15 @@ function AssetTradeToggles({
     apply(next);
   };
   return (
-    <div className="mb-3 flex flex-wrap items-center gap-1.5 rounded-xl border border-krypt-border bg-krypt-surface p-3">
-      <span className="mr-1 text-[11px] uppercase tracking-wider text-krypt-dim">Trade</span>
+    <div className="mb-3 flex flex-wrap items-center gap-1.5 rounded-lg border border-krypt-border bg-krypt-surface p-3">
+      <span className="mr-1 text-xs first-letter:uppercase text-krypt-dim">Trade</span>
       {C15_ALL_ASSETS.map((s) => (
         <button
           key={s}
           disabled={busy}
           onClick={() => toggle(s)}
           className={cls(
-            'rounded-md border px-2.5 py-1 text-[11px] font-semibold transition-colors',
+            'rounded-md border px-2.5 py-1 text-xs font-semibold transition-colors',
             enabled.includes(s)
               ? 'border-krypt-win/40 bg-krypt-win/10 text-white'
               : 'border-krypt-border bg-krypt-surface2 text-krypt-dim line-through',
@@ -398,7 +452,7 @@ function AssetTradeToggles({
           {s}
         </button>
       ))}
-      <span className="ml-2 text-[11px] text-krypt-dim">
+      <span className="ml-2 text-xs text-krypt-dim">
         New entries only — disabled assets are still monitored and open positions keep being managed.
       </span>
     </div>
@@ -443,25 +497,25 @@ function HourTradeToggles({
   };
   const allHours = Array.from({ length: 24 }, (_, i) => i);
   return (
-    <div className="mb-3 rounded-xl border border-krypt-border bg-krypt-surface p-3">
+    <div className="mb-3 rounded-lg border border-krypt-border bg-krypt-surface p-3">
       <div className="mb-2 flex flex-wrap items-center gap-2">
-        <span className="text-[11px] uppercase tracking-wider text-krypt-dim">Trade hours (UTC)</span>
-        <span className="text-[11px] text-krypt-dim">{on.size}/24 on</span>
+        <span className="text-xs first-letter:uppercase text-krypt-dim">Trade hours (UTC)</span>
+        <span className="text-xs text-krypt-dim">{on.size}/24 on</span>
         <button
           disabled={busy}
           onClick={() => apply(allHours)}
-          className="rounded-md border border-krypt-border bg-krypt-surface2 px-2 py-0.5 text-[10px] text-krypt-dim transition-colors hover:text-white"
+          className="rounded-md border border-krypt-border bg-krypt-surface2 px-2 py-0.5 text-xs text-krypt-dim transition-colors hover:text-white"
         >
           all
         </button>
         <button
           disabled={busy}
           onClick={() => apply([])}
-          className="rounded-md border border-krypt-border bg-krypt-surface2 px-2 py-0.5 text-[10px] text-krypt-dim transition-colors hover:text-white"
+          className="rounded-md border border-krypt-border bg-krypt-surface2 px-2 py-0.5 text-xs text-krypt-dim transition-colors hover:text-white"
         >
           none
         </button>
-        <span className="ml-auto text-[11px] text-krypt-dim">green = enter new trades this hour · open positions keep being managed</span>
+        <span className="ml-auto text-xs text-krypt-dim">green = enter new trades this hour · open positions keep being managed</span>
       </div>
       <div className="grid grid-cols-12 gap-1">
         {Array.from({ length: 24 }, (_, h) => (
@@ -471,7 +525,7 @@ function HourTradeToggles({
             onClick={() => toggle(h)}
             title={`${String(h).padStart(2, '0')}:00 UTC — ${on.has(h) ? 'trading, click to disable' : 'disabled, click to enable'}`}
             className={cls(
-              'rounded border py-1 text-[10px] font-semibold tabular-nums transition-colors',
+              'rounded border py-1 text-xs font-semibold tabular-nums transition-colors',
               on.has(h)
                 ? 'border-krypt-win/40 bg-krypt-win/10 text-white'
                 : 'border-krypt-border bg-krypt-surface2 text-krypt-dim line-through',
@@ -492,13 +546,13 @@ function ModePill({ mode }: { mode: Mode }) {
     mode === 'LIVE'
       ? 'border-krypt-loss/50 bg-krypt-loss/15 text-krypt-loss'
       : mode === 'PAPER'
-        ? 'border-krypt-purple/50 bg-krypt-purple/15 text-krypt-purple'
+        ? 'border-krypt-accent/50 bg-krypt-accent/15 text-krypt-accent'
       : mode === 'MONITOR'
         ? 'border-krypt-warn/50 bg-krypt-warn/15 text-krypt-warn'
         : 'border-krypt-border bg-krypt-surface2 text-krypt-muted';
   return (
-    <span className={cls('rounded-full border px-3 py-1 text-[11px] font-bold uppercase tracking-wider', sty)}>
-      {mode}
+    <span className={cls('rounded-full border px-3 py-1 text-xs font-bold capitalize', sty)}>
+      {say(mode)}
     </span>
   );
 }
@@ -542,8 +596,8 @@ const C15_DEFAULTS = {
 // a chip always answers "what is this tab running?" with exactly one thing.
 const C15_PRESETS: { id: string; name: string; hint: string; patch: Partial<TraderConfig> }[] = [
   {
-    id: 'sniper', name: '★ Settlement Sniper',
-    hint: 'The one mechanism that survived this app\'s 19,819-window historical replay: enter ONLY inside the final 60s, when ≥30 of the 60 settlement prints are already in, the model is ~3σ certain, and the quote still leaves ≥2¢ net of fees. Rare entries by design (a few per day across coins). Tail losses are real — paper-trade first, size small.',
+    id: 'sniper', name: 'Settlement Sniper',
+    hint: 'Unproven. Buys only in the final 60 seconds, once half of the settlement prices are in and the model is nearly certain. Few trades, and a single loss wipes out many wins.',
     patch: {
       crypto15mDirectionalEnabled: true, crypto15mPairsEnabled: false, crypto15mUseRules: false,
       crypto15mDirectionMode: 'model',
@@ -551,32 +605,32 @@ const C15_PRESETS: { id: string; name: string; hint: string; patch: Partial<Trad
       crypto15mModelFinalMinute: true, crypto15mModelMidwindow: false,
       crypto15mEntryStyle: 'taker',   // the final minute has no time for a resting maker order
       crypto15mExitThreshold: 0.4,
-      crypto15mIndicatorDetect: true, crypto15mSpotWs: true,
+      crypto15mIndicatorDetect: true, crypto15mSpotWs: true, crypto15mIndexReads: true,
     },
   },
   {
     id: 'favorite', name: 'Deep Favorite',
-    hint: 'Only the deepest favorites (95–98¢) — the one band that didn\'t lose in collected data (small sample).',
+    hint: 'Unproven. Buys only sides already priced 95–98¢. One loss wipes out dozens of wins.',
     patch: { crypto15mDirectionalEnabled: true, crypto15mPairsEnabled: false, crypto15mDirectionMode: 'favorite', crypto15mEntryThreshold: 0.95, crypto15mEntryMax: 0.98, crypto15mMinDeltaPct: 0, crypto15mExitThreshold: 0.4, crypto15mEntryStyle: 'maker', crypto15mUseRules: false },
   },
   {
-    id: 'contrarian', name: 'Contrarian Fade',
-    hint: 'Fade extreme favorites — buy the cheap side, hold to settle. Measured ≈ break-even.',
+    id: 'contrarian', name: 'Contrarian fade',
+    hint: 'Unproven. When one side is a 90¢+ favorite, buys the cheap other side and holds it to the end. Most trades lose.',
     patch: { crypto15mDirectionalEnabled: true, crypto15mPairsEnabled: false, crypto15mDirectionMode: 'contrarian', crypto15mEntryThreshold: 0.9, crypto15mEntryMax: 0.98, crypto15mMinDeltaPct: 0, crypto15mExitThreshold: 0, crypto15mEntryStyle: 'maker', crypto15mUseRules: false },
   },
   {
     id: 'momentum', name: 'Momentum (Δ-confirmed)',
-    hint: 'Buy the favorite only once the underlying has already moved ≥0.2% this window — a momentum filter on the 15-min open.',
+    hint: 'Unproven. Buys the favorite only once the coin has moved at least 0.2% in this window.',
     patch: { crypto15mDirectionalEnabled: true, crypto15mPairsEnabled: false, crypto15mDirectionMode: 'favorite', crypto15mEntryThreshold: 0.80, crypto15mEntryMax: 0.98, crypto15mMinDeltaPct: 0.002, crypto15mExitThreshold: 0.4, crypto15mEntryStyle: 'maker', crypto15mUseRules: false },
   },
   {
     id: 'fav-90-95', name: 'Favorite 90–95¢',
-    hint: 'Favorites in the 90–95¢ pocket. Caveat: priced off the mid — unconfirmed on real fills near close.',
+    hint: 'Unproven. Buys favorites priced 90–95¢.',
     patch: { crypto15mDirectionalEnabled: true, crypto15mPairsEnabled: false, crypto15mDirectionMode: 'favorite', crypto15mEntryThreshold: 0.90, crypto15mEntryMax: 0.95, crypto15mMinDeltaPct: 0, crypto15mExitThreshold: 0.4, crypto15mEntryStyle: 'maker', crypto15mUseRules: false },
   },
   {
     id: 'macd-trend', name: 'MACD Trend (rules)',
-    hint: 'Experimental: enter Up when Up is favored and the 1-min underlying MACD is bullish, in the last 6 min. Uses the rule builder + MACD field — recorded, not yet backtested.',
+    hint: 'Unproven. Buys Up when it is favored and the 1-minute MACD is rising, in the last 6 minutes.',
     patch: {
       crypto15mDirectionalEnabled: true, crypto15mPairsEnabled: false,
       crypto15mDirectionMode: 'favorite', crypto15mEntryStyle: 'maker', crypto15mExitThreshold: 0.4,
@@ -641,8 +695,8 @@ function StrategySettings({
   const saveProfile = async (name: string): Promise<void> => {
     setSaveOpen(false);
     const r = await window.krypt.profiles.save(name, undefined, 'crypto15m');
-    if (r.ok) toast.success(r.message || 'Saved 15m crypto profile');
-    else toast.error(r.message || 'Failed to save profile');
+    if (r.ok) toast.success(r.message || 'Saved 15m crypto strategy');
+    else toast.error(r.message || 'Could not save the strategy');
   };
   const num = (k: keyof TraderConfig, d: number) => {
     const v = config?.[k] as number | undefined;
@@ -650,11 +704,35 @@ function StrategySettings({
   };
   const dir = (config?.crypto15mDirectionMode ?? C15_DEFAULTS.directionMode);
   const entryStyle = (config?.crypto15mEntryStyle ?? C15_DEFAULTS.entryStyle);
-  // Pairs was removed (engine hard-disables it), so the directional engine is
-  // always on; the dim wrappers below are inert and kept only to avoid a
-  // sweeping layout diff.
-  const dimCls = '';
-  const dimTitle = undefined;
+
+  // What is set under Advanced, counted on its label while it is closed.
+  const changed = [
+    num('crypto15mMinDeltaPct', 0) !== C15_DEFAULTS.minDeltaPct,
+    num('crypto15mMinRsi', 0) !== C15_DEFAULTS.minRsi,
+    num('crypto15mMinMacdHist', 0) !== C15_DEFAULTS.minMacdHist,
+    num('crypto15mTakeProfitCents', 0) !== C15_DEFAULTS.takeProfitCents,
+    num('crypto15mStopLossPct', 0) !== C15_DEFAULTS.stopLossPct,
+    num('crypto15mStopSlippageCents', 0) !== C15_DEFAULTS.stopSlippageCents,
+    num('crypto15mSessionTakeProfitUsd', 0) !== C15_DEFAULTS.sessionTakeProfitUsd,
+    entryStyle !== C15_DEFAULTS.entryStyle,
+    entryStyle === 'maker'
+      ? num('crypto15mMakerCancelMin', C15_DEFAULTS.makerCancelMin) !== C15_DEFAULTS.makerCancelMin
+      : num('crypto15mEntryDiff', C15_DEFAULTS.entryDiff) !== C15_DEFAULTS.entryDiff,
+    sizingMode !== 'fixed',
+    num('crypto15mMaxLossPct', 0) !== 0,
+    num('crypto15mMaxConcurrent', C15_DEFAULTS.maxConcurrent) !== C15_DEFAULTS.maxConcurrent,
+    num('crypto15mMaxTotalPct', 0.10) !== 0.10,
+    config?.crypto15mFastExits === false,
+    config?.crypto15mStrictThreshold === false,
+    config?.crypto15mIndicatorDetect === false,
+    config?.crypto15mSpotWs === false,
+    config?.crypto15mIndexReads === false,
+    config?.crypto15mOutsideData === false,
+    !!config?.crypto15mUseRules,
+    dir === 'model' && (num('crypto15mModelMinProb', 0.97) !== 0.97
+      || num('crypto15mModelMinEdgeCents', 2) !== 2
+      || config?.crypto15mModelAutopause === false || config?.crypto15mModelFinalMinute === false),
+  ].filter(Boolean).length;
 
   const applyPreset = async (p: typeof C15_PRESETS[number]) => {
     setSavingPreset(p.id);
@@ -685,31 +763,34 @@ function StrategySettings({
   });
 
   return (
-    <div className="mb-4 rounded-xl border border-krypt-border bg-krypt-surface p-4">
+    <div className="mb-4 rounded-lg border border-krypt-border bg-krypt-surface p-4">
       <div className="mb-3 flex flex-wrap items-center gap-x-3 gap-y-2">
-        <span className="inline-flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-krypt-muted">
+        <span className="inline-flex items-center gap-1.5 text-xs font-semibold first-letter:uppercase text-krypt-muted">
           <SlidersHorizontal className="h-3.5 w-3.5" /> Strategy settings
         </span>
-        <span className="text-[11px] text-krypt-dim">changes apply live</span>
+        <span className="text-xs text-krypt-dim">changes apply live</span>
         <div className="ml-auto flex items-center gap-3">
           {liveSignals > 0 && (
-            <span className="inline-flex items-center gap-1 rounded-full bg-krypt-win/10 px-2 py-0.5 text-[11px] font-semibold text-krypt-win">
+            <span className="inline-flex items-center gap-1 rounded-full bg-krypt-win/10 px-2 py-0.5 text-xs font-semibold text-krypt-win">
               <Zap className="h-3 w-3" /> {liveSignals} live signal{liveSignals === 1 ? '' : 's'}
             </span>
           )}
           {!hoursOk && (
-            <span className="inline-flex items-center gap-1 rounded-full bg-krypt-warn/10 px-2 py-0.5 text-[11px] font-semibold text-krypt-warn">
+            <span className="inline-flex items-center gap-1 rounded-full bg-krypt-warn/10 px-2 py-0.5 text-xs font-semibold text-krypt-warn">
               outside trading hours
             </span>
           )}
-          <span className={cls('inline-flex items-center gap-1.5 text-[11px]', spotOk ? 'text-krypt-muted' : 'text-krypt-warn')}>
+          <span className={cls('inline-flex items-center gap-1.5 text-xs', spotOk ? 'text-krypt-muted' : 'text-krypt-warn')}>
             <span className={cls('h-1.5 w-1.5 rounded-full', spotOk ? 'bg-krypt-win' : 'bg-krypt-warn')} />
-            spot: {spotSource}{spotOk ? '' : ' (down)'}
+            spot: {spotSource}{spotOk ? '' : ' (offline)'}
           </span>
         </div>
       </div>
 
-      { }
+      <h3 className="text-xs font-semibold text-white">Starter examples</h3>
+      <p className="mb-2 text-xs text-krypt-dim">
+        Examples to learn from and change, not ready-made winners. None has a proven edge, so try one in Paper and on the Backtest page first.
+      </p>
       <div className="mb-3 flex flex-wrap gap-2">
         {C15_PRESETS.map((p) => (
           <button
@@ -717,33 +798,89 @@ function StrategySettings({
             onClick={() => void applyPreset(p)}
             disabled={savingPreset !== null}
             title={p.hint}
-            className="rounded-md border border-krypt-border bg-krypt-surface2 px-2.5 py-1 text-[11px] text-krypt-muted transition-colors hover:border-krypt-purple/40 hover:text-white disabled:opacity-50"
+            className="rounded-md border border-krypt-border bg-krypt-surface2 px-2.5 py-1 text-xs text-krypt-muted transition-colors hover:border-krypt-accent/40 hover:text-white disabled:opacity-50"
           >
             {p.name}
           </button>
         ))}
         <button
           onClick={() => setSaveOpen(true)}
-          className="ml-auto inline-flex items-center gap-1 rounded-md border border-krypt-border bg-krypt-surface2 px-2.5 py-1 text-[11px] text-krypt-muted transition-colors hover:border-krypt-purple/40 hover:text-white"
-          title="Save these 15m crypto settings as a profile"
+          className="ml-auto inline-flex items-center gap-1 rounded-md border border-krypt-border bg-krypt-surface2 px-2.5 py-1 text-xs text-krypt-muted transition-colors hover:border-krypt-accent/40 hover:text-white"
+          title="Save these 15m crypto settings as a strategy"
         >
-          <FolderPlus className="h-3 w-3" /> Save as profile
+          <FolderPlus className="h-3 w-3" /> Save as strategy
         </button>
         <button
           onClick={resetDefaults}
-          className="inline-flex items-center gap-1 rounded-md border border-krypt-border bg-krypt-surface2 px-2.5 py-1 text-[11px] text-krypt-dim transition-colors hover:border-krypt-warn/40 hover:text-krypt-warn"
+          className="inline-flex items-center gap-1 rounded-md border border-krypt-border bg-krypt-surface2 px-2.5 py-1 text-xs text-krypt-dim transition-colors hover:border-krypt-warn/40 hover:text-krypt-warn"
         >
           <RotateCcw className="h-3 w-3" /> Reset
         </button>
       </div>
 
-      <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4">
+      <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
         <SelectField
           label="Direction" value={dir}
           options={[['model', 'Model — settlement sniper'], ['favorite', 'Favorite-follow'], ['contrarian', 'Contrarian fade']]}
           hint="Model buys whichever side the settlement model calls near-certain (the sniper); Favorite buys the market's favorite; Contrarian fades it."
-          onCommit={(v) => void update({ crypto15mDirectionalEnabled: true, crypto15mDirectionMode: v as 'favorite' | 'contrarian' | 'model' })}
+          // Contrarian buys the cheap side (2 to 10c). Left at 40c, the price
+          // stop stood over every buy; the ready-made preset always set it to 0.
+          onCommit={(v) => void update({
+            crypto15mDirectionalEnabled: true, crypto15mDirectionMode: v as 'favorite' | 'contrarian' | 'model',
+            ...(v === 'contrarian' ? { crypto15mExitThreshold: 0 } : {}),
+          })}
         />
+        <NumField
+          label="Entry window" suffix="min" min={1} max={15} step={1}
+          value={num('crypto15mTimeDelayMin', C15_DEFAULTS.timeDelayMin)}
+          hint="Only act inside the last N minutes of the 15-min quarter."
+          onCommit={(v) => void update({ crypto15mTimeDelayMin: v })}
+        />
+        <NumField
+          label="Favorite ≥" suffix="¢" min={1} max={99} step={1}
+          value={Math.round(num('crypto15mEntryThreshold', C15_DEFAULTS.entryThreshold) * 100)}
+          hint="The favorite side must be at least this likely to enter."
+          onCommit={(v) => void update({ crypto15mEntryThreshold: v / 100 })}
+        />
+        <NumField
+          label="Skip above" suffix="¢" min={1} max={99} step={1}
+          value={Math.round(num('crypto15mEntryMax', C15_DEFAULTS.entryMax) * 100)}
+          hint="Don't pay more than this — too little room left to profit."
+          onCommit={(v) => void update({ crypto15mEntryMax: v / 100 })}
+        />
+        <NumField
+          label="Stop-loss" suffix="¢" min={0} max={99} step={1}
+          value={Math.round(num('crypto15mExitThreshold', C15_DEFAULTS.exitThreshold) * 100)}
+          hint="Executor sells if the held side falls to this price. 0 = hold to settlement. A position bought at or under this price is not sold by it. (Pairs never stop-loss — a matched pair pays $1 at settlement.)"
+          onCommit={(v) => void update({ crypto15mExitThreshold: v / 100 })}
+        />
+        {sizingMode === 'balance_pct' ? (
+          <NumField
+            label="Per bet" suffix="% bal" min={0.1} max={100} step={0.1}
+            value={+(num('crypto15mBalancePct', 0.02) * 100).toFixed(2)}
+            hint="Spend this % of your balance on each entry (contracts = budget ÷ price)."
+            onCommit={(v) => void update({ crypto15mBalancePct: v / 100 })}
+          />
+        ) : (
+          <NumField
+            label="Order size" suffix="ct" min={1} max={1000} step={1}
+            value={num('crypto15mOrderSize', C15_DEFAULTS.orderSize)}
+            hint="Contracts per entry."
+            onCommit={(v) => void update({ crypto15mOrderSize: Math.round(v) })}
+          />
+        )}
+      </div>
+
+      <SizingPreview sizing={sizing} mode={sizingMode} />
+      {dir === 'contrarian' && config?.crypto15mDirectionalEnabled !== false && (
+        <p className="mt-2 text-xs text-krypt-warn/90">
+          Contrarian: when a side is an extreme favorite (≥ threshold) the executor buys the CHEAP opposite side — a low-win, high-payoff longshot. Choosing it sets the stop-loss price to 0, so the position is held to settlement.
+        </p>
+      )}
+
+      <Advanced note={changed ? `${changed} changed` : undefined}>
+      <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4">
+        <GroupLabel>Entry</GroupLabel>
         {dir === 'model' && (
           <>
             <NumField
@@ -772,101 +909,56 @@ function StrategySettings({
             />
           </>
         )}
-        <div className={dimCls} title={dimTitle}>
-        <NumField
-          label="Entry window" suffix="min" min={1} max={15} step={1}
-          value={num('crypto15mTimeDelayMin', C15_DEFAULTS.timeDelayMin)}
-          hint="Only act inside the last N minutes of the 15-min quarter."
-          onCommit={(v) => void update({ crypto15mTimeDelayMin: v })}
-        />
-        </div>
-        <div className={dimCls} title={dimTitle}>
-        <NumField
-          label="Favorite ≥" suffix="¢" min={1} max={99} step={1}
-          value={Math.round(num('crypto15mEntryThreshold', C15_DEFAULTS.entryThreshold) * 100)}
-          hint="The favorite side must be at least this likely to enter."
-          onCommit={(v) => void update({ crypto15mEntryThreshold: v / 100 })}
-        />
-        </div>
-        <div className={dimCls} title={dimTitle}>
-        <NumField
-          label="Skip above" suffix="¢" min={1} max={99} step={1}
-          value={Math.round(num('crypto15mEntryMax', C15_DEFAULTS.entryMax) * 100)}
-          hint="Don't pay more than this — too little room left to profit."
-          onCommit={(v) => void update({ crypto15mEntryMax: v / 100 })}
-        />
-        </div>
-        <div className={dimCls} title={dimTitle}>
         <NumField
           label="Min move Δ" suffix="%" min={0} max={50} step={0.05}
           value={+(num('crypto15mMinDeltaPct', C15_DEFAULTS.minDeltaPct) * 100).toFixed(2)}
           hint="Required underlying move from the 15-min open (CoinGecko spot). 0 = off."
           onCommit={(v) => void update({ crypto15mMinDeltaPct: v / 100 })}
         />
-        </div>
-        <div className={dimCls} title={dimTitle}>
         <NumField
           label="Min RSI" suffix="0–100" min={0} max={100} step={1}
           value={num('crypto15mMinRsi', C15_DEFAULTS.minRsi)}
-          hint="Direction-aware momentum gate: an up-bet needs RSI ≥ this; a down-bet needs RSI ≤ (100 − this). Pair with a wide Entry window to enter early only on strong momentum. Needs Detect MACD/RSI (auto-enabled). 0 = off."
+          hint="Direction-aware momentum gate: an up-bet needs RSI ≥ this; a down-bet needs RSI ≤ (100 − this). Pair with a wide Entry window to enter early only on strong momentum. Needs Underlying MACD / RSI (auto-enabled). 0 = off."
           onCommit={(v) => void update({ crypto15mMinRsi: Math.round(v), ...(v > 0 ? { crypto15mIndicatorDetect: true } : {}) })}
         />
-        </div>
-        <div className={dimCls} title={dimTitle}>
         <NumField
           label="Min MACD" suffix="|hist|" min={0} max={100000} step={0.5}
           value={num('crypto15mMinMacdHist', C15_DEFAULTS.minMacdHist)}
-          hint="Direction-aware: an up-bet needs MACD histogram ≥ this; a down-bet needs ≤ −this. Raw price units, so the right value differs per asset (larger for BTC than DOGE — watch the MACD chip on each card). Needs Detect MACD/RSI (auto-enabled). 0 = off."
+          hint="Direction-aware: an up-bet needs MACD histogram ≥ this; a down-bet needs ≤ −this. Raw price units, so the right value differs per asset (larger for BTC than DOGE — watch the MACD chip on each card). Needs Underlying MACD / RSI (auto-enabled). 0 = off."
           onCommit={(v) => void update({ crypto15mMinMacdHist: v, ...(v > 0 ? { crypto15mIndicatorDetect: true } : {}) })}
         />
-        </div>
-        <div className={dimCls} title={dimTitle}>
-        <NumField
-          label="Stop-loss" suffix="¢" min={0} max={99} step={1}
-          value={Math.round(num('crypto15mExitThreshold', C15_DEFAULTS.exitThreshold) * 100)}
-          hint="Executor sells if the held side falls to this price. 0 = hold to settlement. (Pairs never stop-loss — a matched pair pays $1 at settlement.)"
-          onCommit={(v) => void update({ crypto15mExitThreshold: v / 100 })}
-        />
-        </div>
-        <div className={dimCls} title={dimTitle}>
-        <NumField
-          label="Stop slippage" suffix="¢" min={0} max={50} step={1}
-          value={num('crypto15mStopSlippageCents', C15_DEFAULTS.stopSlippageCents)}
-          hint="When the stop-loss sells, price this many cents BELOW the bid so it sweeps the book and fills fast in a drop instead of resting unfilled. 0 = sell at the bid."
-          onCommit={(v) => void update({ crypto15mStopSlippageCents: Math.round(v) })}
-        />
-        </div>
-        <div className={dimCls} title={dimTitle}>
+        <GroupLabel>Exit</GroupLabel>
         <NumField
           label="Take-profit" suffix="¢" min={0} max={99} step={1}
           value={num('crypto15mTakeProfitCents', C15_DEFAULTS.takeProfitCents)}
           hint="Sell a winning position once the held side reaches this price. Set it ABOVE your entry price, or it sells the instant a position fills. 0 = off (hold to settlement)."
           onCommit={(v) => void update({ crypto15mTakeProfitCents: Math.round(v) })}
         />
-        </div>
-        <div className={dimCls} title={dimTitle}>
         <NumField
           label="Stop-loss %" suffix="%" min={0} max={100} step={1}
           value={Math.round(num('crypto15mStopLossPct', C15_DEFAULTS.stopLossPct) * 100)}
           hint="Sell once a position is down this % from what it cost (e.g. 20 = exit at −20%). Works alongside the cents Stop-loss above — whichever hits first exits. 0 = off."
           onCommit={(v) => void update({ crypto15mStopLossPct: Math.max(0, Math.min(100, Math.round(v))) / 100 })}
         />
-        </div>
+        <NumField
+          label="Stop slippage" suffix="¢" min={0} max={50} step={1}
+          value={num('crypto15mStopSlippageCents', C15_DEFAULTS.stopSlippageCents)}
+          hint="When the stop-loss sells, price this many cents BELOW the bid so it sweeps the book and fills fast in a drop instead of resting unfilled. 0 = sell at the bid."
+          onCommit={(v) => void update({ crypto15mStopSlippageCents: Math.round(v) })}
+        />
         <NumField
           label="Stop at profit" suffix="$ / session" min={0} max={1000000} step={5}
           value={num('crypto15mSessionTakeProfitUsd', C15_DEFAULTS.sessionTakeProfitUsd)}
           hint="Once this session's realized 15m profit reaches this many dollars, stop opening new 15m bets (open positions keep being managed). Applies to Pairs too. Resets when the app restarts. 0 = off."
           onCommit={(v) => void update({ crypto15mSessionTakeProfitUsd: v })}
         />
-        <div className={dimCls} title={dimTitle}>
+        <GroupLabel>Order</GroupLabel>
         <SelectField
           label="Entry style" value={entryStyle}
           options={[['maker', 'Rest at bid (maker)'], ['taker', 'Cross spread (taker)']]}
-          hint="Maker rests a limit at the bid: no spread paid, ~zero Kalshi fee, but it may not fill. Taker crosses the ask: always fills, pays spread + the full taker fee. (Pairs always buys marketable at the ask.)"
+          hint="Maker rests a limit at the bid: no spread paid, ~zero Kalshi fee, but it may not fill. Taker crosses the ask: fills at once if the offer is still there, pays spread + the full taker fee. (Pairs always buys marketable at the ask.)"
           onCommit={(v) => void update({ crypto15mEntryStyle: v as 'maker' | 'taker' })}
         />
-        </div>
-        <div className={dimCls} title={dimTitle}>
         {entryStyle === 'maker' ? (
           <NumField
             label="Cancel unfilled" suffix="min left" min={0} max={15} step={0.5}
@@ -882,48 +974,25 @@ function StrategySettings({
             onCommit={(v) => void update({ crypto15mEntryDiff: v / 100 })}
           />
         )}
-        </div>
-        <div className={dimCls} title={dimTitle}>
+        <GroupLabel>Size and limits</GroupLabel>
         <SelectField
           label="Bet size by" value={sizingMode}
           options={[['fixed', 'Fixed contracts'], ['balance_pct', '% of balance']]}
           hint="Buy a fixed number of contracts, or spend a % of your balance each bet. (Pairs sizes with its own Leg size below.)"
           onCommit={(v) => void update({ crypto15mSizingMode: v as 'fixed' | 'balance_pct' })}
         />
-        </div>
-        <div className={dimCls} title={dimTitle}>
-        {sizingMode === 'balance_pct' ? (
-          <NumField
-            label="Per bet" suffix="% bal" min={0.1} max={100} step={0.1}
-            value={+(num('crypto15mBalancePct', 0.02) * 100).toFixed(2)}
-            hint="Spend this % of your balance on each entry (contracts = budget ÷ price)."
-            onCommit={(v) => void update({ crypto15mBalancePct: v / 100 })}
-          />
-        ) : (
-          <NumField
-            label="Order size" suffix="ct" min={1} max={1000} step={1}
-            value={num('crypto15mOrderSize', C15_DEFAULTS.orderSize)}
-            hint="Contracts per entry."
-            onCommit={(v) => void update({ crypto15mOrderSize: Math.round(v) })}
-          />
-        )}
-        </div>
-        <div className={dimCls} title={dimTitle}>
         <NumField
           label="Max loss / bet" suffix="% bal" min={0} max={100} step={0.5}
           value={+(num('crypto15mMaxLossPct', 0) * 100).toFixed(2)}
           hint="Never risk more than this % of balance on one bet (it's bought outright, so cost = max loss). 0 = off."
           onCommit={(v) => void update({ crypto15mMaxLossPct: v / 100 })}
         />
-        </div>
-        <div className={dimCls} title={dimTitle}>
         <NumField
           label="Max concurrent" min={1} max={50} step={1}
           value={num('crypto15mMaxConcurrent', C15_DEFAULTS.maxConcurrent)}
           hint="Most open 15-min positions at once. The 7 assets move together — several concurrent favorites are ONE correlated crypto bet, not diversification. (Pairs has its own cap: 2 unmatched windows.)"
           onCommit={(v) => void update({ crypto15mMaxConcurrent: Math.round(v) })}
         />
-        </div>
         <NumField
           label="Max total 15m" suffix="% bal" min={0} max={100} step={1}
           value={+(num('crypto15mMaxTotalPct', 0.10) * 100).toFixed(1)}
@@ -932,14 +1001,13 @@ function StrategySettings({
         />
       </div>
 
-      <SizingPreview sizing={sizing} mode={sizingMode} />
-      {dir === 'contrarian' && config?.crypto15mDirectionalEnabled !== false && (
-        <p className="mt-2 text-[11px] text-krypt-warn/90">
-          Contrarian: when a side is an extreme favorite (≥ threshold) the executor buys the CHEAP opposite side — a low-win, high-payoff longshot. Set stop-loss to 0 to hold to settlement.
-        </p>
-      )}
-
       <div className="mt-3 grid gap-2 sm:grid-cols-2">
+        <Switch
+          checked={config?.crypto15mFastExits ?? true}
+          onChange={(v) => void update({ crypto15mFastExits: v })}
+          label="Fast exits"
+          description="Checks your stop-loss and take-profit on every new price, about once a second. Catches a drop sooner, but a brief dip can also trigger your stop. Off = checks about every 4 seconds."
+        />
         <Switch
           checked={config?.crypto15mStrictThreshold ?? true}
           onChange={(v) => void update({ crypto15mStrictThreshold: v })}
@@ -950,7 +1018,7 @@ function StrategySettings({
           checked={config?.crypto15mIndicatorDetect ?? true}
           onChange={(v) => void update({ crypto15mIndicatorDetect: v })}
           label="Underlying MACD / RSI"
-          description="Compute MACD & RSI on the 1-min underlying (Hyperliquid). Detection-only — surfaced per asset and usable as rule fields."
+          description="Works out MACD and RSI for each coin from Hyperliquid's one-minute perpetual-futures price. Shown on each card and usable in rules; it places no order by itself. A backtest on downloaded history works them out from Coinbase's spot price instead, so its values can differ."
         />
         <Switch
           checked={config?.crypto15mSpotWs ?? true}
@@ -958,9 +1026,22 @@ function StrategySettings({
           label="Live spot feed (Coinbase)"
           description="Real-time spot prices from Coinbase — a constituent of the CF Benchmarks index Kalshi settles against — plus a final-minute settlement-average tracker that sharpens the model. Off = slower REST price polling only."
         />
+        <Switch
+          checked={config?.crypto15mIndexReads ?? true}
+          onChange={(v) => void update({ crypto15mIndexReads: v })}
+          label="Kalshi's settlement index"
+          description="Reads Kalshi's public record of the index these markets settle on, about once per coin each quarter-hour, to measure how far Coinbase's price stands from it and to know the final minute. Each read is about 160 KB, at most 150 MB a day. Off = the coin price is Coinbase's as it comes."
+        />
+        <Switch
+          checked={config?.crypto15mOutsideData ?? true}
+          onChange={(v) => void update({ crypto15mOutsideData: v })}
+          label="Futures market data"
+          description="Reads each coin's perpetual-futures market from the public numbers of Hyperliquid (once a minute) and of Kraken Futures and Kalshi's own perpetuals (every 5 minutes, only while you use the 15-minute prices): the funding longs and shorts pay each other, how far the future stands from the coin, open interest, volume, who is buying and who was forced out. For BTC also how much movement Kalshi's hourly price markets expect. Shown on each card and readable by your strategies; it places no order by itself. About 30 MB a day. Off = those values are empty and nothing is read."
+        />
       </div>
 
       <RuleBuilder config={config} update={update} />
+      </Advanced>
 
       <EdgeHealthCard />
 
@@ -968,9 +1049,9 @@ function StrategySettings({
 
       <NameDialog
         open={saveOpen}
-        title="Save 15m crypto profile"
-        label="Saves the current 15-minute crypto strategy as a reusable profile (separate from the main engine — find it under Profiles → 15m crypto)."
-        placeholder="Profile name"
+        title="Save your 15m settings"
+        label="Keeps your 15-minute crypto settings under a name, apart from the main bot's. Find them under Bot, Saved setups."
+        placeholder="Strategy name"
         confirmLabel="Save"
         onSubmit={(name) => void saveProfile(name)}
         onClose={() => setSaveOpen(false)}
@@ -1008,7 +1089,7 @@ function RuleBuilder({
       {useRules && (
         <div className="mt-3 flex flex-col gap-2">
           {rules.length === 0 && (
-            <div className="rounded-md border border-krypt-warn/30 bg-krypt-warn/5 px-2 py-1.5 text-[11px] text-krypt-warn">
+            <div className="rounded-md border border-krypt-warn/30 bg-krypt-warn/5 px-2 py-1.5 text-xs text-krypt-warn">
               Rules are on but none are set — nothing will enter. Add at least one condition.
             </div>
           )}
@@ -1040,11 +1121,11 @@ function RuleBuilder({
           ))}
           <button
             onClick={addRule}
-            className="self-start rounded-md border border-krypt-border bg-krypt-surface px-2.5 py-1 text-[11px] text-krypt-muted transition-colors hover:border-krypt-purple/40 hover:text-white"
+            className="self-start rounded-md border border-krypt-border bg-krypt-surface px-2.5 py-1 text-xs text-krypt-muted transition-colors hover:border-krypt-accent/40 hover:text-white"
           >
             + Add condition
           </button>
-          <p className="text-[10px] text-krypt-dim">
+          <p className="text-xs text-krypt-dim">
             e.g. <span className="font-mono">macdHist &gt; 0</span>, <span className="font-mono">rsi &lt; 35</span>, <span className="font-mono">favoritePrice ≥ 0.95</span>. Indicator/arb fields need their detector above turned on to populate (a missing field rejects the entry).
           </p>
         </div>
@@ -1083,8 +1164,8 @@ function SizingPreview({ sizing, mode }: { sizing: Crypto15mSizing | null; mode:
   const { estContracts, estCostUsd, estPriceCents, balanceUsd, balancePct, maxLossPct, note } = sizing;
   const known = balanceUsd > 0;
   return (
-    <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 rounded-lg border border-krypt-border bg-krypt-surface2 px-3 py-2 text-[11px]">
-      <span className="inline-flex items-center gap-1.5 font-semibold uppercase tracking-wider text-krypt-dim">
+    <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 rounded-lg border border-krypt-border bg-krypt-surface2 px-3 py-2 text-xs">
+      <span className="inline-flex items-center gap-1.5 font-semibold first-letter:uppercase text-krypt-dim">
         <Wallet className="h-3.5 w-3.5" /> Per bet
       </span>
       <span className="font-mono text-sm text-white">≈ {fmtUsd(estCostUsd)}</span>
@@ -1105,6 +1186,10 @@ function SizingPreview({ sizing, mode }: { sizing: Crypto15mSizing | null; mode:
       {note && <span className="w-full text-krypt-warn">{note}</span>}
     </div>
   );
+}
+
+function GroupLabel({ children }: { children: string }) {
+  return <h4 className="col-span-full mt-2 text-xs font-medium text-krypt-muted first:mt-0">{children}</h4>;
 }
 
 function NumField({
@@ -1132,7 +1217,7 @@ function NumField({
 
   return (
     <label className="block rounded-lg border border-krypt-border bg-krypt-surface2 px-2.5 py-1.5" title={hint}>
-      <div className="flex items-center justify-between text-[9px] uppercase tracking-wider text-krypt-dim">
+      <div className="flex items-center justify-between text-xs first-letter:uppercase text-krypt-dim">
         <span>{label}</span>
         {suffix && <span className="text-krypt-dim/70">{suffix}</span>}
       </div>
@@ -1163,7 +1248,7 @@ function SelectField({
 }) {
   return (
     <label className="block rounded-lg border border-krypt-border bg-krypt-surface2 px-2.5 py-1.5" title={hint}>
-      <div className="text-[9px] uppercase tracking-wider text-krypt-dim">{label}</div>
+      <div className="text-xs first-letter:uppercase text-krypt-dim">{label}</div>
       <select
         value={value}
         onChange={(e) => onCommit(e.target.value)}
@@ -1214,20 +1299,21 @@ function EdgeHealthCard() {
   );
 
   return (
-    <div className="mt-4 rounded-xl border border-krypt-border bg-krypt-surface p-4">
+    <div className="mt-4 rounded-lg border border-krypt-border bg-krypt-surface p-4">
       <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
-        <div className="text-xs uppercase tracking-wider text-krypt-muted">Edge health — is it still working?</div>
+        <div className="text-xs first-letter:uppercase text-krypt-muted">Edge health — is it still working?</div>
         {eh && (
           <span className={cls(
-            'rounded-full border px-2 py-0.5 text-[10px]',
+            'rounded-full border px-2 py-0.5 text-xs',
             eh.calibration.ok ? 'border-krypt-border text-krypt-dim' : 'border-krypt-loss/40 bg-krypt-loss/10 text-krypt-loss',
           )}>
-            model calibration {eh.calibration.ok ? 'OK' : 'DEGRADED'}
+            {/* 'OK' over no settled predictions at all read as a tested model. */}
+            model calibration {!eh.calibration.ok ? 'DEGRADED' : eh.calibration.rate == null ? 'not enough data yet' : 'OK'}
             {eh.calibration.rate != null ? ` · ${(eh.calibration.rate * 100).toFixed(0)}% hit / last ${eh.calibration.n}` : ''}
           </span>
         )}
       </div>
-      <p className="mb-3 text-[11px] leading-relaxed text-krypt-dim">
+      <p className="mb-3 text-xs leading-relaxed text-krypt-dim">
         Rolling results of every strategy this account has actually traded, after fees, measured on
         settled positions — 7 / 30 / 90 days. Edges on this venue decay (our own mid-window model edge
         vanished within two months of the 15m launch) — so nothing here is ever “proven”, only
@@ -1254,12 +1340,12 @@ function EdgeHealthCard() {
             </thead>
             <tbody>
               {eh.rows.map((r) => (
-                <tr key={`${r.strategy}-${r.mode}`} className="border-t border-krypt-border/50">
+                <tr key={`${r.strategy}-${r.mode}`} className="border-t border-krypt-border">
                   <td className="py-1.5 pr-3 font-mono text-white">{r.strategy}</td>
                   <td className="py-1.5 pr-3">
                     <span className={cls(
-                      'rounded px-1.5 py-0.5 text-[10px] uppercase',
-                      r.mode === 'live' ? 'bg-krypt-purple/20 text-krypt-purple' : 'bg-krypt-surface2 text-krypt-dim',
+                      'rounded px-1.5 py-0.5 text-xs capitalize',
+                      r.mode === 'live' ? 'bg-krypt-accent/20 text-krypt-accent' : 'bg-krypt-surface2 text-krypt-dim',
                     )}>{r.mode}</span>
                   </td>
                   <td className="py-1.5 pr-3"><W w={r.w7} /></td>
@@ -1272,7 +1358,7 @@ function EdgeHealthCard() {
                     {r.w90 ? (r.w90.losses ? `${r.w90.sinceLastLoss} wins` : `never (${r.w90.n})`) : '—'}
                   </td>
                   <td className="py-1.5">
-                    <span className={cls('rounded-full border px-2 py-0.5 text-[10px]', verdictTone(r.verdict))}>
+                    <span className={cls('rounded-full border px-2 py-0.5 text-xs', verdictTone(r.verdict))}>
                       {r.verdict}
                     </span>
                   </td>
@@ -1297,7 +1383,7 @@ function AssetCard({ a }: { a: Crypto15mAsset }) {
   const state = cardState(a);
   const ring =
     state === 'signal'
-      ? 'border-krypt-win/60 shadow-[0_0_22px_rgba(34,197,94,0.18)]'
+      ? 'border-krypt-win/60'
       : state === 'window'
         ? 'border-krypt-warn/50'
         : 'border-krypt-border';
@@ -1308,12 +1394,12 @@ function AssetCard({ a }: { a: Crypto15mAsset }) {
   return (
     <div className={cls('krypt-card flex flex-col gap-3 border', ring)}>
       <div className="flex items-center gap-2">
-        <div className="grid h-8 w-8 place-items-center rounded-lg bg-krypt-surface2 text-krypt-purple">
+        <div className="grid h-8 w-8 place-items-center rounded-lg bg-krypt-surface2 text-krypt-accent">
           <Bitcoin className="h-4 w-4" />
         </div>
         <div className="leading-tight">
           <div className="text-sm font-semibold text-white">{a.asset}</div>
-          <div className="font-mono text-[10px] text-krypt-dim">{a.series}</div>
+          <div className="font-mono text-xs text-krypt-dim">{a.series}</div>
         </div>
         <div className="ml-auto">
           <StatePill state={state} />
@@ -1321,7 +1407,7 @@ function AssetCard({ a }: { a: Crypto15mAsset }) {
       </div>
 
       {a.error ? (
-        <div className="rounded-md border border-krypt-loss/30 bg-krypt-loss/5 px-2 py-1.5 text-[11px] text-krypt-loss">
+        <div className="rounded-md border border-krypt-loss/30 bg-krypt-loss/5 px-2 py-1.5 text-xs text-krypt-loss">
           {a.error}
         </div>
       ) : !a.hasMarket ? (
@@ -1341,13 +1427,30 @@ function AssetCard({ a }: { a: Crypto15mAsset }) {
             </span>
           </div>
           <IndicatorStrip a={a} />
+          {a.quoteSource === 'list' && (
+            <div className="rounded-md border border-krypt-warn/30 bg-krypt-warn/5 px-2 py-1.5 text-xs text-krypt-warn">
+              Kalshi's current price for this coin can't be read right now, so no new trades are placed on it. Open positions are still managed.
+            </div>
+          )}
         </>
       )}
 
-      <div className="-mx-5 -mb-5 mt-1 grid grid-cols-3 gap-px border-t border-krypt-border bg-krypt-border/40 text-center text-[11px]">
+      <div className="-mx-5 -mb-5 mt-1 grid grid-cols-3 gap-px border-t border-krypt-border bg-krypt-border text-center text-xs">
         <Foot label="Spot" value={fmtSpot(a.spotUsd)} />
-        <Foot label="Open" value={fmtSpot(a.open15mUsd)} />
-        <Foot label="Δ move" value={fmtDelta(a.deltaUsd)} />
+        {/* The move was always measured against Kalshi's strike, but the card
+            showed the app's own first price beside it as "Open": spot above
+            "Open" on a market where Down led, and a move that matched neither. */}
+        {a.strikeSource === 'kalshi' && a.strikeUsd != null ? (
+          <>
+            <Foot label="Strike" value={fmtSpot(a.strikeUsd)} />
+            <Foot label="Spot − strike" value={fmtDelta(a.spotUsd != null ? a.spotUsd - a.strikeUsd : null, true)} />
+          </>
+        ) : (
+          <>
+            <Foot label="Open" value={fmtSpot(a.open15mUsd)} />
+            <Foot label="Δ move" value={fmtDelta(a.deltaUsd)} />
+          </>
+        )}
       </div>
     </div>
   );
@@ -1356,27 +1459,27 @@ function AssetCard({ a }: { a: Crypto15mAsset }) {
 function StatePill({ state }: { state: CardState }) {
   if (state === 'signal') {
     return (
-      <span className="inline-flex items-center gap-1 rounded-full bg-krypt-win/15 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-krypt-win">
-        <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-krypt-win shadow-[0_0_8px_currentColor]" />
+      <span className="inline-flex items-center gap-1 rounded-full bg-krypt-win/15 px-2 py-0.5 text-xs font-bold capitalize text-krypt-win">
+        <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-krypt-win" />
         Signal
       </span>
     );
   }
   if (state === 'window') {
     return (
-      <span className="rounded-full bg-krypt-warn/15 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-krypt-warn">
+      <span className="rounded-full bg-krypt-warn/15 px-2 py-0.5 text-xs font-semibold capitalize text-krypt-warn">
         In window
       </span>
     );
   }
   if (state === 'watching') {
     return (
-      <span className="rounded-full bg-white/5 px-2 py-0.5 text-[10px] uppercase tracking-wider text-krypt-muted">
+      <span className="rounded-full bg-white/5 px-2 py-0.5 text-xs capitalize text-krypt-muted">
         watching
       </span>
     );
   }
-  return <span className="text-[10px] uppercase tracking-wider text-krypt-dim">idle</span>;
+  return <span className="text-xs first-letter:uppercase text-krypt-dim">idle</span>;
 }
 
 function SideBox({
@@ -1393,7 +1496,7 @@ function SideBox({
           : 'border-krypt-border bg-krypt-surface2',
       )}
     >
-      <div className={cls('text-[10px] uppercase tracking-wider', fav ? (good ? 'text-krypt-win' : 'text-krypt-loss') : 'text-krypt-dim')}>
+      <div className={cls('text-xs first-letter:uppercase', fav ? (good ? 'text-krypt-win' : 'text-krypt-loss') : 'text-krypt-dim')}>
         {label}{fav ? ' ★' : ''}
       </div>
       <div className="font-mono text-lg text-white">{pct(prob)}</div>
@@ -1404,7 +1507,7 @@ function SideBox({
 function Foot({ label, value }: { label: string; value: string }) {
   return (
     <div className="bg-krypt-surface px-2 py-2">
-      <div className="text-[9px] uppercase tracking-wider text-krypt-dim">{label}</div>
+      <div className="text-xs first-letter:uppercase text-krypt-dim">{label}</div>
       <div className="mt-0.5 font-mono text-white">{value}</div>
     </div>
   );
@@ -1416,9 +1519,10 @@ function Foot({ label, value }: { label: string; value: string }) {
 function IndicatorStrip({ a }: { a: Crypto15mAsset }) {
   const hasInd = a.macdHist != null || a.rsi != null;
   const hasModel = a.modelProb != null;
-  if (!hasInd && !hasModel) return null;
+  const hasPerp = a.perpFundingAprPct != null || a.perpPremiumBp != null || a.futFlow15mPct != null;
+  if (!hasInd && !hasModel && !hasPerp) return null;
   return (
-    <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+    <div className="flex flex-wrap items-center gap-1.5 text-xs">
       {a.rsi != null && (
         <span className="rounded bg-krypt-surface2 px-1.5 py-0.5 text-krypt-dim">
           RSI{' '}
@@ -1450,10 +1554,60 @@ function IndicatorStrip({ a }: { a: Crypto15mAsset }) {
             </span>
           )}
           {(a.settlePrints ?? 0) > 0 && (
-            <span className="ml-1 font-mono text-krypt-purple" title="Settlement prints already locked in — Kalshi averages ~60 once-per-second index prints over the final minute; these have been observed live.">
+            <span className="ml-1 font-mono text-krypt-accent" title="Settlement prints already locked in — Kalshi averages ~60 once-per-second index prints over the final minute; these have been observed live.">
               {a.settlePrints}/60
             </span>
           )}
+        </span>
+      )}
+      {/* The coin's own futures market. Neither number is good or bad news
+          by itself, so neither is coloured. */}
+      {a.perpFundingAprPct != null && (
+        <span
+          className="rounded bg-krypt-surface2 px-1.5 py-0.5 text-krypt-dim"
+          title="The last hourly funding paid on this coin's perpetual future, as percent a year. Above zero: traders holding the future long paid the ones holding it short."
+        >
+          funding <span className="font-mono text-white">{fmtSigned(a.perpFundingAprPct, 1)}%</span>
+        </span>
+      )}
+      {a.perpPremiumBp != null && (
+        <span
+          className="rounded bg-krypt-surface2 px-1.5 py-0.5 text-krypt-dim"
+          title="How far the perpetual future stands above or below the coin's own price, in basis points (1 = 0.01%)."
+        >
+          future <span className="font-mono text-white">{fmtSigned(a.perpPremiumBp, 1)} bp</span>
+        </span>
+      )}
+      {a.perpOiChange15mPct != null && (
+        <span
+          className="rounded bg-krypt-surface2 px-1.5 py-0.5 text-krypt-dim"
+          title="Change in the future's open interest over the last 15 minutes: positions being opened (up) or closed (down)."
+        >
+          open interest <span className="font-mono text-white">{fmtSigned(a.perpOiChange15mPct, 2)}%</span>
+        </span>
+      )}
+      {a.futFlow15mPct != null && (
+        <span
+          className="rounded bg-krypt-surface2 px-1.5 py-0.5 text-krypt-dim"
+          title="Buying minus selling by the traders who took a price on this coin's perpetual future at Kraken Futures, over the last 15 minutes, as a percent of everything traded there. It is up to 5 minutes old."
+        >
+          flow <span className="font-mono text-white">{fmtSigned(a.futFlow15mPct, 0)}%</span>
+        </span>
+      )}
+      {(a.futLiq15mUsd ?? 0) > 0 && (
+        <span
+          className="rounded bg-krypt-surface2 px-1.5 py-0.5 text-krypt-dim"
+          title="Positions the futures exchange closed by force on this coin in the last 15 minutes (Kraken Futures)."
+        >
+          forced out <span className="font-mono text-white">{fmtUsd(a.futLiq15mUsd)}</span>
+        </span>
+      )}
+      {a.ladderSigma1m != null && (
+        <span
+          className="rounded bg-krypt-surface2 px-1.5 py-0.5 text-krypt-dim"
+          title="How much BTC is expected to move in 15 minutes, worked out from the prices of Kalshi's own hourly BTC markets (one standard deviation, about two times in three it stays inside). Read every 5 minutes."
+        >
+          expected move <span className="font-mono text-white">±{(a.ladderSigma1m * Math.sqrt(15) * 100).toFixed(2)}%</span>
         </span>
       )}
     </div>
@@ -1466,8 +1620,8 @@ function PositionsTable({ title, rows, runnerNames, showRunner }: {
 }) {
   return (
     <div>
-      <h3 className="mb-2 text-sm font-semibold uppercase tracking-[0.16em] text-krypt-muted">{title}</h3>
-      <div className="overflow-hidden rounded-xl border border-krypt-border">
+      <h3 className="mb-2 text-sm font-semibold first-letter:uppercase text-krypt-muted">{title}</h3>
+      <div className="overflow-hidden rounded-lg border border-krypt-border">
         <table className="krypt-table">
           <thead>
             <tr>
@@ -1501,14 +1655,14 @@ function PositionRow({ p, runnerNames, showRunner }: {
       <td><TickerLink ticker={p.ticker} env={p.kalshiEnv} label={p.asset} /></td>
       <td>
         <span className={cls(
-          'rounded-md px-1.5 py-0.5 text-[10px] font-semibold uppercase',
+          'rounded-md px-1.5 py-0.5 text-xs font-semibold capitalize',
           p.side === 'up' ? 'bg-krypt-win/10 text-krypt-win' : 'bg-krypt-loss/10 text-krypt-loss',
         )}>
           {p.side || p.direction}
         </span>
         {p.strategy === 'pair' && (
           <span
-            className="ml-1 rounded-md bg-krypt-purple/15 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-krypt-purple"
+            className="ml-1 rounded-md bg-krypt-accent/15 px-1.5 py-0.5 text-xs font-semibold capitalize text-krypt-accent"
             title="Complement-accumulation leg — held to settlement; a matched UP+DOWN pair pays $1 regardless of direction."
           >
             pair
@@ -1518,17 +1672,20 @@ function PositionRow({ p, runnerNames, showRunner }: {
       {showRunner && (
         <td className="text-xs">
           <span className={cls(
-            'rounded-md px-1.5 py-0.5 text-[10px] font-medium',
-            p.runnerId ? 'bg-krypt-purple/15 text-krypt-purple' : 'bg-krypt-surface2 text-krypt-dim',
+            'rounded-md px-1.5 py-0.5 text-xs font-medium',
+            p.runnerId ? 'bg-krypt-accent/15 text-krypt-accent' : 'bg-krypt-surface2 text-krypt-dim',
           )} title={p.runnerId ? `Opened by runner "${runnerLabel}"` : 'Default runner'}>
             {runnerLabel}
           </span>
         </td>
       )}
       <td className="text-xs text-krypt-muted">
-        {p.status}{p.exitReason === 'stop_loss' ? ' · stop' : p.exitReason === 'take_profit' ? ' · profit' : ''}
+        {say(p.status)}{p.exitReason === 'stop_loss' ? ' · stop' : p.exitReason === 'take_profit' ? ' · profit' : ''}
       </td>
-      <td className="font-mono text-xs">{p.filledContracts}/{p.targetContracts}</td>
+      <td className="font-mono text-xs" title={p.fillNote || undefined}>
+        {p.filledContracts}/{p.targetContracts}
+        {p.fillNote ? <span className="ml-1 text-krypt-warn" aria-label={p.fillNote}>*</span> : null}
+      </td>
       <td className="font-mono text-xs">{entryC ? `${Math.round(entryC)}¢` : '—'}</td>
       <td className="font-mono text-xs text-krypt-muted">{fmtUsd(p.costUsd)}</td>
       <td className={cls(
@@ -1539,8 +1696,8 @@ function PositionRow({ p, runnerNames, showRunner }: {
       </td>
       <td>
         {p.dryRun
-          ? <span className="rounded-md bg-krypt-warn/10 px-1.5 py-0.5 text-[10px] uppercase text-krypt-warn">paper</span>
-          : <span className="rounded-md bg-krypt-loss/10 px-1.5 py-0.5 text-[10px] uppercase text-krypt-loss">live</span>}
+          ? <span className="rounded-md bg-krypt-warn/10 px-1.5 py-0.5 text-xs capitalize text-krypt-warn">paper</span>
+          : <span className="rounded-md bg-krypt-loss/10 px-1.5 py-0.5 text-xs capitalize text-krypt-loss">live</span>}
       </td>
     </tr>
   );

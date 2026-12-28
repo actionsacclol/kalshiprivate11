@@ -58,6 +58,13 @@ INTENTS = (1 << 12) | (1 << 15)
 _RECONNECT_MIN = 2.0
 _RECONNECT_MAX = 60.0
 
+# A message send has its own, short limit (the client default is 15 s). A send
+# awaited by anything that trades must not hold it for long when Discord is
+# slow or unreachable.
+SEND_TIMEOUT = 5.0
+# The longest "retry after" a send waits out before giving up.
+MAX_RATE_WAIT = 10.0
+
 
 class DiscordBot:
     def __init__(self) -> None:
@@ -133,7 +140,8 @@ class DiscordBot:
         try:
             c = await self._http()
             r = await c.post(f"{API}/users/@me/channels",
-                             json={"recipient_id": self.user_id})
+                             json={"recipient_id": self.user_id},
+                             timeout=SEND_TIMEOUT)
             if r.status_code < 300:
                 self._dm_channel = str(r.json().get("id") or "") or None
         except Exception as e:
@@ -149,10 +157,25 @@ class DiscordBot:
             c = await self._http()
             # Discord's hard limit is 2000 characters.
             for chunk in _chunks(text, 1900):
-                r = await c.post(f"{API}/channels/{chan}/messages",
-                                 json={"content": chunk})
+                url = f"{API}/channels/{chan}/messages"
+                r = await c.post(url, json={"content": chunk},
+                                 timeout=SEND_TIMEOUT)
+                # Rate limited: Discord says how long to wait. Wait that long
+                # ONCE and resend. A 429 used to be handled like any other
+                # failure, so a reply or an alert sent in a burst was lost.
+                if r.status_code == 429:
+                    wait = _retry_after(r)
+                    if wait is not None and wait <= MAX_RATE_WAIT:
+                        await asyncio.sleep(wait)
+                        r = await c.post(url, json={"content": chunk},
+                                         timeout=SEND_TIMEOUT)
                 if r.status_code >= 300:
                     self.last_error = f"send failed: HTTP {r.status_code}"
+                    if r.status_code == 429:
+                        self.last_error = (
+                            "Discord is rate limiting this bot, so a message "
+                            "was not sent. It clears by itself; send fewer "
+                            "messages at once.")
                     return False
             return True
         except Exception as e:
@@ -272,6 +295,23 @@ class DiscordBot:
             await self.send(reply)
 
 
+def _retry_after(r) -> Optional[float]:
+    """Seconds a 429 said to wait, or None when it did not say. Discord puts
+    it in the body (retry_after, seconds) and in the Retry-After header."""
+    v = None
+    try:
+        v = (r.json() or {}).get("retry_after")
+    except Exception:
+        v = None
+    if v is None:
+        v = r.headers.get("retry-after")
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return None
+    return v if v >= 0 else None
+
+
 def _chunks(text: str, size: int):
     """Split on line boundaries where possible — a table cut mid-row is
     unreadable on a phone."""
@@ -280,6 +320,15 @@ def _chunks(text: str, size: int):
         return
     buf = ""
     for line in text.splitlines(keepends=True):
+        # One line longer than the limit cannot be saved by breaking between
+        # lines: it went out whole, the API refused it (HTTP 400), and the
+        # whole message was lost. Cut such a line by length.
+        while len(line) > size:
+            if buf:
+                yield buf
+                buf = ""
+            yield line[:size]
+            line = line[size:]
         if len(buf) + len(line) > size:
             if buf:
                 yield buf

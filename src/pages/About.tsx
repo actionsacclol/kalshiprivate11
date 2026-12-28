@@ -1,11 +1,13 @@
 import { ExternalLink, FolderOpen, Gift, Globe, MessageCircle } from 'lucide-react';
+import { say } from '../utils/words';
 import { useApp } from '../state/AppStateProvider';
-import { Card, Page, Section } from '../components/common';
+import { Card, Section } from '../components/common';
 import {
   KRYPT_DISCORD, KRYPT_HOME, KRYPT_TOOLS, KRYPT_TRADER_PAGE, openKalshiReferral,
 } from '../utils/links';
 
-export function AboutPage() {
+/** The end of the Help page: version, links, risk and credits. */
+export function AboutSections() {
   const { appVersion, backend, config } = useApp();
 
   const open = (url: string) => () => void window.krypt.app.openExternal(url);
@@ -15,20 +17,21 @@ export function AboutPage() {
   };
 
   return (
-    <Page title="About" subtitle="Version, links, support, and credits.">
+    <>
+      <Section title="About">
       <div className="grid gap-4 lg:grid-cols-3">
         <Card className="lg:col-span-2">
           <div className="flex items-start gap-4">
-            <div className="grid h-16 w-16 place-items-center rounded-2xl bg-krypt-glow shadow-krypt-strong">
-              <span className="font-pixel text-sm">K</span>
+            <div className="grid h-16 w-16 place-items-center rounded-lg bg-krypt-accent">
+              <span className="font-semibold text-sm">K</span>
             </div>
             <div>
-              <div className="font-pixel text-sm">KRYPT TRADER</div>
+              <div className="font-semibold text-sm">Krypt Trader</div>
               <div className="mt-1 text-sm text-krypt-muted">
                 Free Kalshi auto-trading bot · v{appVersion}
               </div>
               <div className="mt-1 text-xs text-krypt-dim">
-                Backend: {backend.status} · {config?.accountMode === 'live' ? 'LIVE' : 'PAPER'} · pid {backend.pid ?? '—'}
+                Backend: {say(backend.status)} · {say(config?.accountMode === 'live' ? 'LIVE' : 'PAPER')} · pid {backend.pid ?? '—'}
               </div>
               <div className="mt-3 flex flex-wrap gap-2">
                 <button onClick={open(KRYPT_TRADER_PAGE)} className="krypt-btn-default">
@@ -51,7 +54,7 @@ export function AboutPage() {
             <a
               href="#"
               onClick={(e) => { e.preventDefault(); open(KRYPT_HOME)(); }}
-              className="text-krypt-purple hover:underline"
+              className="text-krypt-accent hover:underline"
             >
               krypt.cc
             </a>{' '}
@@ -68,11 +71,12 @@ export function AboutPage() {
           </div>
         </Card>
       </div>
+      </Section>
 
       <Section title="Sign up to Kalshi · $55 free">
         <Card>
           <div className="flex flex-col items-start gap-4 md:flex-row md:items-center">
-            <div className="grid h-12 w-12 shrink-0 place-items-center rounded-xl bg-krypt-glow shadow-krypt-soft">
+            <div className="grid h-12 w-12 shrink-0 place-items-center rounded-lg bg-krypt-accent">
               <Gift className="h-5 w-5 text-white" />
             </div>
             <div className="flex-1">
@@ -127,7 +131,7 @@ export function AboutPage() {
             <p>
               <span className="text-white">Your responsibility.</span> You alone are
               responsible for every order placed, for complying with{' '}
-              <button onClick={open('https://kalshi.com/terms')} className="text-krypt-purple hover:underline">
+              <button onClick={open('https://kalshi.com/terms')} className="text-krypt-accent hover:underline">
                 Kalshi&apos;s Terms of Service
               </button>{' '}
               and API rules (including whether automated/algorithmic trading is
@@ -173,14 +177,14 @@ export function AboutPage() {
             <a
               href="#"
               onClick={(e) => { e.preventDefault(); open(KRYPT_HOME)(); }}
-              className="text-krypt-purple hover:underline"
+              className="text-krypt-accent hover:underline"
             >
               Krypt
             </a>.
           </p>
         </Card>
       </Section>
-    </Page>
+    </>
   );
 }
 

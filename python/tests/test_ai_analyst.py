@@ -132,24 +132,31 @@ def test_unparseable_reply_keeps_the_text_instead_of_discarding_it():
 
 
 def test_fair_value_outside_the_tradable_band_is_none():
-    """1..99 is where Kalshi prices live. A 0 or a 100 is not a fair value a
-    trader can act on, and neither is a model saying 'maybe'."""
+    """0.1..99.9 is where Kalshi prices live (it quotes tenths of a cent). A
+    0 or a 100 is not a fair value a trader can act on, and neither is a
+    model saying 'maybe'."""
     for bad in (0, 100, -5, 250, "maybe", None, float("nan")):
         assert ai._cents_or_none(bad) is None, bad
     assert ai._cents_or_none(41) == 41
-    assert ai._cents_or_none("41.4") == 41
+    # One decimal is kept (it was rounded to 41: a 99.7 answer became None).
+    assert ai._cents_or_none("41.4") == 41.4
 
 
 def test_a_value_that_only_rounds_into_the_band_is_none():
-    """Checked before rounding. 0.62 used to round to 1 -- inside the band --
-    and survived as a confident 1c fair value; True is an int to Python;
-    and Infinity (which json.loads accepts) crashed the whole analysis with
-    an OverflowError."""
-    for bad in (0.62, 0.99, 0.5, 99.6, True, False, float("inf"), float("-inf"),
+    """0.62 used to round to 1 -- inside the band -- and survived as a
+    confident 1c fair value; True is an int to Python; and Infinity (which
+    json.loads accepts) crashed the whole analysis with an OverflowError.
+    Since tenths of a cent are kept, a number under 1 is refused by _shape
+    (it knows whether the market itself trades under a few cents), and 99.96
+    and 0.04, which round to 100 and 0, are refused here."""
+    for bad in (99.96, 0.04, True, False, float("inf"), float("-inf"),
                 "NaN", "Infinity", "62%"):
         assert ai._cents_or_none(bad) is None, bad
+    for bad in (0.62, 0.99, 0.5):
+        shaped = ai._shape({"fairValueCents": bad, "verdict": "cheap"}, "")
+        assert shaped["fairValueCents"] is None and shaped["verdict"] == "unclear", bad
     assert ai._cents_or_none(1) == 1 and ai._cents_or_none(99) == 99
-    assert ai._cents_or_none(98.6) == 99
+    assert ai._cents_or_none(98.6) == 98.6 and ai._cents_or_none(99.6) == 99.6
 
 
 def test_a_fair_value_given_as_a_probability_is_none_and_unclear():
@@ -262,10 +269,13 @@ def test_cost_is_none_when_the_provider_reported_no_usage():
 
 
 def test_unknown_model_falls_back_rather_than_travelling_to_the_api():
-    assert ai.normalize_model("anthropic", "gpt-5.5") == "claude-opus-5"
-    assert ai.normalize_model("openai", "claude-opus-5") == "gpt-5.5"
-    assert ai.normalize_model("anthropic", None) == "claude-opus-5"
-    assert ai.normalize_model("nonsense", "x") == "claude-opus-5"
+    assert ai.normalize_model("anthropic", "gpt-5.5") == "claude-opus-5-6"
+    assert ai.normalize_model("openai", "claude-opus-5") == "gpt-6.2-sol"
+    assert ai.normalize_model("anthropic", None) == "claude-opus-5-6"
+    assert ai.normalize_model("nonsense", "x") == "claude-opus-5-6"
+    # A saved older id is still an option: it is not rewritten.
+    assert ai.normalize_model("anthropic", "claude-opus-5") == "claude-opus-5"
+    assert ai.normalize_model("openai", "gpt-5.5") == "gpt-5.5"
 
 
 def test_every_offered_model_is_a_real_option_for_its_provider():

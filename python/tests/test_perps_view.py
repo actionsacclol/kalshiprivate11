@@ -51,6 +51,20 @@ def test_an_unquoted_price_is_none_never_zero():
     assert r["mid"] is None and r["basisBps"] is None     # no mid without both sides
 
 
+def test_kalshis_no_seller_number_is_not_a_price():
+    """FAILED before: 74 of the 151 perps in the public list (2026-12-25)
+    carried ask 922337203685477.5807, and the page showed
+    $922,337,203,685,477.60 as what the contract costs."""
+    nobody_sells = {**BTC, "ask": "922337203685477.5807"}
+    r = papi.shape_market(nobody_sells, {})
+    assert r["ask"] is None and r["bid"] == 5.9621 and r["last"] == 5.9622
+    assert r["mid"] is None and r["basisBps"] is None
+    assert papi.quote_micro("922337203685477.5807") is None
+    assert papi.quote_micro("0.0000") is None and papi.quote_micro(None) is None
+    assert papi.quote_micro("5.9624") == 5_962_400
+    assert papi.quote_micro("99999.0000") == 99_999_000_000     # a dear contract is still a price
+
+
 def test_an_inactive_market_shows_no_prices_and_no_activity():
     r = papi.shape_market(AUD, {})
     assert r["active"] is False

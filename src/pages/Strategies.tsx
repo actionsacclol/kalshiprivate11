@@ -1,16 +1,21 @@
 import { useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import {
-  Bot, Check, Code2, Download, FolderOpen, Pencil, Save, SlidersHorizontal, Trash2, Upload,
+  Check, Copy, Download, FolderOpen, Pencil, Save, Trash2, Upload,
 } from 'lucide-react';
 import { useApp } from '../state/AppStateProvider';
 import { useToast } from '../state/ToastProvider';
-import { NameDialog, Page } from '../components/common';
+import { NameDialog, Page, Section } from '../components/common';
 import { cls, fmtDateTime, fmtUsd } from '../utils/format';
 import type { Profile } from '@shared/types';
 import type { PageId } from '../App';
 import { publishActivity } from '../state/activity';
 import { userMessage } from '../utils/errors';
+
+const ENGINES = [
+  { crypto: false, title: 'Main bot', description: 'How it follows big trades and sudden moves. Save one with the button above.' },
+  { crypto: true, title: '15m crypto', description: 'Save one on the 15m Crypto page.' },
+];
 
 // Only strategies the user or their AI made live here. The app used to ship
 // ranked presets with backtested-edge chips from a small in-sample history; a
@@ -32,7 +37,7 @@ export function StrategiesPage({ onNav }: { onNav: (p: PageId) => void }) {
     if (r.ok) {
       toast.success(r.message || `Saved "${name}"`);
       await refresh.state();
-    } else toast.error(r.message || 'Could not save strategy');
+    } else toast.error(r.message || 'Could not save this setup');
   };
 
   const applyProfile = async (p: Profile): Promise<void> => {
@@ -61,10 +66,18 @@ export function StrategiesPage({ onNav }: { onNav: (p: PageId) => void }) {
   };
 
   const deleteProfile = async (p: Profile): Promise<void> => {
-    if (!window.confirm(`Delete your strategy "${p.name}"?`)) return;
+    if (!window.confirm(`Delete your setup "${p.name}"?`)) return;
     const r = await window.krypt.profiles.delete(p.id);
     if (r.ok) {
       toast.success('Deleted');
+      await refresh.state();
+    } else toast.error(r.message || 'Failed');
+  };
+
+  const duplicateProfile = async (p: Profile): Promise<void> => {
+    const r = await window.krypt.profiles.duplicate(p.id);
+    if (r.ok) {
+      toast.success('Duplicated');
       await refresh.state();
     } else toast.error(r.message || 'Failed');
   };
@@ -95,7 +108,7 @@ export function StrategiesPage({ onNav }: { onNav: (p: PageId) => void }) {
     toast.success(`Exported "${p.name}" — share the .json file`);
   };
 
-  // Import only adds the strategy to the list. Someone else's file changing
+  // Import only adds the setup to the list. Someone else's file changing
   // what the bot trades should take a deliberate Apply, not a file picker.
   const importHandler = async (e: React.ChangeEvent<HTMLInputElement>): Promise<void> => {
     const file = e.target.files?.[0];
@@ -120,10 +133,99 @@ export function StrategiesPage({ onNav }: { onNav: (p: PageId) => void }) {
     ? state?.activeCrypto15mProfileId === p.id
     : state?.activeProfileId === p.id);
 
+  const renderCard = (p: Profile): ReactNode => {
+    const active = isActive(p);
+    const crypto = p.kind === 'crypto15m';
+    return (
+      <div
+        key={p.id}
+        className={cls(
+          'rounded-lg border bg-krypt-surface p-4 transition-colors',
+          active
+            ? 'border-krypt-accent'
+            : 'border-krypt-border hover:border-krypt-borderHi',
+        )}
+      >
+        <div className="flex items-start gap-3">
+          <div className={cls(
+            'grid h-10 w-10 place-items-center rounded-lg',
+            active ? 'bg-krypt-accent text-white' : 'bg-krypt-surface2 text-krypt-muted',
+          )}>
+            <FolderOpen className="h-4 w-4" />
+          </div>
+          <div className="min-w-0 flex-1">
+            <div className="truncate text-sm font-medium text-white">{p.name}</div>
+            <div className="text-xs text-krypt-muted">
+              Updated {fmtDateTime(p.updatedAt)}
+            </div>
+            {p.description && <p className="mt-1 text-xs text-krypt-dim">{p.description}</p>}
+          </div>
+        </div>
+
+        <div className={cls('mt-3 grid gap-2 text-xs', crypto ? 'grid-cols-3' : 'grid-cols-2')}>
+          {crypto ? (
+            <>
+              <Stat label="buys" value={p.config.crypto15mUseRules ? 'rules' : (p.config.crypto15mDirectionMode ?? 'favorite')} />
+              <Stat label="from" value={centsOf(p.config.crypto15mEntryThreshold)} />
+              <Stat label="stop" value={centsOf(p.config.crypto15mExitThreshold)} />
+            </>
+          ) : (
+            <>
+              <Stat label="max per trade" value={fmtUsd(p.config.hardMaxPositionUsd)} />
+              <Stat label="max open" value={`${p.config.maxOpenPositions}`} />
+            </>
+          )}
+        </div>
+
+        <div className="mt-3 flex flex-wrap items-center gap-1.5">
+          {active ? (
+            <span className="krypt-pill border-krypt-accent/40 bg-krypt-accent/10 text-krypt-accent">
+              <Check className="h-3 w-3" /> Active
+            </span>
+          ) : (
+            <button
+              onClick={() => applyProfile(p)}
+              disabled={busyId === p.id}
+              className="krypt-btn-primary text-xs"
+            >
+              Apply
+            </button>
+          )}
+          <button onClick={() => setRenameTarget(p)} className="krypt-btn-ghost text-xs">
+            <Pencil className="h-3.5 w-3.5" /> Rename
+          </button>
+          <button
+            onClick={() => void updateProfile(p)}
+            className="krypt-btn-ghost text-xs"
+            title="Overwrite this setup with your current settings"
+          >
+            <Save className="h-3.5 w-3.5" /> Update
+          </button>
+          <button onClick={() => void duplicateProfile(p)} className="krypt-btn-ghost text-xs">
+            <Copy className="h-3.5 w-3.5" /> Duplicate
+          </button>
+          <button
+            onClick={() => void shareProfile(p)}
+            className="krypt-btn-ghost text-xs"
+            title="Export to a .json file you can share or import elsewhere"
+          >
+            <Download className="h-3.5 w-3.5" /> Share
+          </button>
+          <button
+            onClick={() => deleteProfile(p)}
+            className="krypt-btn-ghost text-xs text-krypt-loss/80 hover:text-krypt-loss"
+          >
+            <Trash2 className="h-3.5 w-3.5" /> Delete
+          </button>
+        </div>
+      </div>
+    );
+  };
+
   return (
     <Page
-      title="Strategies"
-      subtitle="Strategies here are ones you or your AI made: saved snapshots of the engine's settings you can switch between. Code strategies live on Scripts, and an agent with “Change strategy settings” on (AI Agents) can tune these settings for you. None of them has a proven edge — run anything new in Paper first."
+      title="Saved setups"
+      subtitle="The bot's settings, saved under a name, so you can try something else and switch back. None has a proven edge: run anything new in Paper first."
       actions={
         <>
           <input
@@ -137,140 +239,45 @@ export function StrategiesPage({ onNav }: { onNav: (p: PageId) => void }) {
             <Upload className="h-4 w-4" /> Import
           </button>
           <button onClick={() => setSaveOpen(true)} className="krypt-btn-primary">
-            <Save className="h-4 w-4" /> Save current as strategy
+            <Save className="h-4 w-4" /> Save current settings
           </button>
         </>
       }
     >
       {profiles.length === 0 ? (
-        <div className="rounded-2xl border border-dashed border-white/10 bg-white/[0.015] p-6">
-          <div className="text-base font-medium text-white">No strategies yet</div>
+        <div className="rounded-lg border border-dashed border-white/10 bg-white/[0.015] p-6">
+          <div className="text-base font-medium text-white">Nothing saved yet</div>
           <p className="mt-1 max-w-2xl text-sm text-krypt-muted">
-            A strategy is a named snapshot of how the bot decides what to trade. There are three ways to
-            make your first one:
+            Set the bot up the way you like in Settings, then save it here. Want it to trade your own idea
+            instead? Make a strategy.
           </p>
-          <div className="mt-5 grid gap-3 md:grid-cols-3">
-            <WayCard
-              icon={<SlidersHorizontal className="h-4 w-4" />}
-              title="Tune it yourself"
-              body="Set signal gates, categories and sizing in Settings, then come back and save them here as a strategy."
-              action={
-                <>
-                  <button onClick={() => onNav('settings')} className="krypt-btn-default text-xs">
-                    Open Settings
-                  </button>
-                  <button onClick={() => setSaveOpen(true)} className="krypt-btn-primary text-xs">
-                    <Save className="h-3.5 w-3.5" /> Save current
-                  </button>
-                </>
-              }
-            />
-            <WayCard
-              icon={<Code2 className="h-4 w-4" />}
-              title="Write it as code"
-              body="Write a Python strategy — or have your AI generate one — backtest it on your recorded data, and run it sandboxed under the script caps."
-              action={
-                <button onClick={() => onNav('scripts')} className="krypt-btn-default text-xs">
-                  Open Scripts
-                </button>
-              }
-            />
-            <WayCard
-              icon={<Bot className="h-4 w-4" />}
-              title="Let your AI tune it"
-              body="Connect an agent and switch on “Change strategy settings”. It can adjust the engine's gates for you; save what it lands on here."
-              action={
-                <button onClick={() => onNav('aiAgents')} className="krypt-btn-default text-xs">
-                  Open AI Agents
-                </button>
-              }
-            />
+          <div className="mt-4 flex flex-wrap gap-2">
+            <button onClick={() => setSaveOpen(true)} className="krypt-btn-primary text-xs">
+              <Save className="h-3.5 w-3.5" /> Save current settings
+            </button>
+            <button onClick={() => onNav('settings')} className="krypt-btn-default text-xs">Open Settings</button>
+            <button onClick={() => onNav('scripts')} className="krypt-btn-default text-xs">Open Strategies</button>
           </div>
           <p className="mt-4 text-xs text-krypt-dim">
             Have a <span className="font-mono">.kryptprofile.json</span> someone shared? Use Import above.
           </p>
         </div>
       ) : (
-        <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
-          {profiles.map((p) => {
-            const active = isActive(p);
-            return (
-              <div
-                key={p.id}
-                className={cls(
-                  'rounded-xl border bg-krypt-surface p-4 transition-colors',
-                  active
-                    ? 'border-krypt-purple shadow-krypt-soft'
-                    : 'border-krypt-border hover:border-krypt-borderHi',
-                )}
-              >
-                <div className="flex items-start gap-3">
-                  <div className={cls(
-                    'grid h-10 w-10 place-items-center rounded-lg',
-                    active ? 'bg-krypt-glow text-white' : 'bg-krypt-surface2 text-krypt-muted',
-                  )}>
-                    <FolderOpen className="h-4 w-4" />
-                  </div>
-                  <div className="min-w-0 flex-1">
-                    <div className="truncate text-sm font-medium text-white">{p.name}</div>
-                    <div className="text-xs text-krypt-muted">
-                      {p.kind === 'crypto15m' ? '15m crypto · ' : ''}Updated {fmtDateTime(p.updatedAt)}
-                    </div>
-                  </div>
-                </div>
-
-                <div className="mt-3 grid grid-cols-2 gap-2 text-[11px]">
-                  <Stat label="cap" value={fmtUsd(p.config.hardMaxPositionUsd)} />
-                  <Stat label="open" value={`${p.config.maxOpenPositions}`} />
-                </div>
-
-                <div className="mt-3 flex flex-wrap items-center gap-1.5">
-                  {active ? (
-                    <span className="krypt-pill border-krypt-purple/40 bg-krypt-purple/10 text-krypt-purple">
-                      <Check className="h-3 w-3" /> Active
-                    </span>
-                  ) : (
-                    <button
-                      onClick={() => applyProfile(p)}
-                      disabled={busyId === p.id}
-                      className="krypt-btn-primary text-xs"
-                    >
-                      Apply
-                    </button>
-                  )}
-                  <button onClick={() => setRenameTarget(p)} className="krypt-btn-ghost text-xs">
-                    <Pencil className="h-3.5 w-3.5" /> Rename
-                  </button>
-                  <button
-                    onClick={() => void updateProfile(p)}
-                    className="krypt-btn-ghost text-xs"
-                    title="Overwrite this strategy with your current settings"
-                  >
-                    <Save className="h-3.5 w-3.5" /> Update
-                  </button>
-                  <button
-                    onClick={() => void shareProfile(p)}
-                    className="krypt-btn-ghost text-xs"
-                    title="Export to a .json file you can share or import elsewhere"
-                  >
-                    <Download className="h-3.5 w-3.5" /> Share
-                  </button>
-                  <button
-                    onClick={() => deleteProfile(p)}
-                    className="krypt-btn-ghost text-xs text-krypt-loss/80 hover:text-krypt-loss"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" /> Delete
-                  </button>
-                </div>
-              </div>
+        <>
+          {ENGINES.map(({ crypto, title, description }) => {
+            const list = profiles.filter((p) => (p.kind === 'crypto15m') === crypto);
+            return list.length > 0 && (
+              <Section key={title} title={title} description={description}>
+                <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">{list.map(renderCard)}</div>
+              </Section>
             );
           })}
-        </div>
+        </>
       )}
 
       <NameDialog
         open={saveOpen}
-        title="Save current settings as a strategy"
+        title="Save current settings"
         label="Give this snapshot of your settings a name."
         placeholder="e.g. My small-balance sports config"
         confirmLabel="Save"
@@ -279,7 +286,7 @@ export function StrategiesPage({ onNav }: { onNav: (p: PageId) => void }) {
       />
       <NameDialog
         open={renameTarget !== null}
-        title="Rename strategy"
+        title="Rename setup"
         initialValue={renameTarget?.name ?? ''}
         confirmLabel="Rename"
         onSubmit={(name) => void renameProfile(name)}
@@ -289,26 +296,13 @@ export function StrategiesPage({ onNav }: { onNav: (p: PageId) => void }) {
   );
 }
 
-function WayCard({
-  icon, title, body, action,
-}: { icon: ReactNode; title: string; body: string; action: ReactNode }) {
-  return (
-    <div className="flex flex-col rounded-xl border border-krypt-border bg-krypt-surface p-4">
-      <div className="flex items-center gap-2">
-        <span className="grid h-8 w-8 place-items-center rounded-lg bg-krypt-purple/15 text-krypt-purple">{icon}</span>
-        <span className="text-sm font-semibold text-white">{title}</span>
-      </div>
-      <p className="mt-2 flex-1 text-xs leading-relaxed text-krypt-muted">{body}</p>
-      <div className="mt-3 flex flex-wrap gap-1.5">{action}</div>
-    </div>
-  );
-}
+const centsOf = (v: number | undefined): string => (v == null ? '—' : `${Math.round(v * 100)}¢`);
 
 function Stat({ label, value }: { label: string; value: string }) {
   return (
     <div className="rounded-md border border-krypt-border bg-krypt-surface2 px-2 py-1">
-      <div className="text-[9px] uppercase tracking-wider text-krypt-dim">{label}</div>
-      <div className="font-mono text-[11px] text-white">{value}</div>
+      <div className="text-xs first-letter:uppercase text-krypt-dim">{label}</div>
+      <div className="font-mono text-xs text-white">{value}</div>
     </div>
   );
 }

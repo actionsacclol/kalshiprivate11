@@ -171,6 +171,7 @@ export const GLASS_TINTS = {
   card: 'linear-gradient(160deg, rgba(26,24,42,0.8), rgba(12,12,20,0.86))',
   button: 'linear-gradient(180deg, rgba(255,255,255,0.10), rgba(255,255,255,0.03))',
   pill: 'linear-gradient(135deg, rgba(99,102,241,0.20), rgba(168,85,247,0.16) 50%, rgba(236,72,153,0.18))',
+  live: 'linear-gradient(135deg, rgba(239,68,68,0.34), rgba(239,68,68,0.22))',
   modal: 'linear-gradient(170deg, rgba(28,26,44,0.8), rgba(12,12,20,0.86))',
 } as const;
 

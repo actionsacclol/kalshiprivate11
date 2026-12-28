@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
-  ExternalLink, Eye, EyeOff, FlaskConical, Gift, KeyRound, RefreshCcw,
+  ExternalLink, Eye, EyeOff, FlaskConical, KeyRound, RefreshCcw,
   Save, ShieldCheck, Sparkles, Trash2, Wifi, WifiOff,
 } from 'lucide-react';
 import type { CredentialsState, CredentialsStatusAll } from '@shared/types';
@@ -10,7 +10,9 @@ import { useToast } from '../state/ToastProvider';
 import { Card, Modal, Page, Section, Switch } from '../components/common';
 import { KalshiKeyWizard } from '../components/KalshiKeyWizard';
 import { cls } from '../utils/format';
-import { KALSHI_API_KEYS_URL, openKalshiReferral } from '../utils/links';
+import { KALSHI_API_KEYS_URL } from '../utils/links';
+import { SignupCard } from '../components/KalshiSignup';
+import { PaperLiveData } from '../components/PaperLiveData';
 import { isLive } from '../utils/account';
 
 export function ApiKeysPage() {
@@ -65,8 +67,11 @@ export function ApiKeysPage() {
       }
     >
       {!statusAll?.production.hasApiKey && (
-        <ReferralBanner />
+        <SignupCard />
       )}
+      {/* With a key saved in Paper, the one thing it can do there. Without
+          one the page below is the key wizard itself. */}
+      {statusAll?.production.hasApiKey && <PaperLiveData className="mb-4" />}
 
       {/* First run: the guided flow IS the page. Once a key exists it moves
           behind a button and the slots below are the everyday controls. */}
@@ -98,19 +103,24 @@ export function ApiKeysPage() {
           <div className="flex flex-col items-start gap-4 md:flex-row md:items-center" data-testid="apikeys-mode">
             <div className={cls(
               'grid h-10 w-10 shrink-0 place-items-center rounded-lg',
-              !live ? 'bg-krypt-purple/10 text-krypt-purple'
+              !live ? 'bg-krypt-accent/10 text-krypt-accent'
                 : backend.authOk ? 'bg-krypt-win/10 text-krypt-win' : 'bg-krypt-loss/10 text-krypt-loss',
             )}>
               {!live ? <FlaskConical className="h-5 w-5" /> : backend.authOk ? <Wifi className="h-5 w-5" /> : <WifiOff className="h-5 w-5" />}
             </div>
             <div className="flex-1">
               <div className="text-sm text-white">
-                {!live ? 'Paper — nothing is signed with your key'
+                {!live
+                  ? (config?.paperLiveData === true
+                    ? 'Paper — your key opens Kalshi’s live data and nothing else'
+                    : 'Paper — nothing is signed with your key')
                   : backend.authOk ? 'Live · authenticated' : 'Live · not authenticated'}
               </div>
               <div className="mt-0.5 text-xs text-krypt-muted">
                 {!live
-                  ? 'Paper trades Kalshi’s real prices with imaginary money and never uses a key. A key saved here is used only once you choose Go live (Settings → Account), and by the Test button.'
+                  ? (config?.paperLiveData === true
+                    ? 'Paper trades Kalshi’s real prices with imaginary money. With live Kalshi data switched on, your key opens Kalshi’s data connection, and no order can be sent over it. For anything else the key is used only once you choose Go live (Settings → Account), and by the Test button.'
+                    : 'Paper trades Kalshi’s real prices with imaginary money and never uses a key. A key saved here is used only once you choose Go live (Settings → Account), and by the Test button.')
                   : 'Live orders, balance and positions are signed with the key below.'}
               </div>
             </div>
@@ -122,7 +132,7 @@ export function ApiKeysPage() {
         <Card>
           <div className="mb-3 flex items-center gap-3">
             <div className={cls(
-              'rounded-md px-2 py-1 text-xs font-semibold uppercase tracking-wide',
+              'rounded-md px-2 py-1 text-xs font-semibold capitalize',
               account?.apiTier && account.apiTier !== 'basic'
                 ? 'bg-krypt-win/15 text-krypt-win' : 'bg-krypt-surface2 text-krypt-muted',
             )}>
@@ -160,35 +170,12 @@ export function ApiKeysPage() {
               encrypted, with user-only permissions.
             </li>
             <li>The Python backend signs requests locally (Ed25519, or RSA-PSS for an RSA key); nothing is sent to any server other than Kalshi&apos;s.</li>
-            <li>In Paper mode nothing is signed with it at all — only the Test button you click.</li>
+            <li>In Paper mode no request is signed with it — only the Test button you click. If you switch on live Kalshi data in Paper, it also signs the opening of Kalshi’s data connection, which cannot carry an order.</li>
             <li>Click Delete before uninstalling if you want it gone.</li>
           </ul>
         </Card>
       </Section>
     </Page>
-  );
-}
-
-function ReferralBanner() {
-  return (
-    <div className="mb-4 flex flex-col items-start gap-3 rounded-xl border border-krypt-purple/40 bg-gradient-to-r from-krypt-indigo/10 via-krypt-purple/10 to-krypt-pink/10 p-4 md:flex-row md:items-center">
-      <div className="grid h-10 w-10 shrink-0 place-items-center rounded-lg bg-krypt-glow shadow-krypt-soft">
-        <Gift className="h-5 w-5 text-white" />
-      </div>
-      <div className="flex-1 text-sm">
-        <div className="font-medium text-white">No Kalshi account yet?</div>
-        <div className="mt-0.5 text-xs text-krypt-muted">
-          Sign up through our referral and Kalshi gives you{' '}
-          <span className="text-white">$55 free</span> after your first deposit.
-        </div>
-      </div>
-      <button
-        onClick={() => void openKalshiReferral()}
-        className="krypt-btn-primary"
-      >
-        <Gift className="h-4 w-4" /> Sign up + claim $55 <ExternalLink className="h-3 w-3" />
-      </button>
-    </div>
   );
 }
 
@@ -206,7 +193,7 @@ function CredentialSlot({ title, status, onSaved }: SlotProps) {
   const [busy, setBusy] = useState(false);
 
   const has = !!status?.hasApiKey && !!status?.hasRsaKey;
-  const accentClasses = 'border-krypt-purple/30 bg-krypt-purple/5 text-krypt-purple';
+  const accentClasses = 'border-krypt-accent/30 bg-krypt-accent/5 text-krypt-accent';
 
   const save = async (): Promise<void> => {
     if (!apiKey.trim() && !rsaPem.trim() && has) {
@@ -272,7 +259,7 @@ function CredentialSlot({ title, status, onSaved }: SlotProps) {
     <Card>
       <div className="mb-3 flex items-center gap-2">
         <span className={cls(
-          'inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider',
+          'inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-xs font-semibold',
           accentClasses,
         )}>
           <KeyRound className="h-3 w-3" />
@@ -280,7 +267,7 @@ function CredentialSlot({ title, status, onSaved }: SlotProps) {
         </span>
         <div className="text-sm font-semibold text-white">{title}</div>
         <span className={cls(
-          'ml-auto rounded-md px-2 py-0.5 text-[10px] uppercase tracking-wider',
+          'ml-auto rounded-md px-2 py-0.5 text-xs capitalize',
           has
             ? 'border border-krypt-win/30 bg-krypt-win/10 text-krypt-win'
             : 'border border-krypt-border bg-krypt-surface2 text-krypt-muted',
@@ -298,7 +285,7 @@ function CredentialSlot({ title, status, onSaved }: SlotProps) {
               <span className="mx-2 text-krypt-dim">·</span>
               {status?.keyType === 'ed25519' ? 'Ed25519' : 'RSA'} fp <span className="font-mono text-white">{status?.fingerprint || '—'}</span>
             </div>
-            <div className="text-[10px] text-krypt-dim">
+            <div className="text-xs text-krypt-dim">
               To replace these, paste new values below and hit Save. To remove them, click Delete.
             </div>
           </div>
@@ -307,7 +294,7 @@ function CredentialSlot({ title, status, onSaved }: SlotProps) {
 
       <label className="krypt-label">
         Kalshi API key (UUID)
-        {has && <span className="ml-2 text-[10px] uppercase tracking-wider text-krypt-dim">(paste here to replace)</span>}
+        {has && <span className="ml-2 text-xs first-letter:uppercase text-krypt-dim">(paste here to replace)</span>}
       </label>
       <input
         type="text"
@@ -326,7 +313,7 @@ function CredentialSlot({ title, status, onSaved }: SlotProps) {
             e.preventDefault();
             void window.krypt.app.openExternal(KALSHI_API_KEYS_URL);
           }}
-          className="text-krypt-purple hover:underline"
+          className="text-krypt-accent hover:underline"
         >
           open kalshi.com
           <ExternalLink className="ml-0.5 inline h-3 w-3" />
@@ -344,7 +331,7 @@ function CredentialSlot({ title, status, onSaved }: SlotProps) {
         </button>
       </label>
       <textarea
-        className="krypt-input min-h-[140px] font-mono text-[11px]"
+        className="krypt-input min-h-[140px] font-mono text-xs"
         placeholder="Paste the whole key, including its BEGIN and END lines"
         value={rsaPem}
         onChange={(e) => setRsaPem(e.target.value)}

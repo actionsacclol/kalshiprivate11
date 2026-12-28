@@ -85,6 +85,8 @@ def rig(monkeypatch):
         for t in ("ai_forecasts", "paper_fills", "paper_state", "mcp_orders"):
             conn.execute(f"DELETE FROM {t}")
     mcp_server._hits.clear()
+    # Order book answers are kept for 2 s: never one test's into the next.
+    mcp_server._book_tops.clear()
     mcp_server.AGENT_SEEN.clear()
     old_env = kalshi_auth.get_env()
     kalshi_auth.set_env("production")
@@ -442,9 +444,11 @@ def test_mcp_initialize_names_the_agent_its_guide_and_rules(rig):
     assert "YOU ARE: Sports Sam" in text
     assert SAM["guide"] in text
     assert "Only Sports markets." in text and "Entry price between 20¢ and 80¢." in text
-    assert "close within 48h" in text
-    # Default, untouched, gets exactly the instructions it always had.
-    assert mcp_server.instructions_for({}) == mcp_server.INSTRUCTIONS
+    assert "end within 48h" in text
+    # Default, untouched, gets the instructions it always had and nothing about
+    # an agent: only the pointer to the Brain after them, while that is on.
+    assert mcp_server.instructions_for({}) == mcp_server.INSTRUCTIONS + mcp_server.BRAIN_HINT
+    assert mcp_server.instructions_for({}, {"mcp_brain": False}) == mcp_server.INSTRUCTIONS
 
 
 def test_the_stdio_bridge_is_the_agent_whose_token_it_carries(rig, monkeypatch):
@@ -932,9 +936,12 @@ def test_expired_approvals_spend_nothing(rig):
 def test_the_loss_stop_counts_an_unmarked_paper_position_at_its_cost(rig, monkeypatch):
     import kalshi_api
 
-    async def _unreadable(_tickers):
+    # The marks are the order book's (the market list ran behind it): a book
+    # that cannot be read leaves the position with no mark at all.
+    async def _unreadable(_ticker, **_kw):
         raise RuntimeError("marks read failed")
-    monkeypatch.setattr(kalshi_api, "fetch_markets_by_tickers", _unreadable)
+    monkeypatch.setattr(kalshi_api, "fetch_top_of_book", _unreadable)
+    mcp_server._book_tops.clear()
     rig["cfg"].update(mcp_trade_mode="paper", mcp_max_order_usd=1000.0,
                       mcp_daily_spend_usd=1000.0, mcp_daily_loss_usd=50.0)
     err, body = _buy("sam1", count=100, price=54)            # ~$55 at risk

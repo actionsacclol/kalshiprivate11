@@ -57,14 +57,14 @@ export function DiscoverFilters({
           className={cls(
             'flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs transition-colors',
             active
-              ? 'border-krypt-purple/50 bg-krypt-purple/10 text-white'
+              ? 'border-krypt-accent/50 bg-krypt-accent/10 text-white'
               : 'border-krypt-border bg-krypt-surface text-krypt-muted hover:text-white',
           )}
         >
           <SlidersHorizontal className="h-3.5 w-3.5" />
           Filters
           {active > 0 && (
-            <span className="rounded-full bg-krypt-purple px-1.5 text-[9px] font-bold text-white">
+            <span className="rounded-full bg-krypt-accent px-1.5 text-xs font-bold text-white">
               {active}
             </span>
           )}
@@ -74,7 +74,7 @@ export function DiscoverFilters({
         {active > 0 && (
           <button
             onClick={() => onChange({})}
-            className="flex items-center gap-1 text-[11px] text-krypt-dim hover:text-white"
+            className="flex items-center gap-1 text-xs text-krypt-dim hover:text-white"
           >
             <X className="h-3 w-3" /> clear
           </button>
@@ -82,7 +82,7 @@ export function DiscoverFilters({
       </div>
 
       {open && (
-        <div className="mt-2 rounded-xl border border-krypt-border bg-krypt-surface p-3">
+        <div className="mt-2 rounded-lg border border-krypt-border bg-krypt-surface p-3">
           <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
             <Field label="Price from (¢)" hint="on the implied probability">
               <input
@@ -111,7 +111,7 @@ export function DiscoverFilters({
                 className="krypt-input font-mono"
               />
             </Field>
-            <Field label="Closes within (h)">
+            <Field label="Ends within (h)">
               <input
                 value={value.maxHoursToClose ?? ''}
                 onChange={(e) => setNum('maxHoursToClose', e.target.value)}
@@ -133,9 +133,9 @@ export function DiscoverFilters({
                       key={c}
                       onClick={() => toggleCat(c)}
                       className={cls(
-                        'rounded-full border px-2.5 py-1 text-[11px] transition-colors',
+                        'rounded-full border px-2.5 py-1 text-xs transition-colors',
                         on
-                          ? 'border-krypt-purple/50 bg-krypt-purple/15 text-white'
+                          ? 'border-krypt-accent/50 bg-krypt-accent/15 text-white'
                           : 'border-krypt-border bg-krypt-surface2 text-krypt-muted hover:text-white',
                       )}
                     >
@@ -147,7 +147,7 @@ export function DiscoverFilters({
             </div>
           )}
 
-          <p className="mt-3 text-[10px] leading-relaxed text-krypt-dim">
+          <p className="mt-3 text-xs leading-relaxed text-krypt-dim">
             A market whose volume or close time Kalshi has not reported is
             <em> skipped</em> by those numeric filters and counted in the note
             below the table — it is unmeasured, not low. A market with no
@@ -167,7 +167,7 @@ function Field({
     <label className="block">
       <span className="krypt-label">{label}</span>
       {children}
-      {hint && <span className="mt-1 block text-[10px] text-krypt-dim">{hint}</span>}
+      {hint && <span className="mt-1 block text-xs text-krypt-dim">{hint}</span>}
     </label>
   );
 }

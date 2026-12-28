@@ -1,7 +1,10 @@
 export const fmtUsd = (v: number | null | undefined, opts?: { sign?: boolean }): string => {
   if (v === null || v === undefined || Number.isNaN(v)) return '—';
-  const sign = opts?.sign && v > 0 ? '+' : '';
-  return `${sign}$${Math.abs(v) >= 1000 ? v.toLocaleString(undefined, { maximumFractionDigits: 2 }) : v.toFixed(2)}`.replace(
+  // Rounded to the cent before anything is decided on it: 999.996 printed
+  // "$1000.00" beside "$1,000.00", and a loss of a tenth of a cent "-$0.00" in red.
+  const n = Math.round(v * 100) / 100 || 0;
+  const sign = opts?.sign && n > 0 ? '+' : '';
+  return `${sign}$${Math.abs(n) >= 1000 ? n.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : n.toFixed(2)}`.replace(
     '$-',
     '-$',
   );
@@ -12,9 +15,29 @@ export const fmtPct = (v: number | null | undefined, dp = 1): string => {
   return `${v >= 0 ? '+' : ''}${v.toFixed(dp)}%`;
 };
 
+/** A SHARE of something (a win rate, a part of the balance): no sign. fmtPct
+ *  is for changes; it wrote a win rate as "+62.5%" and a sizing as "≤+10%". */
+export const fmtShare = (v: number | null | undefined, dp = 1): string => {
+  if (v === null || v === undefined || Number.isNaN(v)) return '—';
+  return `${v.toFixed(dp)}%`;
+};
+
 export const fmtCents = (v: number | null | undefined): string => {
   if (v === null || v === undefined || Number.isNaN(v)) return '—';
   return `${Math.round(v)}¢`;
+};
+
+/** Cents to a tenth, as Kalshi quotes them: a fair value of 0.4¢ is not "0¢",
+ *  and 99.7¢ is not "100¢". Whole cents stay whole. */
+export const fmtCentsTenths = (v: number | null | undefined): string => {
+  if (v === null || v === undefined || Number.isNaN(v)) return '—';
+  return `${Math.round(v * 10) / 10}¢`;
+};
+
+/** A number with its sign: +7.5, -3.0, 0.0. Never "+-3.0". */
+export const fmtSigned = (v: number, dp = 1): string => {
+  const s = v.toFixed(dp);
+  return v > 0 && Number(s) !== 0 ? `+${s}` : s;
 };
 
 export const fmtNum = (v: number | null | undefined, dp = 0): string => {
@@ -25,10 +48,18 @@ export const fmtNum = (v: number | null | undefined, dp = 0): string => {
   });
 };
 
+/** The backend's times are UTC, but some carry no zone (SQLite's
+ *  `datetime('now')`), and JavaScript reads those as local time: "Next run at"
+ *  was hours off for everyone not on UTC. */
+export const parseTime = (iso: string): Date => {
+  const m = /^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)$/.exec(iso.trim());
+  return new Date(m ? `${m[1]}T${m[2]}Z` : iso);
+};
+
 export const fmtDateTime = (iso: string | null | undefined): string => {
   if (!iso) return '—';
   try {
-    const d = new Date(iso);
+    const d = parseTime(iso);
     if (Number.isNaN(d.getTime())) return iso;
     return d.toLocaleString(undefined, {
       year: 'numeric',
@@ -45,7 +76,7 @@ export const fmtDateTime = (iso: string | null | undefined): string => {
 export const fmtTimeShort = (iso: string | null | undefined): string => {
   if (!iso) return '—';
   try {
-    const d = new Date(iso);
+    const d = parseTime(iso);
     if (Number.isNaN(d.getTime())) return iso.slice(11, 19);
     return d.toLocaleTimeString(undefined, {
       hour: '2-digit',
@@ -60,7 +91,7 @@ export const fmtTimeShort = (iso: string | null | undefined): string => {
 export const fmtRelative = (iso: string | null | undefined): string => {
   if (!iso) return '—';
   try {
-    const d = new Date(iso).getTime();
+    const d = parseTime(iso).getTime();
     if (!Number.isFinite(d)) return iso;
     const diff = Math.max(0, Date.now() - d) / 1000;
     if (diff < 60) return `${Math.floor(diff)}s ago`;

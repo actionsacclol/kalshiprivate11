@@ -4,17 +4,14 @@ import { Share2 } from 'lucide-react';
 import { cls } from '../utils/format';
 import { shareToX, X_PROFILE } from '../utils/share';
 import { GlassPanel } from './glass/GlassPanel';
+import { GLASS_TINTS } from './glass/glassPresets';
 import { GlassButton } from './glass/GlassButton';
 import { GlassSwitch } from './glass/GlassSwitch';
-import { GLASS_TINTS } from './glass/glassPresets';
 
 /**
- * Dialogs render into <body>. Every card is now frosted with a
- * backdrop-filter, and a non-`none` backdrop-filter makes its element the
- * containing block for `fixed` descendants (just like `transform`) — so a
- * dialog rendered in place inside a card would lay its "full-screen" overlay
- * out inside that card. ShardBalances learned this the hard way from the top
- * bar; the portal makes it impossible for every dialog at once.
+ * Dialogs render into <body>, so no ancestor (a transform, a filter, an
+ * `overflow: hidden` card) can become their containing block and lay a
+ * "full-screen" overlay out inside itself.
  */
 export function DialogShell({
   onClose, maxWidth, children,
@@ -169,11 +166,11 @@ export function Page({
 }) {
   return (
     <div className="flex h-full flex-col">
-      <div className="flex shrink-0 items-end justify-between gap-4 px-6 py-5">
+      <div className="flex shrink-0 items-start justify-between gap-6 px-6 pb-4 pt-5">
         <div>
-          <h2 className="glass-title text-2xl font-semibold tracking-tight">{title}</h2>
+          <h2 className="text-xl font-semibold text-white">{title}</h2>
           {subtitle && (
-            <p className="mt-1 text-sm text-krypt-muted">{subtitle}</p>
+            <p className="mt-1 max-w-3xl text-sm text-krypt-muted">{subtitle}</p>
           )}
         </div>
         {actions && <div className="flex shrink-0 items-center gap-2">{actions}</div>}
@@ -194,13 +191,13 @@ export function Card({
   return (
     <div className={cls('krypt-card', className)}>
       {header && (
-        <div className="-mx-5 -mt-5 mb-4 rounded-t-2xl border-b border-white/[0.06] bg-gradient-to-b from-white/[0.05] to-white/[0.01] px-5 py-3">
+        <div className="-mx-5 -mt-5 mb-4 rounded-t-2xl border-b border-krypt-border px-5 py-3">
           {header}
         </div>
       )}
       {children}
       {footer && (
-        <div className="-mx-5 -mb-5 mt-4 rounded-b-2xl border-t border-white/[0.06] bg-white/[0.02] px-5 py-3">
+        <div className="-mx-5 -mb-5 mt-4 rounded-b-2xl border-t border-krypt-border px-5 py-3">
           {footer}
         </div>
       )}
@@ -217,35 +214,17 @@ export function StatCard({
   accent?: 'good' | 'bad' | 'warn' | 'neutral';
   className?: string;
 }) {
-  // Stat tiles are live glass: they're the numbers a clip is framed around,
-  // and there are few enough per page (History has the most, 8) to stay in
-  // the per-page budget. The accent is a coloured inner hairline + bloom.
   return (
-    <GlassPanel
-      preset="card"
-      tint={ACCENT_TINT[accent ?? 'neutral']}
-      className={cls('rounded-2xl p-5', className)}
-      style={{ boxShadow: ACCENT_GLOW[accent ?? 'neutral'] }}
-    >
-      <div className="text-[11px] uppercase tracking-wider text-krypt-muted">{label}</div>
-      <div className="mt-1 font-mono text-2xl font-medium tabular-nums text-white [text-shadow:0_1px_12px_rgba(0,0,0,0.5)]">{value}</div>
-      {hint && <div className="mt-1 text-xs text-white/50">{hint}</div>}
-    </GlassPanel>
+    <div className={cls('krypt-flat px-4 py-3', className)}>
+      <div className="text-xs text-krypt-muted">{label}</div>
+      <div className={cls('mt-1 font-mono text-xl font-medium tabular-nums', STAT_TONE[accent ?? 'neutral'])}>{value}</div>
+      {hint && <div className="mt-1 text-xs text-krypt-dim">{hint}</div>}
+    </div>
   );
 }
 
-const ACCENT_TINT: Record<'good' | 'bad' | 'warn' | 'neutral', string> = {
-  neutral: GLASS_TINTS.card,
-  good: 'linear-gradient(160deg, rgba(34,197,94,0.13), rgba(14,14,24,0.58) 55%)',
-  bad: 'linear-gradient(160deg, rgba(239,68,68,0.13), rgba(14,14,24,0.58) 55%)',
-  warn: 'linear-gradient(160deg, rgba(245,158,11,0.13), rgba(14,14,24,0.58) 55%)',
-};
-
-const ACCENT_GLOW: Record<'good' | 'bad' | 'warn' | 'neutral', string> = {
-  neutral: 'var(--glass-shadow)',
-  good: 'inset 0 0 0 1px rgba(34,197,94,0.32), 0 0 34px -14px rgba(34,197,94,0.55), var(--glass-shadow)',
-  bad: 'inset 0 0 0 1px rgba(239,68,68,0.32), 0 0 34px -14px rgba(239,68,68,0.55), var(--glass-shadow)',
-  warn: 'inset 0 0 0 1px rgba(245,158,11,0.32), 0 0 34px -14px rgba(245,158,11,0.5), var(--glass-shadow)',
+const STAT_TONE: Record<'good' | 'bad' | 'warn' | 'neutral', string> = {
+  neutral: 'text-white', good: 'text-krypt-win', bad: 'text-krypt-loss', warn: 'text-krypt-warn',
 };
 
 export function ShareableStat({
@@ -280,7 +259,7 @@ export function ShareButton({
       onClick={() => void shareToX(text)}
       title={`Share to ${X_PROFILE}`}
       className={cls(
-        'grid place-items-center rounded-lg border border-white/10 bg-gradient-to-b from-white/[0.08] to-white/[0.02] text-krypt-muted shadow-[inset_0_1px_0_rgba(255,255,255,0.08)] transition-all duration-200 hover:border-krypt-purple/50 hover:bg-krypt-purple/15 hover:text-white hover:shadow-[0_0_16px_-4px_rgba(168,85,247,0.7)] active:scale-90',
+        'grid place-items-center rounded-md text-krypt-muted transition-colors hover:bg-white/[0.08] hover:text-white',
         sz,
         className,
       )}
@@ -294,7 +273,7 @@ export function Empty({
   title, description, action,
 }: { title: string; description?: string; action?: ReactNode }) {
   return (
-    <div className="grid place-items-center rounded-2xl border border-dashed border-white/10 bg-white/[0.015] p-10 text-center">
+    <div className="grid place-items-center rounded-lg border border-dashed border-krypt-border p-8 text-center">
       <div>
         <div className="text-base font-medium text-white">{title}</div>
         {description && <p className="mt-1 max-w-md text-sm text-krypt-muted">{description}</p>}
@@ -305,14 +284,26 @@ export function Empty({
 }
 
 export function Switch({
-  checked, onChange, label, description, disabled,
+  checked, onChange, label, description, disabled, ariaLabel,
 }: {
   checked: boolean;
   onChange: (next: boolean) => void;
   label?: string;
   description?: string;
   disabled?: boolean;
+  /** Names a switch that has no label of its own (its text sits beside it). */
+  ariaLabel?: string;
 }) {
+  // No text of its own: just the switch. The bordered full-width row below
+  // wrapped onto a line of its own inside the Multi-Run runner header and the
+  // two Settings rows that use a bare switch, as an empty box with a thumb.
+  if (!label && !description) {
+    return (
+      <span className="inline-flex shrink-0 items-center">
+        <GlassSwitch checked={checked} onCheckedChange={onChange} disabled={disabled} ariaLabel={ariaLabel} width={44} height={24} />
+      </span>
+    );
+  }
   // The row stays one big click target (as the old <button> row was); the
   // thumb is the library's glass switch, where the lens IS the thumb. The
   // switch owns its own clicks/drags, so the row ignores events from inside
@@ -322,7 +313,7 @@ export function Switch({
     <div
       onClick={() => { if (!disabled) onChange(!checked); }}
       className={cls(
-        'flex w-full cursor-pointer select-none items-center justify-between gap-4 rounded-xl border border-white/[0.07] bg-white/[0.025] p-3 text-left shadow-[inset_0_1px_0_rgba(255,255,255,0.04)] transition-colors hover:border-white/[0.14] hover:bg-white/[0.04]',
+        'flex w-full cursor-pointer select-none items-center justify-between gap-4 rounded-md border border-krypt-border p-3 text-left transition-colors hover:border-krypt-borderHi',
         disabled && 'cursor-not-allowed',
       )}
     >
@@ -474,17 +465,30 @@ export function PercentInput({
   );
 }
 
+/** Settings most people never touch. `note` says what is set in here, so a
+ *  closed box can never hide something that changes what the bot does. */
+export function Advanced({ note, children }: { note?: string; children: ReactNode }) {
+  return (
+    <details className="group mt-3">
+      <summary className="cursor-pointer select-none text-xs text-krypt-muted transition-colors hover:text-white">
+        Advanced{note && <span className="ml-2 text-krypt-warn">{note}</span>}
+      </summary>
+      <div className="mt-3">{children}</div>
+    </details>
+  );
+}
+
 export function Section({
   title, description, children,
 }: { title: string; description?: string; children: ReactNode }) {
   return (
     <div className="mb-6">
-      <div className="mb-3 flex items-baseline justify-between">
-        <h3 className="text-sm font-semibold uppercase tracking-[0.16em] text-krypt-muted">
+      <div className="mb-3">
+        <h3 className="text-sm font-semibold text-white">
           {title}
         </h3>
         {description && (
-          <p className="ml-4 max-w-md text-right text-xs text-krypt-dim">{description}</p>
+          <p className="mt-0.5 max-w-3xl text-xs text-krypt-muted">{description}</p>
         )}
       </div>
       {children}

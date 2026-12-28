@@ -99,7 +99,7 @@ function drawCard(ctx: CanvasRenderingContext2D, sprite: HTMLImageElement, frame
 
   // ── hero: P&L ──
   const pos = (s.pnl ?? 0) >= 0;
-  const col = s.pnl === null ? '#A1A1AA' : pos ? '#22C55E' : '#EF4444';
+  const col = s.pnl === null ? '#A0A4AB' : pos ? '#2EBD85' : '#F6465D';
   ctx.font = '600 34px "Chakra Petch", sans-serif';
   ctx.fillStyle = 'rgba(161,161,170,0.95)';
   ctx.fillText(s.paper ? 'PAPER PROFIT / LOSS' : 'PROFIT / LOSS', W / 2, 700);
@@ -197,13 +197,13 @@ export function FlexStatsCard({ onClose }: { onClose: () => void }) {
   };
 
   return (
-    <div className="fixed inset-0 z-50 grid place-items-center bg-black/75 p-4 backdrop-blur-sm" onMouseDown={onClose}>
+    <div className="fixed inset-0 z-50 grid place-items-center bg-black/75 p-4" onMouseDown={onClose}>
       <div className="flex flex-col items-center gap-4" onMouseDown={(e) => e.stopPropagation()}>
         <canvas
           ref={canvasRef}
           width={W}
           height={H}
-          className="rounded-2xl border border-krypt-border shadow-krypt-strong"
+          className="rounded-lg border border-krypt-border"
           style={{ width: 312, height: 390 }}
         />
         <div className="flex items-center gap-2">

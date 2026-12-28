@@ -12,6 +12,7 @@
  * an interval; everything else is clamped or dropped.
  */
 import { cleanAgents, DEFAULT_AGENT_ID, isValidAgentId } from '../../shared/agents';
+import { BRAIN_BODY_MAX, BRAIN_KINDS, BRAIN_TITLE_MAX } from '../../shared/brain';
 
 /** Kalshi tickers are `[A-Z0-9._-]`. Anything else is not a ticker, and
  *  rejecting it here means no downstream path has to wonder. */
@@ -283,6 +284,47 @@ export function cleanScriptBacktestArgs(raw: unknown, knownKeys: ReadonlySet<str
     out.id = id;
   }
   if (r.config !== undefined) out.config = cleanBacktestConfig(r.config, knownKeys);
+  // The check on the held-back part of the data. Nothing else is passed on:
+  // `by` (whose try it is) is the backend's to say, and a window is always "you".
+  if (r.heldBack === true) out.heldBack = true;
+  return out;
+}
+
+// ── The Brain ───────────────────────────────────────────────────────────────
+// Who wrote a note is the backend's to say (a window is always "you"), and a
+// pin is its own call: neither is passed on from a note the window sends.
+
+export function cleanBrainId(v: unknown): number | null {
+  return typeof v === 'number' && Number.isInteger(v) && v > 0 && v < 2 ** 31 ? v : null;
+}
+
+export function cleanBrainList(raw: unknown): Record<string, unknown> {
+  const r = (raw && typeof raw === 'object' && !Array.isArray(raw)) ? raw as Record<string, unknown> : {};
+  const out: Record<string, unknown> = {};
+  if ((BRAIN_KINDS as readonly unknown[]).includes(r.kind)) out.kind = r.kind;
+  if (typeof r.query === 'string' && r.query.trim()) out.query = r.query.trim().slice(0, 120);
+  const sid = r.scriptId ? cleanScriptId(r.scriptId) : '';
+  if (sid) out.scriptId = sid;
+  return out;
+}
+
+export function cleanBrainNote(raw: unknown): Record<string, unknown> | null {
+  const r = (raw && typeof raw === 'object' && !Array.isArray(raw)) ? raw as Record<string, unknown> : null;
+  if (!r || !(BRAIN_KINDS as readonly unknown[]).includes(r.kind)) return null;
+  if (typeof r.title !== 'string' || !r.title.trim()) return null;
+  if (r.body !== undefined && typeof r.body !== 'string') return null;
+  const out: Record<string, unknown> = {
+    kind: r.kind,
+    title: r.title.slice(0, BRAIN_TITLE_MAX * 4),
+    body: (r.body ?? '').slice(0, BRAIN_BODY_MAX * 4),
+  };
+  if (r.id !== undefined) {
+    const id = cleanBrainId(r.id);
+    if (id === null) return null;
+    out.id = id;
+  }
+  const sid = r.scriptId ? cleanScriptId(r.scriptId) : '';
+  if (sid) out.scriptId = sid;
   return out;
 }
 
@@ -419,7 +461,7 @@ export function cleanAgentIdArg(v: unknown): string | null {
 // flip the first would arm every engine with real money in one write; one
 // that could refill the second could make any paper record look like
 // anything. kalshiEnv is the retired name of the first.
-const AGENT_NEVER_KEYS = new Set(['accountMode', 'paperBankrollUsd', 'kalshiEnv', 'shardAutoMove', 'shardAutoMoveMaxUsdDay']);
+const AGENT_NEVER_KEYS = new Set(['accountMode', 'paperBankrollUsd', 'paperLiveData', 'kalshiEnv', 'shardAutoMove', 'shardAutoMoveMaxUsdDay']);
 
 export function filterAgentConfigPatch(raw: unknown): Record<string, unknown> {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
@@ -489,8 +531,9 @@ export function cleanApiKey(v: unknown): string | null {
 const PERSONAL_PREFIXES = ['mcp', 'autopilot', 'remote', 'perps'];
 const PERSONAL_KEYS = new Set([
   // Paper | Live, and the paper book's bankroll. Applying someone's profile
-  // must never switch the app to real money, nor reset what paper means.
-  'accountMode', 'paperBankrollUsd',
+  // must never switch the app to real money, nor reset what paper means,
+  // nor decide that this computer's Kalshi key is used for anything.
+  'accountMode', 'paperBankrollUsd', 'paperLiveData',
   // How freely money moves between this account's own exchange shards.
   'shardAutoMove', 'shardAutoMoveMaxUsdDay',
   'aiProvider', 'aiModel', 'aiWebSearch',
@@ -557,7 +600,7 @@ export function profileExportJson<P extends { config: object }>(p: P): string {
 // that exfiltrates balance/P&L/positions. Lives here (not ipc.ts) so the
 // Settings "Reset" rule below, which is the same rule, can be tested.
 export const MAIN_EXCLUDE: ReadonlySet<string> = new Set([
-  'accountMode', 'paperBankrollUsd', 'kalshiEnv', 'enableTrading',
+  'accountMode', 'paperBankrollUsd', 'paperLiveData', 'kalshiEnv', 'enableTrading',
   'eventWebhookUrl', 'statsWebhookUrl', 'whaleWebhookUrl', 'momentumWebhookUrl',
 ]);
 

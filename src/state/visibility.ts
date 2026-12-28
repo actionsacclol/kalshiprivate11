@@ -11,7 +11,7 @@ import { useEffect, useState } from 'react';
  * turns throttling back on).
  *
  * Two consumers: the root `data-window-hidden` attribute, which pauses every
- * CSS animation (the aurora drifts forever otherwise), and the Agent Hub,
+ * CSS animation (a spinner or a pulse runs forever otherwise), and the Agent Hub,
  * which stops its WebGL loop.
  */
 

@@ -27,6 +27,7 @@ def _clean():
     remote.STATE.pending.clear()
     remote.STATE.hits.clear()
     remote.STATE.telegram_code = None
+    remote.STATE.rule_notices.clear()
     yield
 
 

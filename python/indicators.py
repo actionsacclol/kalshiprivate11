@@ -20,6 +20,7 @@ exist to catch. Standard periods keep the field honest.
 """
 from __future__ import annotations
 
+import math
 from typing import Optional
 
 MACD_FAST = 12
@@ -90,12 +91,25 @@ def macd(
     hist = [macd_line[-sm + i] - signal_line[-sm + i] for i in range(sm)]
     last, prev = hist[-1], hist[-2]
     cross = 1 if (prev <= 0 < last) else (-1 if (prev >= 0 > last) else 0)
+    places = _places(vals[-1])
     return {
-        "macd": round(macd_line[-1], 6),
-        "signal": round(signal_line[-1], 6),
-        "hist": round(last, 6),
+        "macd": round(macd_line[-1], places),
+        "signal": round(signal_line[-1], places),
+        "hist": round(last, places),
         "cross": cross,
     }
+
+
+def _places(price: float) -> int:
+    """Decimals to keep of a value in the coin's own dollars: six, and more for
+    a cheaper coin, so that it is as fine against the price as six decimals are
+    for a coin at $100. With six for every coin, DOGE's MACD at 5 cents (around
+    0.00001) kept one digit and was exactly 0.0 in 1 of 18 recorded rows.
+    Coins from $100 up come out as they always did. By the price and not by the
+    value itself: a flat price must still give 0, not the arithmetic's dust."""
+    if not price > 0 or not math.isfinite(price):
+        return 6
+    return max(6, 8 - math.floor(math.log10(price)))
 
 
 def rsi(closes: list[float], period: int = RSI_PERIOD) -> Optional[float]:

@@ -371,3 +371,28 @@ def test_neither_side_stating_a_stage_is_not_penalised():
     conf, _ = _score("Will Trump buy Greenland? Before 2027", "",
                      "Will Trump acquire Greenland before 2027?")
     assert conf >= cv.CONFIDENT
+
+
+# ── A shared word that is half of another name (found by an agent, 2026-12-26) ──
+
+def test_new_england_is_not_england():
+    conf, why = _score("New England at New York J", "New England wins", "Will England win?",
+                       "2026-12-27T21:00:00Z", "2026-12-27T20:00:00Z")
+    assert conf < cv.CONFIDENT, (conf, why)
+    assert any("new england vs england" in w for w in why), why
+
+
+def test_a_qualifier_on_one_side_only_is_another_name():
+    assert cv.qualified_differently("Manchester United wins", "Will Manchester City win?", {"manchester"})
+    assert cv.qualified_differently("Michigan State wins", "Will Michigan win the title?", {"michigan"})
+    # The same qualified name on both sides is the same name.
+    assert cv.qualified_differently("New England wins", "Will New England win?", {"england"}) is None
+    # A first name is not a qualifier: the same person, said two ways.
+    assert cv.qualified_differently("Donald Trump wins", "Will Trump win?", {"trump"}) is None
+
+
+def test_a_one_word_polymarket_question_is_never_priced():
+    # Nothing in "Will Chicago win?" says which game, league or day.
+    conf, why = _score("Chicago at Green Bay", "Chicago Bears win", "Will Chicago win?",
+                       "2026-12-27T21:00:00Z", "2026-12-27T20:00:00Z")
+    assert conf < cv.CONFIDENT, (conf, why)

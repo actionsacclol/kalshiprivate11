@@ -54,8 +54,13 @@ _TG_URL = re.compile(r"(api\.telegram\.org/bot)[^/\s]+")
 # the Kalshi key), so without this rule NEITHER pass caught it: a rejected URL
 # logged in full came back from scrub() byte-identical, and that line ships
 # inside the diagnostics bundle.
+#
+# The version segment is optional: Discord serves the same webhook at
+# /api/v10/webhooks/<id>/<token>, webhook.py's allow-list checks the host only
+# so that form is accepted and used, and the rule used to need "/api/webhooks/"
+# exactly: a versioned URL came back from scrub() with its token intact.
 _DISCORD_WEBHOOK_URL = re.compile(
-    r"(discord(?:app)?\.com/api/webhooks/\d+/)[A-Za-z0-9_\-]+")
+    r"(discord(?:app)?\.com/api/(?:v\d+/)?webhooks/\d+/)[A-Za-z0-9_\-]+")
 
 # AI provider keys that have a recognisable prefix. The stored keys are also
 # redacted by VALUE; these catch the ones never stored -- a key pasted into the

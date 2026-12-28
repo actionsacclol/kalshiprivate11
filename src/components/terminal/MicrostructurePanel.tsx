@@ -127,7 +127,7 @@ export function MicrostructurePanel({ ticker }: { ticker: string }) {
       </div>
 
       <div className="mt-3 rounded-lg border border-krypt-border bg-krypt-surface2/40 p-3">
-        <div className="mb-2 text-[10px] font-semibold uppercase tracking-wider text-krypt-muted">
+        <div className="mb-2 text-xs font-semibold first-letter:uppercase text-krypt-muted">
           Would this price have filled?
         </div>
         <div className="flex items-center gap-2">
@@ -138,7 +138,7 @@ export function MicrostructurePanel({ ticker }: { ticker: string }) {
             inputMode="decimal"
             className="krypt-input w-32 font-mono"
           />
-          <div className="text-[11px] text-krypt-muted">
+          <div className="text-xs text-krypt-muted">
             {!probeValid ? (
               <span className="text-krypt-dim">Enter a price between 1¢ and 99¢.</span>
             ) : data.probeFillablePct === null ? (
@@ -157,7 +157,7 @@ export function MicrostructurePanel({ ticker }: { ticker: string }) {
             )}
           </div>
         </div>
-        <p className="mt-2 text-[10px] leading-relaxed text-krypt-dim">
+        <p className="mt-2 text-xs leading-relaxed text-krypt-dim">
           This is a measurement of the window above, not a forecast: it says how
           often the ask was already at or below your price, nothing about what
           happens next.
@@ -174,9 +174,9 @@ function Stat({
 }: { label: string; value: React.ReactNode; hint: string }) {
   return (
     <div className="rounded-lg border border-krypt-border bg-krypt-surface2/40 px-2.5 py-2">
-      <div className="text-[9px] uppercase tracking-wider text-krypt-dim">{label}</div>
+      <div className="text-xs first-letter:uppercase text-krypt-dim">{label}</div>
       <div className="text-base text-white">{value}</div>
-      <div className="text-[9px] leading-tight text-krypt-dim">{hint}</div>
+      <div className="text-xs leading-tight text-krypt-dim">{hint}</div>
     </div>
   );
 }
@@ -185,7 +185,7 @@ function MicroTooltip({ active, payload, label }: any) {
   if (!active || !payload?.length) return null;
   const p = payload[0].payload;
   return (
-    <div className="rounded-lg border border-krypt-border bg-krypt-surface/95 px-3 py-2 text-[11px] shadow-krypt-soft backdrop-blur">
+    <div className="rounded-lg border border-krypt-border bg-krypt-surface/95 px-3 py-2 text-xs">
       <div className="mb-1 text-krypt-dim">
         {new Date(Number(label) * 1000).toLocaleTimeString()}
       </div>

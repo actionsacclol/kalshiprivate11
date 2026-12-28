@@ -1,5 +1,5 @@
 import type { AccountSnapshot, BotPosition, ScannerStats, SignalRow, TraderConfig } from '@shared/types';
-import type { AutopilotStatus, ForecastScoreboard } from '@shared/market';
+import type { AutopilotStatus } from '@shared/market';
 import type { SavedBacktest } from './library';
 import { sessionPnlOf } from './payday';
 
@@ -24,12 +24,6 @@ export interface HubData {
   /** Autopilot's status; undefined when this scene didn't ask for it, null
    *  when the read failed (backend down). */
   autopilot?: AutopilotStatus | null;
-  /** The forecast scoreboard (local SQLite, no network), for the Council's
-   *  real forecasters; undefined when the scene didn't ask for it, null when
-   *  the read failed. */
-  scoreboard?: ForecastScoreboard | null;
-  /** The Council's "Personas | Your agents" toggle; null = not chosen. */
-  councilChoice?: 'personas' | 'agents' | null;
 }
 
 /** The HUD's numbers, with every one nobody could produce left `null` (drawn

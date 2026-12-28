@@ -1,8 +1,11 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useState, type ReactNode } from 'react';
 import { FlaskConical, KeyRound, Loader2, RotateCcw, ShieldCheck, Wallet, X } from 'lucide-react';
-import type { PaperStatus } from '@shared/types';
+import { UNCONFIRMED } from '@shared/errors';
+import type { AccountMode, PaperStatus } from '@shared/types';
 import { Card, ConfirmDialog, DialogShell, Modal, NumberInput } from './common';
 import { KalshiKeyWizard } from './KalshiKeyWizard';
+import { GlassSegmented } from './glass/GlassSegmented';
+import { GLASS_TINTS } from './glass/glassPresets';
 import { StepRow } from './GoLivePanel';
 import { useApp } from '../state/AppStateProvider';
 import { useToast } from '../state/ToastProvider';
@@ -12,46 +15,23 @@ import { liveSwitchLines } from '../utils/liveEngines';
 import {
   accountGoLiveChecklist, accountGoLivePatch, backToPaperAccountPatch, type KeyVerify,
 } from '../utils/goLive';
-import { userMessage } from '../utils/errors';
+import { errorCode, userMessage } from '../utils/errors';
 
 /**
- * Paper | Live — the app-wide account mode, and the one place it is switched.
- *
- * Paper is Kalshi production's real prices with imaginary money and needs no
- * Kalshi account; it is the default and the master: in Paper no engine,
- * agent, rule or phone order can send a real order (the backend routes every
- * account call to the paper exchange and signs nothing). Going Live is a
- * deliberate checklist — a key verified on a click, every arm that starts
- * spending named, an explicit tick. Going back to Paper places no order, but
- * it is confirmed in-app: Paper signs nothing, so the stop-loss rules, 15m
- * stops and order tracking that manage REAL positions pause until Live again,
- * while those positions stay open on Kalshi. The confirm says so, with counts.
- *
- * The paper book has a starting balance the user sets and a Reset that puts
- * it back there, confirmed in-app.
+ * Switching Paper <-> Live: the one path, for the switch in the top bar and the
+ * one in Settings. `request` never changes anything itself; it opens the
+ * checklist (Live) or the confirm (Paper). Render `dialogs` once beside the
+ * control; they portal to the body.
  */
-export function AccountModePanel() {
+function useModeSwitch(): {
+  live: boolean; busy: boolean; request: (m: AccountMode) => void; dialogs: ReactNode;
+} {
   const { config, refresh, positions } = useApp();
   const toast = useToast();
-  const [paper, setPaper] = useState<PaperStatus | null>(null);
   const [goLiveOpen, setGoLiveOpen] = useState(false);
-  const [askReset, setAskReset] = useState(false);
   const [askPaper, setAskPaper] = useState<{ open: number; rules: number | null } | null>(null);
   const [busy, setBusy] = useState(false);
   const live = isLive(config);
-
-  const loadPaper = useCallback(async (): Promise<void> => {
-    try {
-      setPaper(await window.krypt.paper.status());
-    } catch {
-      setPaper(null);
-    }
-  }, []);
-
-  // Local reads only (no network): on mount, and after anything that moves
-  // the paper book's numbers.
-  useEffect(() => { void loadPaper(); }, [loadPaper, config?.accountMode, config?.paperBankrollUsd]);
-  useEffect(() => window.krypt.app.onDataReset(() => { void loadPaper(); }), [loadPaper]);
 
   // What pauses if the app goes back to Paper: real positions still open and
   // the armed standing rules guarding them. Local reads only.
@@ -72,14 +52,115 @@ export function AccountModePanel() {
     setBusy(true);
     try {
       await window.krypt.config.update(backToPaperAccountPatch());
-      await Promise.allSettled([refresh.state(), refresh.account(), refresh.backend(), refresh.positions()]);
       toast.success('Back on Paper. Nothing can send a real order now; real positions stay open on Kalshi.');
     } catch (e) {
       toast.error(userMessage(e));
     } finally {
+      // Also after an error: an unconfirmed switch IS saved, so the screen has
+      // to show the mode that was stored.
+      await Promise.allSettled([refresh.state(), refresh.account(), refresh.backend(), refresh.positions()]);
       setBusy(false);
     }
   };
+
+  const request = (m: AccountMode): void => {
+    if (!config || busy || (m === 'live') === live) return;
+    if (m === 'live') setGoLiveOpen(true);
+    else void askBackToPaper();
+  };
+
+  const dialogs = (
+    <>
+      <ConfirmDialog
+        open={askPaper !== null}
+        title="Switch back to Paper?"
+        confirmLabel="Switch to Paper"
+        onClose={() => setAskPaper(null)}
+        onConfirm={() => void backToPaper()}
+        body={
+          <div className="space-y-2" data-testid="back-to-paper-confirm">
+            <p>No real order can be sent from Paper — not an entry, and not an exit.</p>
+            <p className="text-krypt-warn">
+              That includes the exits guarding your REAL positions: standing stop-loss and
+              take-profit rules, 15-minute stops and the bot&apos;s order tracking pause until you
+              are Live again. The positions themselves stay open on Kalshi.
+            </p>
+            <p>
+              Open live positions the bot tracks: {askPaper?.open ?? '—'} · armed standing rules:{' '}
+              {askPaper?.rules ?? '—'}.
+            </p>
+          </div>
+        }
+      />
+      {goLiveOpen && <GoLiveAccountDialog onClose={() => setGoLiveOpen(false)} />}
+    </>
+  );
+  return { live, busy, request, dialogs };
+}
+
+/** Paper | Live in the top bar: which account the whole app is on, and the
+ *  way to change it, on every page. */
+export function ModeSwitch() {
+  const { live, request, dialogs } = useModeSwitch();
+  return (
+    <div data-tour="account-mode" data-testid="mode-switch" className="shrink-0">
+      <GlassSegmented<AccountMode>
+        value={live ? 'live' : 'paper'}
+        onChange={request}
+        lensTint={live ? GLASS_TINTS.live : undefined}
+        options={[
+          { value: 'paper', label: 'Paper', title: 'Practice: real prices, imaginary money' },
+          {
+            value: 'live',
+            label: 'Live',
+            icon: <span className={cls('h-1.5 w-1.5 rounded-full', live ? 'bg-krypt-loss' : 'bg-krypt-dim')} />,
+            title: 'Real money from your Kalshi account',
+          },
+        ]}
+      />
+      {dialogs}
+    </div>
+  );
+}
+
+/**
+ * Paper | Live — the app-wide account mode, with the paper account's own settings.
+ *
+ * Paper is Kalshi production's real prices with imaginary money and needs no
+ * Kalshi account; it is the default and the master: in Paper no engine,
+ * agent, rule or phone order can send a real order (the backend routes every
+ * account call to the paper exchange and signs nothing). Going Live is a
+ * deliberate checklist — a key verified on a click, every arm that starts
+ * spending named, an explicit tick. Going back to Paper places no order, but
+ * it is confirmed in-app: Paper signs nothing, so the stop-loss rules, 15m
+ * stops and order tracking that manage REAL positions pause until Live again,
+ * while those positions stay open on Kalshi. The confirm says so, with counts.
+ *
+ * The paper book has a starting balance the user sets and a Reset that puts
+ * it back there, confirmed in-app.
+ */
+export function AccountModePanel() {
+  const { config, refresh } = useApp();
+  const toast = useToast();
+  const [paper, setPaper] = useState<PaperStatus | null>(null);
+  const [askReset, setAskReset] = useState(false);
+  const [resetting, setBusy] = useState(false);
+  const mode = useModeSwitch();
+  const { live } = mode;
+  const busy = resetting || mode.busy;
+
+  const loadPaper = useCallback(async (): Promise<void> => {
+    try {
+      setPaper(await window.krypt.paper.status());
+    } catch {
+      setPaper(null);
+    }
+  }, []);
+
+  // Local reads only (no network): on mount, and after anything that moves
+  // the paper book's numbers.
+  useEffect(() => { void loadPaper(); }, [loadPaper, config?.accountMode, config?.paperBankrollUsd]);
+  useEffect(() => window.krypt.app.onDataReset(() => { void loadPaper(); }), [loadPaper]);
 
   const resetPaper = async (): Promise<void> => {
     setAskReset(false);
@@ -106,11 +187,11 @@ export function AccountModePanel() {
               type="button"
               data-testid="account-mode-paper"
               disabled={busy}
-              onClick={() => { if (live) void askBackToPaper(); }}
+              onClick={() => mode.request('paper')}
               className={cls(
                 'flex flex-1 items-center justify-center gap-1.5 rounded-md border px-3 py-2 text-sm transition-colors',
                 !live
-                  ? 'border-krypt-purple bg-krypt-purple/10 text-white'
+                  ? 'border-krypt-accent bg-krypt-accent/10 text-white'
                   : 'border-krypt-border bg-krypt-surface2 text-krypt-muted hover:border-krypt-borderHi',
               )}
             >
@@ -120,7 +201,7 @@ export function AccountModePanel() {
               type="button"
               data-testid="account-mode-live"
               disabled={busy}
-              onClick={() => { if (!live) setGoLiveOpen(true); }}
+              onClick={() => mode.request('live')}
               className={cls(
                 'flex flex-1 items-center justify-center gap-1.5 rounded-md border px-3 py-2 text-sm transition-colors',
                 live
@@ -199,29 +280,7 @@ export function AccountModePanel() {
         }
       />
 
-      <ConfirmDialog
-        open={askPaper !== null}
-        title="Switch back to Paper?"
-        confirmLabel="Switch to Paper"
-        onClose={() => setAskPaper(null)}
-        onConfirm={() => void backToPaper()}
-        body={
-          <div className="space-y-2" data-testid="back-to-paper-confirm">
-            <p>No real order can be sent from Paper — not an entry, and not an exit.</p>
-            <p className="text-krypt-warn">
-              That includes the exits guarding your REAL positions: standing stop-loss and
-              take-profit rules, 15-minute stops and the bot&apos;s order tracking pause until you
-              are Live again. The positions themselves stay open on Kalshi.
-            </p>
-            <p>
-              Open live positions the bot tracks: {askPaper?.open ?? '—'} · armed standing rules:{' '}
-              {askPaper?.rules ?? '—'}.
-            </p>
-          </div>
-        }
-      />
-
-      {goLiveOpen && <GoLiveAccountDialog onClose={() => setGoLiveOpen(false)} />}
+      {mode.dialogs}
     </Card>
   );
 }
@@ -282,6 +341,16 @@ export function GoLiveAccountDialog({ onClose }: { onClose: () => void }) {
       toast.warn('The app is LIVE: orders now use your real Kalshi balance.');
       onClose();
     } catch (e) {
+      if (errorCode(e) === UNCONFIRMED) {
+        // Stored, and the engine may well have it: "failed" would leave someone
+        // on real money who thinks they are on Paper.
+        toast.push('The app may be LIVE now: the engine has not confirmed it yet. To undo it, switch back to Paper.', 'error', 20_000);
+        await Promise.allSettled([
+          refresh.state(), refresh.credentials(), refresh.account(), refresh.backend(), refresh.positions(),
+        ]);
+        onClose();
+        return;
+      }
       toast.error(`Go live failed: ${userMessage(e)}`);
     } finally {
       setApplying(false);
@@ -296,7 +365,7 @@ export function GoLiveAccountDialog({ onClose }: { onClose: () => void }) {
             <ShieldCheck className="mt-0.5 h-5 w-5 shrink-0 text-krypt-loss" />
             <div className="flex-1">
               <h3 className="text-sm font-semibold text-white">Go live — trade real money</h3>
-              <p className="mt-0.5 text-[11px] text-krypt-muted">
+              <p className="mt-0.5 text-xs text-krypt-muted">
                 Switches the whole app from Paper to your real Kalshi account. Nothing changes until
                 the last button, and Paper is one click away afterwards.
               </p>
@@ -332,7 +401,7 @@ export function GoLiveAccountDialog({ onClose }: { onClose: () => void }) {
                   </div>
                 )}
                 {step.id === 'engines' && armed.length > 0 && (
-                  <ul className="mt-2 list-disc space-y-0.5 pl-5 text-[11px] text-krypt-loss">
+                  <ul className="mt-2 list-disc space-y-0.5 pl-5 text-xs text-krypt-loss">
                     {armed.map((a) => <li key={a}>{a}</li>)}
                   </ul>
                 )}
@@ -355,7 +424,7 @@ export function GoLiveAccountDialog({ onClose }: { onClose: () => void }) {
             ))}
             <div className="flex items-center justify-end gap-2 pt-1">
               {!list.ready && (
-                <span className="mr-auto text-[11px] text-krypt-loss">
+                <span className="mr-auto text-xs text-krypt-loss">
                   {list.steps.filter((s) => s.state === 'block').map((s) => s.title).join(', ')} still needs you.
                 </span>
               )}

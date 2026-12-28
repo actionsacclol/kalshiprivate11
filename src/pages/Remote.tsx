@@ -113,7 +113,7 @@ export function RemotePage() {
       <Card className="mb-4">
         <div className="flex gap-3">
           <ShieldAlert className="mt-0.5 h-5 w-5 shrink-0 text-krypt-warn" />
-          <div className="space-y-2 text-[11px] leading-relaxed text-krypt-muted">
+          <div className="space-y-2 text-xs leading-relaxed text-krypt-muted">
             <p className="text-sm font-medium text-white">
               What a remote can and cannot do
             </p>
@@ -279,7 +279,7 @@ export function RemotePage() {
               ) : t?.pairCode ? (
                 <div>
                   <div className="flex items-center gap-2">
-                    <code className="rounded border border-krypt-purple/40 bg-krypt-purple/10 px-3 py-1.5 font-mono text-lg tracking-widest text-white">
+                    <code className="rounded border border-krypt-accent/40 bg-krypt-accent/10 px-3 py-1.5 font-mono text-lg text-white">
                       {t.pairCode}
                     </code>
                     <button
@@ -362,7 +362,7 @@ export function RemotePage() {
         </Card>
       </Section>
 
-      <p className="mt-4 text-[11px] leading-relaxed text-krypt-dim">
+      <p className="mt-4 text-xs leading-relaxed text-krypt-dim">
         Commands: <span className="font-mono">status, balance, positions,
         orders, quote TICKER, rules, history</span> — and, when trading is on,{' '}
         <span className="font-mono">buy, sell, cancel, confirm</span>. Send{' '}
@@ -413,13 +413,13 @@ function StatusRow({
       <div className="flex items-center gap-2">
         <Icon className={cls('h-4 w-4', tone)} />
         <span className="text-sm text-white">{label}</span>
-        <span className={cls('text-[11px]', tone)}>
+        <span className={cls('text-xs', tone)}>
           {connected ? 'connected' : running ? 'connecting…' : 'not running'}
         </span>
-        {name && <span className="font-mono text-[11px] text-krypt-dim">{name}</span>}
+        {name && <span className="font-mono text-xs text-krypt-dim">{name}</span>}
       </div>
       {error && (
-        <div className="mt-1 flex gap-1.5 text-[11px] leading-relaxed text-krypt-warn">
+        <div className="mt-1 flex gap-1.5 text-xs leading-relaxed text-krypt-warn">
           <AlertTriangle className="mt-px h-3 w-3 shrink-0" />
           <span>{error}</span>
         </div>

@@ -98,11 +98,20 @@ def test_open_count_scoped_by_mode(fresh_db):
 
 def test_script_live_stats_excludes_paper(fresh_db):
     with db.get_db() as conn:
-        _insert_resolved(conn, "s1", "T-PAPER", "paper", dry_run=1, pnl=40.0)
-        _insert_resolved(conn, "s1", "T-LIVE", "paper", dry_run=0, pnl=-30.0)
-        stats = db.script_live_stats(conn, "paper")
+        _insert_resolved(conn, "s1", "T-PAPER", "production", dry_run=1, pnl=40.0)
+        _insert_resolved(conn, "s1", "T-LIVE", "production", dry_run=0, pnl=-30.0)
+        stats = db.script_live_stats(conn, "production")
         assert stats["s1"]["pnlUsd"] == -30.0
         assert stats["s1"]["n"] == 1
+
+
+def test_a_paper_account_shows_what_its_scripts_did(fresh_db):
+    """Every script row of a Paper account is simulated, so leaving those out
+    left the record empty however long the script had been trading."""
+    with db.get_db() as conn:
+        _insert_resolved(conn, "s1", "T-P", "paper", dry_run=1, pnl=4.0)
+        assert db.script_live_stats(conn, "paper")["s1"]["pnlUsd"] == 4.0
+        assert "s1" not in db.script_live_stats(conn, "production")
 
 
 # ───────── env-scoped attempt dedupe ─────────────────────────────────────
@@ -146,8 +155,14 @@ def _manage_env(monkeypatch, market):
     async def _record_exit(pos, m, cfg, *, reason):
         calls.append((pos["id"], m, reason))
 
+    async def _no_book(_t, **_kw):
+        return None
+
     monkeypatch.setattr(crypto15m_trader, "_ws_quote_market", lambda _t: market)
     monkeypatch.setattr(kalshi_api, "fetch_market", _fail_fetch)
+    # A real sale now asks the order book between the ticker and the page
+    # (crypto15m_trader.exit_quote); here it cannot be read either.
+    monkeypatch.setattr(kalshi_api, "fetch_top_of_book", _no_book)
     monkeypatch.setattr(crypto15m_trader, "_place_exit", _record_exit)
     return calls
 
@@ -171,7 +186,10 @@ def test_manage_sell_requires_market_dict(fresh_db, cfg, monkeypatch):
 def test_manage_sell_places_exit_with_market(fresh_db, cfg, monkeypatch):
     with db.get_db() as conn:
         _filled_live_pos(conn)
-    market = {"ticker": "KXBTC15M-T1"}
+    # The ticker says both sides, so it is the quote. (This was a dict with no
+    # price in it, handed on as it was: a quote with no price is now no quote,
+    # and the sale is handed a copy with nobody-sides written out.)
+    market = {"ticker": "KXBTC15M-T1", "yes_bid_dollars": 0.85, "yes_ask_dollars": 0.87}
     calls = _manage_env(monkeypatch, market=market)
     mod = se.script_sandbox.CompiledScript("s1", MANAGE_SELL, trusted=False)
     s = {"id": "s1", "enabled": 1}
@@ -179,7 +197,10 @@ def test_manage_sell_places_exit_with_market(fresh_db, cfg, monkeypatch):
                               "yesBid": 0.85, "yesAsk": 0.87, "minsLeft": 4.0}}
     run_async(se._manage_pass(s, mod, cfg, "paper", assets, {}))
     assert len(calls) == 1
-    assert calls[0][1] is market and calls[0][2] == "script_exit"
+    quote = calls[0][1]
+    assert (quote["ticker"], quote["yes_bid_dollars"], quote["yes_ask_dollars"],
+            quote["source"]) == ("KXBTC15M-T1", 0.85, 0.87, "feed")
+    assert calls[0][2] == "script_exit"
 
 
 # ───────── account-wide daily-risk gate ──────────────────────────────────
@@ -306,6 +327,53 @@ def test_signal_follow_success_books_row(fresh_db, cfg, monkeypatch):
     assert row["script_id"] == "s1"
 
 
+FOLLOWER = """\
+# krypt-script v1
+# name: Follower
+def decide_signal(signal):
+    return {"follow": True, "sizeUsd": 5}
+"""
+
+
+def _follow_env(monkeypatch, *, env, blocked=False):
+    placed = _run_tick_env(monkeypatch, blocked=blocked)
+    monkeypatch.setattr(se.kalshi_auth, "get_env", lambda: env)
+    monkeypatch.setattr(se.kalshi_auth, "is_paper", lambda: env == "paper")
+    row = {"id": "s1", "enabled": 1, "code": FOLLOWER, "trusted": 0,
+           "state_json": "{}", "name": "Follower"}
+    monkeypatch.setattr(db, "list_user_scripts", lambda conn: [row])
+    monkeypatch.setattr(se, "_fetch_new_signals", lambda: [(_sig(), "whale")])
+
+    async def _fetch(_t):
+        return {"yes_ask_dollars": "0.50", "yes_bid_dollars": "0.45"}
+
+    monkeypatch.setattr(kalshi_api, "fetch_market", _fetch)
+    return placed
+
+
+def test_a_paper_account_follows_signals_with_paper_orders(fresh_db, cfg, monkeypatch):
+    placed = _follow_env(monkeypatch, env="paper")
+    run_async(se.run_tick(cfg, authed=True))
+    assert [(p["ticker"], p["pin_env"]) for p in placed] == [("KXTEST-A", "paper")]
+    with db.get_db() as conn:
+        # ...and they count for this script's limits and its record.
+        assert se._count_open_for_script(conn, "s1", "paper", paper=True) == 1
+        assert db.script_live_stats(conn, "paper")["s1"]["open"] == 1
+
+
+def test_the_daily_stop_holds_for_paper_follows_too(fresh_db, cfg, monkeypatch):
+    placed = _follow_env(monkeypatch, env="paper", blocked=True)
+    run_async(se.run_tick(cfg, authed=True))
+    assert placed == []
+
+
+def test_paper_mode_in_a_live_account_never_follows_a_signal(fresh_db, cfg, monkeypatch):
+    """That switch promises no real order, and a follow there would be one."""
+    placed = _follow_env(monkeypatch, env="production")
+    run_async(se.run_tick({**cfg, "scripts_paper_mode": True}, authed=True))
+    assert placed == []
+
+
 # ───────── lifecycle priming (no re-delivery after restart) ──────────────
 
 COUNTER = """\
@@ -352,15 +420,13 @@ def _bt_run(monkeypatch, ask, cfg):
     now = datetime.now(timezone.utc)
     tick = {
         "asset": "BTC", "yes_ask": ask, "yes_bid": ask - 0.02, "up_won": 1,
-        "sig_close": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "observed_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        # Two minutes left: live never orders at the close itself.
+        "sig_close": (now + timedelta(minutes=2)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "observed_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "mins_left": 2.0,
     }
-    monkeypatch.setattr(script_backtest.replay, "load_windows",
-                        lambda env, days: {"KXBTC15M-T1": [tick]})
-    monkeypatch.setattr(
-        script_backtest.replay, "tick_to_asset",
-        lambda t, c, close: {"asset": t.get("asset"), "minsLeft": 2.0,
-                             "upAsk": t.get("yes_ask"), "downAsk": None})
+    by_window = {"KXBTC15M-T1": [tick]}
+    monkeypatch.setattr(script_backtest, "_history", lambda *a: [
+        (by_window, script_backtest.replay._snapshots(by_window), 0)])
     return script_backtest.run(cfg, BUYER, trusted=False, env="paper",
                                since_days=7)
 

@@ -6,12 +6,15 @@ is sampled about once per second and those ~60 prints are averaged into the
 settlement value. Coinbase is a BRTI constituent exchange (Binance is NOT),
 so its keyless public ticker stream is the closest free real-time proxy for
 the number Kalshi actually settles against — the REST spot chain
-(CryptoCompare → Coinbase → CoinGecko) mixes non-constituent venues and its
-cache makes model inputs up to ~14s stale.
+(Coinbase → CoinGecko) is polled, and its cache makes model inputs up to
+~14s stale.
 
 Two jobs:
-  1. Live spot prices for the Coinbase-listed assets (BTC/ETH/SOL/XRP/DOGE;
-     HYPE and BNB aren't listed and stay on the REST chain).
+  1. Live spot prices for all seven 15m coins. The price is Coinbase's LAST
+     TRADE while that trade still says where the market is (see
+     `_trade_is_current`), and the middle of the bid and ask once the market
+     has left it, which for a coin that trades rarely there (BNB) is most of
+     the time.
   2. A once-per-second sample ring per asset, so the settlement model can
      track the PARTIAL settlement average during a window's final minute —
      with 30 of 60 prints in, only the remaining 30 are uncertain, which makes
@@ -51,14 +54,18 @@ _DISABLED = os.environ.get("KRYPT_SPOT_WS", "1").strip().lower() in (
     "0", "off", "false", "no",
 )
 
-# Kalshi 15m assets listed on Coinbase. HYPE (Hyperliquid) and BNB are not —
-# they stay on the REST chain, which is exactly the per-asset fallback path.
+# Every Kalshi 15m coin is listed on Coinbase. HYPE and BNB were left out as
+# "not listed" long after both were (checked 2026-12-25: both products answer
+# on the public REST ticker and tick on this socket), so in Paper they ran on a
+# polled price up to 10 s old and never got a final-minute sample.
 PRODUCTS: dict[str, str] = {
     "BTC": "BTC-USD",
     "ETH": "ETH-USD",
     "SOL": "SOL-USD",
     "XRP": "XRP-USD",
     "DOGE": "DOGE-USD",
+    "HYPE": "HYPE-USD",
+    "BNB": "BNB-USD",
 }
 _ASSET_BY_PRODUCT = {v: k for k, v in PRODUCTS.items()}
 
@@ -66,10 +73,54 @@ _ASSET_BY_PRODUCT = {v: k for k, v in PRODUCTS.items()}
 _FRESH_SEC = 10.0
 _SILENT_TIMEOUT_SEC = 30.0  # no message for this long → force a reconnect
 _RECONNECT_MAX_SEC = 60.0
-# Sample ring: one print/second, sized to comfortably cover a settlement
-# window (60 prints) plus reconnect slop.
-_SAMPLES_MAX = 180
+# Sample ring: one print/second. A settlement window is 60 prints; the rest is
+# what kalshi_index measures the gap to Kalshi's index on (its window plus the
+# minute each value averages, with room for a read that arrives late).
+_SAMPLES_MAX = 600
 _SETTLE_WINDOW_SEC = 60
+
+
+def _positive(v) -> Optional[float]:
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if f == f and f > 0 else None
+
+
+def _trade_is_current(px: float, seen: Optional[float], tk: dict) -> bool:
+    """Does this ticker show a last trade that still says where the market is?
+
+    Coinbase sends a ticker on every change of the best bid or ask, not only on
+    a trade, and each one repeats the LAST TRADE's price. Stamping every message
+    as "now" therefore kept an old trade fresh for as long as the book moved.
+    Measured 2026-12-25, 4 minutes, public feed: BNB-USD sent 537 tickers and
+    traded 21 times; one trade's price was repeated for 90 s while the bid and
+    ask moved 10 bp away from it, and 338 of the 537 carried a price outside the
+    bid and ask of the same message. (BTC: 4,765 trades, so it never showed.)
+
+    Current means one of:
+      * the price differs from `seen`, the price of the message before it on
+        this connection: a trade just happened. The first message after a
+        subscribe has no `seen`: its trade can be any age (BNB's was 50 s old).
+      * the price is inside this message's own bid and ask: the market has not
+        moved off it.
+    Otherwise the trade is old and the market has left it: the old trade is
+    never stored, and the caller stores the middle of this message's bid and
+    ask instead (`_Client.handle_message`). Storing nothing was measured the
+    same day and was worse: over 150 s BNB had a price in 115 seconds where it
+    had 148, and DOGE none at all in a 25 s run, while the REST price that
+    took over was 0 to 6 bp from the middle, further than the trades dropped
+    (median about 1 bp outside the bid and ask).
+
+    A message without a readable bid and ask cannot show that the trade is
+    old, and is taken as before."""
+    if seen is not None and px != seen:
+        return True
+    bid, ask = _positive(tk.get("best_bid")), _positive(tk.get("best_ask"))
+    if bid is None or ask is None or bid > ask:
+        return True
+    return bid <= px <= ask
 
 
 class _Client:
@@ -83,6 +134,10 @@ class _Client:
         # asset -> (wall_ts, price). Wall clock throughout: settlement windows
         # (close_time) are wall-clock UTC and samples must align with them.
         self.prices: dict[str, tuple[float, float]] = {}
+        # asset -> the last-trade price of the newest ticker on THIS connection,
+        # stored or not (see _trade_is_current). Emptied on every connect: a
+        # price that changed while we were away is not a trade that just happened.
+        self._seen: dict[str, float] = {}
         # asset -> deque[(epoch_sec:int, price)] — one entry per wall second.
         self.samples: dict[str, deque] = {
             a: deque(maxlen=_SAMPLES_MAX) for a in PRODUCTS
@@ -158,9 +213,11 @@ class _Client:
         async with websockets.connect(_URL, **kwargs) as ws:
             self._ws = ws
             self.connected = True
+            self._seen.clear()
             self.last_msg_t = time.time()
             # Heartbeats keep the connection scored as live during quiet tapes;
-            # ticker delivers a message per trade batch for each product.
+            # ticker delivers a message for each product on every trade AND on
+            # every change of its best bid or ask (see _trade_is_current).
             await ws.send(json.dumps({
                 "type": "subscribe", "channel": "heartbeats",
             }))
@@ -192,6 +249,7 @@ class _Client:
             return  # heartbeats / subscribe acks / errors — nothing to store
         now = time.time()
         for ev in m.get("events") or []:
+            snapshot = (ev or {}).get("type") == "snapshot"
             for tk in (ev or {}).get("tickers") or []:
                 asset = _ASSET_BY_PRODUCT.get((tk or {}).get("product_id") or "")
                 if not asset:
@@ -200,8 +258,18 @@ class _Client:
                     px = float(tk.get("price"))
                 except (TypeError, ValueError):
                     continue
-                if px > 0:
+                if px <= 0:
+                    continue
+                seen = None if snapshot else self._seen.get(asset)
+                self._seen[asset] = px
+                if _trade_is_current(px, seen, tk):
                     self.prices[asset] = (now, px)
+                else:
+                    # An old trade the market has left: where the market is
+                    # now is the middle of the bid and ask it came with (both
+                    # readable, or _trade_is_current would have said True).
+                    bid, ask = _positive(tk.get("best_bid")), _positive(tk.get("best_ask"))
+                    self.prices[asset] = (now, (bid + ask) / 2.0)
 
     # ───────── once-per-second settlement sampler ─────────────────────
 
@@ -315,6 +383,11 @@ def fresh_spots() -> dict[str, float]:
 
 def window_partial(asset: str, close_epoch: float, now: Optional[float] = None) -> tuple[float, int]:
     return _client.window_partial(asset, close_epoch, now)
+
+
+def samples(asset: str) -> list[tuple[int, float]]:
+    """The (second, price) ring of one coin, oldest first, on Kalshi's clock."""
+    return list(_client.samples.get((asset or "").upper()) or ())
 
 
 def stats() -> dict:

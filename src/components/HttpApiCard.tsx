@@ -50,7 +50,7 @@ export function HttpApiCard({
           <div className="flex items-center gap-2 text-sm font-medium text-white">
             <Globe className="h-4 w-4 text-krypt-muted" /> HTTP API
           </div>
-          <p className="mt-1 text-[11px] leading-relaxed text-krypt-muted">
+          <p className="mt-1 text-xs leading-relaxed text-krypt-muted">
             For scripts, n8n, LangChain or your own bot. Same port and token as MCP, and every
             call runs through the same rails: trade mode, a forecast before every buy, caps,
             approvals and the daily loss stop. Callers show up in activity as{' '}
@@ -75,16 +75,16 @@ export function HttpApiCard({
           disabled={!serverOn}
         />
       </div>
-      <div className="mt-3 space-y-1 rounded-lg border border-krypt-border bg-krypt-surface2 p-3 font-mono text-[11px] text-krypt-muted">
+      <div className="mt-3 space-y-1 rounded-lg border border-krypt-border bg-krypt-surface2 p-3 font-mono text-xs text-krypt-muted">
         <div><span className="text-krypt-win">GET </span> {base}/tools</div>
         <div><span className="text-krypt-warn">POST</span> {base}/tools/<span className="text-white/80">{'{name}'}</span> <span className="font-sans text-krypt-dim">— JSON arguments in the body</span></div>
         <div><span className="text-krypt-win">GET </span> {base}/openapi.json <span className="font-sans text-krypt-dim">— import into LangChain / n8n</span></div>
       </div>
-      <p className="mt-2 text-[11px] leading-relaxed text-krypt-dim">
+      <p className="mt-2 text-xs leading-relaxed text-krypt-dim">
         A refusal comes back as JSON with the same reason an MCP client reads (422; 404 for a tool
-        that is unknown or switched off; 401 without the token). Every HTTP caller shares the one
-        agent token, so they share one agent book: any of them may sell or cancel what an agent
-        opened, and none of them can touch yours.
+        that is unknown or switched off; 401 without the token). Each agent has its own
+        token. A caller acts as the agent whose token it uses, and can only sell or cancel what
+        that agent opened.
       </p>
     </Card>
   );

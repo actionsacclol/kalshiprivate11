@@ -598,10 +598,16 @@ def _headers(provider: str, key: Optional[str]) -> dict:
 # shape-valid, because "vendor/model:variant" ids are open-ended and a user
 # with a niche model should not be blocked by our list going stale.
 SUGGESTED: dict[str, tuple] = {
+    # Every id here was on OpenRouter's public listing (/api/v1/models) on
+    # 2026-12-25. The default before that, google/gemini-2.5-flash, had been
+    # delisted: a new OpenRouter user's first Analyse failed on the model the
+    # app had picked for them. openai/gpt-5 carried an expiry date
+    # (2027-02-09), so it went too. A saved id is never rewritten: a retired
+    # one fails with "no model called ..." and the user picks another.
     "openrouter": (
-        "google/gemini-2.5-flash",
-        "anthropic/claude-sonnet-4.5",
-        "openai/gpt-5",
+        "google/gemini-3.8-flash",
+        "anthropic/claude-sonnet-5.6",
+        "openai/gpt-6.2-sol",
         "deepseek/deepseek-chat-v3.1",
         "meta-llama/llama-3.3-70b-instruct",
     ),
@@ -618,7 +624,7 @@ SUGGESTED: dict[str, tuple] = {
     "lmstudio": (),
 }
 DEFAULT_MODEL: dict[str, str] = {
-    "openrouter": "google/gemini-2.5-flash",
+    "openrouter": "google/gemini-3.8-flash",
     "gemini": "gemini-3.8-flash",
     "ollama": "llama3.1:8b",
     "lmstudio": "",
@@ -659,6 +665,9 @@ class ModelInfo:
     # The most the model supports, for display only. `context` is the window
     # a request actually gets; the guards read only that.
     max_context: Optional[int] = None
+    # The longest reply the model's provider allows, where the listing says
+    # (OpenRouter's top_provider.max_completion_tokens). None = not published.
+    max_output: Optional[int] = None
 
     def public(self) -> dict:
         return {"id": self.id, "tools": self.tools, "context": self.context,
@@ -706,10 +715,13 @@ def _fetch_models(provider: str, key: Optional[str]) -> list[ModelInfo]:
             if not isinstance(m, dict) or not m.get("id"):
                 continue
             params = m.get("supported_parameters")
+            top = m.get("top_provider")
             out.append(ModelInfo(
                 id=str(m["id"]),
                 tools=("tools" in params) if isinstance(params, list) else None,
-                context=_int_or_none(m.get("context_length"))))
+                context=_int_or_none(m.get("context_length")),
+                max_output=(_int_or_none(top.get("max_completion_tokens"))
+                            if isinstance(top, dict) else None)))
         return sorted(out, key=lambda x: x.id)
     if provider == "gemini":
         out, token = [], None
@@ -936,6 +948,40 @@ _MAX_TOKENS = 4000
 # Gemini 2.5+ spends "thinking" tokens out of maxOutputTokens; 4k of thought
 # can leave nothing for the JSON. The ceiling is a ceiling, not a charge.
 _GEMINI_MAX_TOKENS = 16384
+# The same is true of the reasoning models OpenRouter serves ("this limit
+# covers reasoning tokens and visible output together on most providers" --
+# openrouter.ai/docs/api/reference/parameters): at 4,000 a reply could end
+# before a word of the answer. LM Studio and Ollama keep _MAX_TOKENS: their
+# windows are small and the reply is reserved out of them.
+_CLOUD_MAX_TOKENS = 16000
+
+
+def _reply_ceiling(provider: str, model: str, prompt_tokens: int = 0) -> int:
+    """max_tokens for one Chat Completions reply. On OpenRouter it is the
+    cloud ceiling, lowered to the model's own published limit when the last
+    listing had one: 14 of its 432 tool models allowed less than 16,000 on
+    2026-12-25 (4,000 the lowest), and asking past a limit can be refused.
+
+    `prompt_tokens`: the request so far. "The maximum value is the context
+    length minus the prompt length" (OpenRouter's parameters page), so on a
+    model with a small window the ceiling gives way to the prompt, down to
+    the 4,000 it always was -- a conversation that fitted before still fits."""
+    if provider != "openrouter":
+        return _MAX_TOKENS
+    info = next((m for m in cached_models("openrouter") if m.id == model), None)
+    top = _CLOUD_MAX_TOKENS
+    if info and info.max_output and info.max_output > 0:
+        top = min(top, info.max_output)
+    if info and info.context and prompt_tokens:
+        top = max(min(top, info.context - prompt_tokens), min(top, _MAX_TOKENS))
+    return top
+
+
+def cut_off_message(provider: str, model: str) -> str:
+    """What the user reads when a reply hit its length limit with no answer in
+    it. Shared with ai_analyst and autopilot so it reads the same everywhere."""
+    return (f"{CAPS[provider].label}: {model} ran out of output tokens before it "
+            f"answered. Try again, or pick another model in Settings.")
 # Ollama: the window we ask for, and the reply budget inside it. A prompt that
 # does not fit is refused here, because Ollama would otherwise drop the FRONT
 # of the conversation -- the system prompt -- without saying so.
@@ -1059,7 +1105,7 @@ def _call_chat(provider: str, key: Optional[str], model: str, system: str, promp
         "model": model,
         "messages": [{"role": "system", "content": system},
                      {"role": "user", "content": prompt}],
-        "max_tokens": _MAX_TOKENS,
+        "max_tokens": _reply_ceiling(provider, model, est_tokens(system + prompt)),
     }
     if provider == "openrouter":
         body["usage"] = {"include": True}
@@ -1096,6 +1142,9 @@ def _call_chat(provider: str, key: Optional[str], model: str, system: str, promp
         "outputTokens": _int_or_none(usage.get("completion_tokens")),
         "costUsd": _openrouter_cost(usage) if provider == "openrouter" else 0.0,
         "webSearchUsed": web,
+        # The reply stopped at max_tokens. ai_analyst turns that into an error
+        # when no answer came out of it, instead of an empty panel.
+        "cutOff": choice.get("finish_reason") == "length",
     }
 
 
@@ -1118,6 +1167,7 @@ def _call_ollama(model: str, system: str, prompt: str, timeout: float) -> dict:
         "outputTokens": _int_or_none(data.get("eval_count")),
         "costUsd": 0.0,
         "webSearchUsed": False,
+        "cutOff": data.get("done_reason") == "length",
     }
 
 
@@ -1175,7 +1225,8 @@ def _call_gemini(key: Optional[str], model: str, system: str, prompt: str,
                               "url": str(web_["uri"])})
     i, o = _gemini_usage(data)
     return {"text": text, "citations": citations, "inputTokens": i, "outputTokens": o,
-            "costUsd": None, "webSearchUsed": web}
+            "costUsd": None, "webSearchUsed": web,
+            "cutOff": cand.get("finishReason") == "MAX_TOKENS"}
 
 
 # ---------------------------------------------------------------------------
@@ -1267,7 +1318,8 @@ class _ChatCompletionsToolChat(ToolChat):
 
     def _body(self) -> dict:
         body = {"model": self.model, "messages": self.messages, "tools": self.fn_tools,
-                "max_tokens": _MAX_TOKENS}
+                "max_tokens": _reply_ceiling(self.provider, self.model,
+                                             est_tokens([self.messages, self.fn_tools]))}
         if self.provider == "openrouter":
             body["usage"] = {"include": True}
         return body
@@ -1276,7 +1328,10 @@ class _ChatCompletionsToolChat(ToolChat):
         return est_tokens(self._body())
 
     def context_problem(self) -> Optional[str]:
-        need = self.request_size() + _MAX_TOKENS
+        # The least a reply is given (see _reply_ceiling): the same 4,000
+        # this check always reserved, or the model's own limit if lower.
+        need = self.request_size() + min(_MAX_TOKENS,
+                                         _reply_ceiling(self.provider, self.model))
         if self.provider == "lmstudio":
             why = _lmstudio_problem(self.model, need)
             return str(error("lmstudio", "context", self.model, why)) if why else None
@@ -1317,9 +1372,7 @@ class _ChatCompletionsToolChat(ToolChat):
                                self.model, det, 400))
         elif choice.get("finish_reason") == "length" and not calls and not text:
             # Cut off before it said or called anything: not a finished run.
-            failed = (f"{CAPS[self.provider].label}: {self.model} ran out of output "
-                      f"tokens before replying. Try again, or pick a model with a "
-                      f"larger output limit.")
+            failed = cut_off_message(self.provider, self.model)
         return Turn(
             text=text, calls=[] if failed else calls,
             input_tokens=i, output_tokens=o, estimated=est, raw=msg,
@@ -1381,8 +1434,13 @@ class _OllamaToolChat(ToolChat):
                                       name=str(fn["name"]), args=_args(fn.get("arguments"))))
         i, o, est = self._usage(_int_or_none(data.get("prompt_eval_count")),
                                 _int_or_none(data.get("eval_count")), msg)
-        return Turn(text=str(msg.get("content") or "").strip(), calls=calls,
-                    input_tokens=i, output_tokens=o, estimated=est, cost=0.0, raw=msg)
+        text = str(msg.get("content") or "").strip()
+        # num_predict used up before a word or a call (a reasoning model can
+        # spend it all thinking): the same blank "ok" run as on OpenRouter.
+        failed = (cut_off_message("ollama", self.model)
+                  if data.get("done_reason") == "length" and not calls and not text else None)
+        return Turn(text=text, calls=calls, input_tokens=i, output_tokens=o,
+                    estimated=est, cost=0.0, raw=msg, failed=failed)
 
     def add_results(self, turn: Turn, results: list[tuple]) -> None:
         msg = dict(turn.raw or {})
@@ -1542,9 +1600,13 @@ class _GeminiToolChat(ToolChat):
         i, o, est = self._usage(i, o, content)
         blocked = bool((data.get("promptFeedback") or {}).get("blockReason")) or (
             cand.get("finishReason") in _GEMINI_REFUSALS and not calls)
-        return Turn(text=_gemini_text(cand), calls=calls, input_tokens=i,
+        text = _gemini_text(cand)
+        failed = (cut_off_message("gemini", self.model)
+                  if cand.get("finishReason") == "MAX_TOKENS" and not calls and not text
+                  else None)
+        return Turn(text=text, calls=calls, input_tokens=i,
                     output_tokens=o, estimated=est, cost=None, refusal=blocked,
-                    raw=content)
+                    raw=content, failed=failed)
 
     def add_results(self, turn: Turn, results: list[tuple]) -> None:
         # The model's content goes back exactly as received: Gemini 2.5+/3

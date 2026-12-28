@@ -3,14 +3,14 @@
 
 export type PageId =
   | 'dashboard' | 'strategies' | 'positions' | 'signals' | 'history'
-  | 'profiles' | 'settings' | 'api' | 'logs' | 'guide' | 'about'
-  | 'visualizer' | 'crypto15m' | 'perps' | 'backtest' | 'scripts'
+  | 'settings' | 'api' | 'guide'
+  | 'visualizer' | 'crypto15m' | 'perps' | 'backtest' | 'scripts' | 'brain'
   | 'terminal' | 'terminalPortfolio' | 'privacy' | 'remote' | 'aiAgents';
 
 export const PAGE_IDS: readonly PageId[] = [
-  'dashboard', 'strategies', 'positions', 'signals', 'history', 'profiles', 'settings', 'api', 'logs',
-  'guide', 'about', 'visualizer', 'crypto15m', 'perps', 'backtest', 'scripts', 'terminal',
-  'terminalPortfolio', 'privacy', 'remote', 'aiAgents',
+  'dashboard', 'strategies', 'positions', 'signals', 'history', 'settings', 'api',
+  'guide', 'visualizer', 'crypto15m', 'perps', 'backtest', 'scripts', 'terminal',
+  'terminalPortfolio', 'privacy', 'remote', 'aiAgents', 'brain',
 ];
 
 export const LAST_PAGE_KEY = 'krypt.lastPage';
@@ -19,6 +19,15 @@ export const LAST_PAGE_KEY = 'krypt.lastPage';
  *  proven edge, while an agent that has to commit a forecast before every buy,
  *  scored against the market, is what actually helps. */
 export const FRONT_DOOR: PageId = 'aiAgents';
+
+/** Pages that became part of another one. */
+const MERGED: Readonly<Record<string, PageId>> = { profiles: 'strategies', logs: 'privacy', about: 'guide' };
+
+/** The page a stored or backend-sent name means today, or null. */
+export function toPageId(v: unknown): PageId | null {
+  if (isPageId(v)) return v;
+  return typeof v === 'string' && Object.hasOwn(MERGED, v) ? MERGED[v] : null;
+}
 
 export function isPageId(v: unknown): v is PageId {
   return typeof v === 'string' && (PAGE_IDS as readonly string[]).includes(v);
@@ -31,7 +40,8 @@ export function isPageId(v: unknown): v is PageId {
 export function loadLastPage(): PageId {
   try {
     const v = window.localStorage.getItem(LAST_PAGE_KEY);
-    if (isPageId(v)) return v;
+    const page = toPageId(v);
+    if (page) return page;
     if (v !== null) window.localStorage.removeItem(LAST_PAGE_KEY);
   } catch { /* storage blocked */ }
   return FRONT_DOOR;

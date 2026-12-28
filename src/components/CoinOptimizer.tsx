@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Gem, Play, X, AlertTriangle, CalendarClock, Check } from 'lucide-react';
 import { cls } from '../utils/format';
+import { LOST_BUT_CLOSE } from './BacktestVerdict';
 import { optimizerEvent, publishActivity } from '../state/activity';
 import type { CoinOptimizeResult, CoinOptimizeAgg, Crypto15mRunner, Crypto15mScheduleSlot } from '@shared/types';
 import { userMessage } from '../utils/errors';
@@ -9,10 +10,77 @@ const COINS = ['BTC', 'ETH', 'SOL', 'XRP', 'DOGE', 'HYPE', 'BNB'];
 const BUCKETS = [1, 2, 3, 4, 6, 8, 12, 24];
 const WINDOWS = [7, 14, 30, 60];
 
-function edge(a: CoinOptimizeAgg | null): string {
-  if (!a || !a.n) return '';
-  const wr = a.winRate != null ? `${Math.round(a.winRate * 100)}%` : '—';
-  return `${a.netCents >= 0 ? '+' : ''}${a.netCents.toFixed(1)}¢ · t${a.t ?? '—'} · n${a.n} · ${wr}`;
+const cents = (v: number) => `${v > 0 ? '+' : ''}${v.toFixed(1)}¢`;
+
+function result(a: CoinOptimizeAgg | null | undefined): string {
+  if (!a || !a.n || a.netCents == null) return 'no trades';
+  const wins = a.winRate != null ? `, ${Math.round(a.winRate * 100)}% won` : '';
+  return `${cents(a.netCents)} per contract, ${a.n} trades${wins}`;
+}
+
+/** What the held-out result is worth. Never judged on the picking data. The
+ *  engine decides (the same verdict a backtest gets); this picks the words. */
+export function verdict(a: CoinOptimizeAgg, dataKind?: CoinOptimizeResult['dataKind']): [string, string] {
+  if (!a.n) return ['Not checked on newer data', 'text-krypt-warn'];
+  const id = a.verdict?.id;
+  if (id === 'profitable') return ['Also made money on newer data', 'text-krypt-win'];
+  if (id === 'losing') return ['Lost money on newer data', 'text-krypt-loss'];
+  if (id === 'within-data-error') {
+    return [a.verdict?.title === LOST_BUT_CLOSE ? 'Lost money in this test, but too close to call' : 'Too close to call on this data', 'text-krypt-warn'];
+  }
+  if (id === 'depends-on-fills') return ['Depends on your fills', 'text-krypt-warn'];
+  if (id === 'could-be-luck') return ['Could be luck', 'text-krypt-warn'];
+  if (id) return ['Not enough data to judge', 'text-krypt-warn'];
+  // An engine that sent no verdict: the range alone, and never a profit on late prices.
+  if (a.evLowCents == null || a.evHighCents == null) return ['Not enough data to judge', 'text-krypt-warn'];
+  if (a.evLowCents > 0) {
+    return dataKind === 'late-snapshots' || dataKind === 'mixed'
+      ? ['Too close to call on this data', 'text-krypt-warn']
+      : ['Also made money on newer data', 'text-krypt-win'];
+  }
+  if (a.evHighCents < 0) return ['Lost money on newer data', 'text-krypt-loss'];
+  return ['Could be luck', 'text-krypt-warn'];
+}
+
+/** The exits the strategies were scored with, in words. */
+export function exitText(x: Record<string, unknown> | undefined): string {
+  if (!x) return '';
+  const n = (k: string) => Number(x[k]) || 0;
+  const stop = n('crypto15m_exit_threshold'), pct = n('crypto15m_stop_loss_pct'), take = n('crypto15m_take_profit_cents');
+  const parts = [
+    stop > 0 && `sells if the price drops below ${Math.round(stop * 100)}¢`,
+    pct > 0 && `sells if down ${Math.round(pct * 100)}%`,
+    take > 0 && `takes profit at ${take}¢`,
+  ].filter(Boolean);
+  return parts.length ? parts.join(', ') : 'no stop, holds to the end';
+}
+
+export const entryText = (c: Record<string, unknown> | null | undefined) =>
+  (c?.crypto15m_entry_style === 'taker' ? 'buys at the ask' : 'waits for its price');
+
+// Sizing belongs to the runner (its gear panel), not to an hour slot.
+const SIZE_KEYS = new Set([
+  'crypto15m_order_size', 'crypto15m_sizing_mode', 'crypto15m_balance_pct',
+  'crypto15m_max_loss_pct', 'crypto15m_max_concurrent',
+]);
+const camel = (k: string) => k.replace(/_([a-z0-9])/g, (_m, c: string) => c.toUpperCase());
+
+/** The runner a result is saved as: always paper, always off, and trading what
+ *  was scored. Exits go on the runner, where its gear panel shows and edits
+ *  them; inside a slot they would silently win over that panel. */
+export function optimizedRunner(res: CoinOptimizeResult, id: string): Crypto15mRunner | null {
+  const schedule: Crypto15mScheduleSlot[] = res.schedule
+    .filter((s) => s.winner && s.config)
+    .map((s) => ({
+      startHour: s.start, endHour: s.end, name: s.winner!,
+      config: Object.fromEntries(Object.entries(s.config!).filter(([k]) => !SIZE_KEYS.has(k))),
+    }));
+  if (!schedule.length) return null;
+  return {
+    id, name: `${res.coin} optimized (${res.granularityH}h)`,
+    coins: [res.coin], mode: 'paper', enabled: false, schedule,
+    config: Object.fromEntries(Object.entries(res.execution ?? {}).map(([k, v]) => [camel(k), v])),
+  };
 }
 
 function newId(): string {
@@ -31,32 +99,15 @@ export function CoinOptimizer({ onClose, onSaveRunner }: {
   const [err, setErr] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
 
-  // Per-hour slots carry only the STRATEGY (entry rules/direction); sizing +
-  // stop/TP are runner-level (set via the runner's gear panel), so strip the
-  // execution keys the optimizer normalized (e.g. order_size=1).
-  const EXEC_KEYS = new Set([
-    'crypto15m_order_size', 'crypto15m_sizing_mode', 'crypto15m_balance_pct',
-    'crypto15m_max_loss_pct', 'crypto15m_stop_loss_pct', 'crypto15m_take_profit_cents',
-    'crypto15m_max_concurrent', 'crypto15m_entry_style',
-  ]);
-  const stripExec = (c: Record<string, unknown>) =>
-    Object.fromEntries(Object.entries(c).filter(([k]) => !EXEC_KEYS.has(k)));
-
   const saveRunner = () => {
-    if (!res || !onSaveRunner) return;
-    const schedule: Crypto15mScheduleSlot[] = res.schedule
-      .filter((s) => s.winner && s.config)
-      .map((s) => ({ startHour: s.start, endHour: s.end, name: s.winner!, config: stripExec(s.config as Record<string, unknown>) }));
-    if (!schedule.length) return;
-    onSaveRunner({
-      id: newId(), name: `${res.coin} optimized (${res.granularityH}h)`,
-      coins: [res.coin], mode: 'paper', enabled: false, config: {}, schedule,
-    });
+    const runner = res && optimizedRunner(res, newId());
+    if (!runner || !onSaveRunner) return;
+    onSaveRunner(runner);
     setSaved(true);
   };
 
   const runOpt = async () => {
-    setRunning(true); setErr(null);
+    setRunning(true); setErr(null); setSaved(false);
     try {
       const r = await window.krypt?.turbine?.optimize({ coin, granularityH: gran, sinceDays: days });
       if (r) setRes(r);
@@ -72,37 +123,41 @@ export function CoinOptimizer({ onClose, onSaveRunner }: {
   const Chip = ({ on, onClick, children }: { on: boolean; onClick: () => void; children: React.ReactNode }) => (
     <button onClick={onClick} className={cls(
       'rounded-md px-2.5 py-1 text-xs font-medium transition-colors',
-      on ? 'bg-krypt-purple/25 text-white ring-1 ring-krypt-purple/50' : 'bg-krypt-surface2 text-krypt-muted hover:text-white',
+      on ? 'bg-krypt-accent/25 text-white ring-1 ring-krypt-accent/50' : 'bg-krypt-surface2 text-krypt-muted hover:text-white',
     )}>{children}</button>
   );
 
+  const pick = res && (res.coinWinner ?? res.closest);
+  const picked = !!res?.schedule.some((s) => s.winner);
+  const [title, tone] = res ? verdict(res.assembled, res.dataKind) : ['', ''];
+
   return (
-    <div className="fixed inset-0 z-[60] flex items-start justify-center overflow-y-auto bg-black/70 p-6 backdrop-blur-sm" onClick={onClose}>
-      <div className="my-4 w-full max-w-3xl rounded-2xl border border-krypt-border bg-krypt-void shadow-2xl" onClick={(e) => e.stopPropagation()}>
+    <div className="fixed inset-0 z-[60] flex items-start justify-center overflow-y-auto bg-black/70 p-6" onClick={onClose}>
+      <div className="my-4 w-full max-w-3xl rounded-lg border border-krypt-border bg-krypt-void shadow-2xl" onClick={(e) => e.stopPropagation()}>
         <div className="flex items-center gap-3 border-b border-krypt-border px-5 py-4">
-          <span className="grid h-9 w-9 place-items-center rounded-lg bg-krypt-purple/15 text-krypt-purple"><Gem className="h-5 w-5" /></span>
+          <span className="grid h-9 w-9 place-items-center rounded-lg bg-krypt-accent/15 text-krypt-accent"><Gem className="h-5 w-5" /></span>
           <div className="flex-1">
-            <div className="font-pixel text-[11px] uppercase tracking-[0.16em] text-white">Coin Optimizer</div>
-            <div className="text-xs text-krypt-muted">Sweeps every strategy per hour-bucket for one coin, then assembles the best 24h schedule — winners elected on train, scored on a held-out recent split.</div>
+            <div className="font-semibold text-xs first-letter:uppercase text-white">Coin Optimizer</div>
+            <div className="text-xs text-krypt-muted">Tries every strategy on one coin, hour by hour. A strategy is picked only if it clearly beats luck on your older data, then it is checked on newer data.</div>
           </div>
           <button onClick={onClose} className="rounded-lg p-1.5 text-krypt-muted hover:bg-white/5 hover:text-white"><X className="h-5 w-5" /></button>
         </div>
 
         <div className="space-y-3 px-5 py-4">
           <div className="flex flex-wrap items-center gap-2">
-            <span className="w-16 text-[11px] uppercase tracking-wide text-krypt-dim">Coin</span>
+            <span className="w-16 text-xs first-letter:uppercase text-krypt-dim">Coin</span>
             {COINS.map((c) => <Chip key={c} on={coin === c} onClick={() => setCoin(c)}>{c}</Chip>)}
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <span className="w-16 text-[11px] uppercase tracking-wide text-krypt-dim">Buckets</span>
+            <span className="w-16 text-xs first-letter:uppercase text-krypt-dim">Buckets</span>
             {BUCKETS.map((b) => <Chip key={b} on={gran === b} onClick={() => setGran(b)}>{b}h</Chip>)}
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <span className="w-16 text-[11px] uppercase tracking-wide text-krypt-dim">Window</span>
+            <span className="w-16 text-xs first-letter:uppercase text-krypt-dim">Window</span>
             {WINDOWS.map((w) => <Chip key={w} on={days === w} onClick={() => setDays(w)}>{w}d</Chip>)}
             <button onClick={runOpt} disabled={running} className={cls(
               'ml-auto flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors',
-              running ? 'bg-krypt-surface2 text-krypt-muted' : 'bg-krypt-purple text-white hover:bg-krypt-purple/90',
+              running ? 'bg-krypt-surface2 text-krypt-muted' : 'bg-krypt-accent text-white hover:bg-krypt-accent/90',
             )}>
               <Play className="h-3.5 w-3.5" /> {running ? 'Sweeping… (~15s)' : `Run optimizer (${coin})`}
             </button>
@@ -113,57 +168,69 @@ export function CoinOptimizer({ onClose, onSaveRunner }: {
           {res && (
             <div className="space-y-3 border-t border-krypt-border pt-3">
               <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-krypt-muted">
-                <span>Swept <b className="text-white">{res.strategiesSwept}</b> strategies</span>
-                <span>{res.granularityH}h buckets</span>
-                <span>{res.holdoutDays > 0 ? `holdout ${res.holdoutDays}d` : 'no holdout'}</span>
-                {res.coinWinner && (
-                  <span>coin winner: <b className="text-white">{res.coinWinner.name}</b>{' '}
-                    <span className={res.coinWinner.netCents >= 0 ? 'text-krypt-win' : 'text-krypt-loss'}>{edge(res.coinWinner)}</span>
-                  </span>
-                )}
+                <span>Tried <b className="text-white">{res.strategiesSwept}</b> strategies</span>
+                {!!res.skippedBelowStop && <span>{res.skippedBelowStop} skipped (they buy below the stop price)</span>}
+                <span>
+                  {res.holdoutWindows
+                    ? `picked on ${res.trainWindows} quarter-hours, checked on the newest ${res.holdoutWindows}`
+                    : 'no newer data kept back to check on'}
+                </span>
+                {res.execution && <span>Exits: {exitText(res.execution)}</span>}
               </div>
 
+              {pick && (
+                <div className="rounded-lg border border-krypt-border bg-krypt-surface/40 px-3 py-2 text-xs text-krypt-muted">
+                  <div>{res.coinWinner ? 'Best all day' : 'Closest, but not picked'}: <b className="text-white">{pick.name}</b></div>
+                  <div>On the data it was picked from: {result(pick)}</div>
+                  <div>On newer data: {pick.holdout ? result(pick.holdout) : 'not checked'}</div>
+                </div>
+              )}
+
               <div>
-                <div className="mb-1.5 text-[11px] uppercase tracking-wide text-krypt-dim">Assembled 24h schedule — winning strategy per bucket</div>
+                <div className="mb-1.5 text-xs text-krypt-dim">Schedule (UTC)</div>
                 <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3">
-                  {res.schedule.map((s) => {
-                    const shown = s.holdout && s.holdout.n ? s.holdout : s.train;
-                    return (
-                      <div key={s.bucket} className={cls(
-                        'rounded-lg border px-2.5 py-1.5',
-                        s.winner ? 'border-krypt-border bg-krypt-surface/50' : 'border-dashed border-krypt-border/60',
-                      )}>
-                        <div className="font-mono text-[11px] text-krypt-dim">{s.bucket}–{String(s.end).padStart(2, '0')}:00</div>
-                        <div className="truncate text-xs text-white" title={s.winner || ''}>{s.winner || '— none'}</div>
-                        {shown && shown.n > 0 && (
-                          <div className={cls('font-mono text-[10px]', shown.netCents >= 0 ? 'text-krypt-win' : 'text-krypt-loss')}>
-                            {edge(shown)}{s.holdout && s.holdout.n ? ' · OOS' : ''}
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
+                  {res.schedule.map((s) => (
+                    <div key={s.bucket} className={cls(
+                      'rounded-lg border px-2.5 py-1.5 text-xs',
+                      s.winner ? 'border-krypt-border bg-krypt-surface/50' : 'border-dashed border-krypt-border',
+                    )}>
+                      <div className="font-mono text-krypt-dim">{s.bucket}–{String(s.end).padStart(2, '0')}:00</div>
+                      <div className="truncate text-white" title={s.winner || ''}>{s.winner || 'Nobody picked'}</div>
+                      {s.winner && (
+                        <div className="text-krypt-muted">
+                          <div>{entryText(s.config as Record<string, unknown>)}</div>
+                          <div>Picked on: {result(s.train)}</div>
+                          <div>Newer data: {s.holdout ? result(s.holdout) : 'not checked'}</div>
+                        </div>
+                      )}
+                    </div>
+                  ))}
                 </div>
               </div>
 
-              <div className="flex flex-wrap items-center gap-3 rounded-lg border border-krypt-border bg-krypt-surface/40 px-3 py-2 text-xs">
-                <span className="uppercase tracking-wide text-krypt-dim">Assembled edge</span>
-                <span className={cls('font-mono', res.assembled.netCents >= 0 ? 'text-krypt-win' : 'text-krypt-loss')}>{edge(res.assembled)}</span>
-                <span className="text-krypt-dim">{res.holdoutDays > 0 ? '(out-of-sample)' : '(in-sample)'}</span>
-                {onSaveRunner && res.schedule.some((s) => s.winner) && (
-                  saved ? (
-                    <span className="ml-auto flex items-center gap-1 text-krypt-win"><Check className="h-3.5 w-3.5" /> Saved as scheduled runner</span>
+              {picked && (
+                <div className="flex flex-wrap items-center gap-3 rounded-lg border border-krypt-border bg-krypt-surface/40 px-3 py-2 text-xs">
+                  <div>
+                    <div className={cls('text-sm font-semibold', tone)}>{title}</div>
+                    <div className="text-krypt-muted">
+                      Whole schedule on newer data: {result(res.assembled)}
+                      {res.assembled.evLowCents != null && res.assembled.evHighCents != null
+                        && `. Likely between ${cents(res.assembled.evLowCents)} and ${cents(res.assembled.evHighCents)}`}
+                    </div>
+                  </div>
+                  {onSaveRunner && (saved ? (
+                    <span className="ml-auto flex items-center gap-1 text-krypt-win"><Check className="h-3.5 w-3.5" /> Saved as a paper runner</span>
                   ) : (
-                    <button onClick={saveRunner} className="ml-auto flex items-center gap-1.5 rounded-lg bg-krypt-purple px-3 py-1.5 text-xs font-medium text-white hover:bg-krypt-purple/90">
-                      <CalendarClock className="h-3.5 w-3.5" /> Save as scheduled runner
+                    <button onClick={saveRunner} className="ml-auto flex items-center gap-1.5 rounded-lg bg-krypt-accent px-3 py-1.5 text-xs font-medium text-white hover:bg-krypt-accent/90">
+                      <CalendarClock className="h-3.5 w-3.5" /> Save as a paper runner
                     </button>
-                  )
-                )}
-              </div>
+                  ))}
+                </div>
+              )}
 
-              <div className="flex items-start gap-2 text-[11px] text-krypt-warn">
+              <div className="flex items-start gap-2 text-xs text-krypt-warn">
                 <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                {res.caveat} Buckets that elected nobody didn't clear the min-trade floor — feed more data (run <span className="font-mono">npm run py:backfill --loop</span>) and re-run.
+                {res.caveat}
               </div>
             </div>
           )}

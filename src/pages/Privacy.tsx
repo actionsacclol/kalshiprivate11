@@ -7,6 +7,7 @@ import { usePoll } from '../state/TerminalProvider';
 import { useToast } from '../state/ToastProvider';
 import { cls } from '../utils/format';
 import { userMessage } from '../utils/errors';
+import { LogsSection } from './Logs';
 
 /**
  * Privacy: the claim, made checkable.
@@ -51,7 +52,7 @@ export function PrivacyPage() {
 
   return (
     <Page
-      title="Privacy"
+      title="Privacy & logs"
       subtitle="Every host this app can contact, what it is for, and how often it actually has."
       actions={
         <button onClick={reload} className="krypt-btn-default" disabled={!running}>
@@ -66,7 +67,7 @@ export function PrivacyPage() {
             <div className="mb-1 text-sm font-medium text-white">
               No server in the middle
             </div>
-            <p className="text-[11px] leading-relaxed text-krypt-muted">
+            <p className="text-xs leading-relaxed text-krypt-muted">
               There is no Krypt backend. Your API keys are stored on this machine
               and used to sign requests your machine makes directly to Kalshi.
               Fonts are served from disk, not from a CDN. Nothing about your
@@ -86,12 +87,12 @@ export function PrivacyPage() {
             Stop all outbound calls
           </button>
         </div>
-        <p className="mt-3 text-[10px] leading-relaxed text-krypt-dim">
+        <p className="mt-3 text-xs leading-relaxed text-krypt-dim">
           That switch stops the backend process. It is the honest version of
           &ldquo;turn it all off&rdquo;: the backend is what makes every request,
           so stopping it stops all of them — and it also stops the bot and the
           Terminal&apos;s live data, which will say so rather than showing stale
-          numbers. Start it again from Logs.
+          numbers. Start it again under Logs, further down this page.
         </p>
       </Card>
 
@@ -100,7 +101,7 @@ export function PrivacyPage() {
           <div className="py-8 text-center">
             <WifiOff className="mx-auto mb-3 h-8 w-8 text-krypt-dim" />
             <div className="text-sm text-white">Backend stopped</div>
-            <p className="mx-auto mt-1 max-w-md text-[11px] leading-relaxed text-krypt-muted">
+            <p className="mx-auto mt-1 max-w-md text-xs leading-relaxed text-krypt-muted">
               Nothing in this app is contacting anything. Live call counts are
               unavailable while it is stopped — the catalogue below still applies
               the moment you start it again.
@@ -167,11 +168,11 @@ export function PrivacyPage() {
               <div
                 key={h.host}
                 className={cls(
-                  'rounded-xl border px-4 py-3',
+                  'rounded-lg border px-4 py-3',
                   // Unknown is not idle: only a measured zero dims the row.
                   h.calls === null || h.calls > 0
                     ? 'border-krypt-border bg-krypt-surface'
-                    : 'border-krypt-border/60 bg-krypt-surface/40',
+                    : 'border-krypt-border bg-krypt-surface/40',
                 )}
               >
                 <div className="flex flex-wrap items-center gap-2">
@@ -179,15 +180,15 @@ export function PrivacyPage() {
                   <span className="font-mono text-sm text-white">{h.host}</span>
                   <span
                     className={cls(
-                      'rounded px-1.5 py-0.5 text-[9px] uppercase tracking-wider',
+                      'rounded px-1.5 py-0.5 text-xs capitalize',
                       h.required
-                        ? 'bg-krypt-indigo/15 text-krypt-indigo'
+                        ? 'bg-krypt-accent/15 text-krypt-accent'
                         : 'bg-white/5 text-krypt-dim',
                     )}
                   >
                     {h.required ? 'required' : 'optional'}
                   </span>
-                  <div className="ml-auto flex items-center gap-3 font-mono text-[11px]">
+                  <div className="ml-auto flex items-center gap-3 font-mono text-xs">
                     <span className={h.calls ? 'text-white' : 'text-krypt-dim'}>
                       {h.calls === null
                         ? <Unknown why={NOT_COUNTED} />
@@ -208,11 +209,11 @@ export function PrivacyPage() {
                   </div>
                 </div>
 
-                <p className="mt-1.5 text-[11px] leading-relaxed text-krypt-muted">
+                <p className="mt-1.5 text-xs leading-relaxed text-krypt-muted">
                   {h.purpose}
                 </p>
 
-                <div className="mt-1.5 flex flex-wrap gap-x-4 gap-y-1 text-[10px] text-krypt-dim">
+                <div className="mt-1.5 flex flex-wrap gap-x-4 gap-y-1 text-xs text-krypt-dim">
                   <span><span className="text-krypt-muted">When:</span> {h.when}</span>
                   <span><span className="text-krypt-muted">Sends:</span> {h.sends}</span>
                   {h.optional_off && (
@@ -221,7 +222,7 @@ export function PrivacyPage() {
                 </div>
 
                 {h.lastError && (
-                  <div className="mt-1.5 flex gap-1.5 text-[10px] text-krypt-warn">
+                  <div className="mt-1.5 flex gap-1.5 text-xs text-krypt-warn">
                     <AlertTriangle className="mt-px h-3 w-3 shrink-0" />
                     <span>last error: {h.lastError}</span>
                   </div>
@@ -234,16 +235,16 @@ export function PrivacyPage() {
             <div className="flex gap-2.5">
               <Check className="mt-0.5 h-4 w-4 shrink-0 text-krypt-win" />
               <div>
-                <div className="text-[11px] font-medium text-white">
+                <div className="text-xs font-medium text-white">
                   What is and is not here
                 </div>
-                <p className="mt-1 text-[11px] leading-relaxed text-krypt-muted">
+                <p className="mt-1 text-xs leading-relaxed text-krypt-muted">
                   No crash reporting, no analytics SDK, no remote fonts, no
                   auto-update ping, no per-install identifier, and nothing that
                   reports your balance, positions or P&amp;L back to us.
                   Notifications are OS notifications and stay on this machine.
                 </p>
-                <p className="mt-2 text-[11px] leading-relaxed text-krypt-muted">
+                <p className="mt-2 text-xs leading-relaxed text-krypt-muted">
                   <span className="text-white">Discord Rich Presence</span> is
                   the exception worth naming. If the Discord desktop app is
                   running on this machine, Krypt Trader sets your status to
@@ -257,7 +258,7 @@ export function PrivacyPage() {
                   open; that is the whole of it. Quit Discord, or set its
                   activity privacy to off, and it stops.
                 </p>
-                <p className="mt-2 text-[11px] leading-relaxed text-krypt-muted">
+                <p className="mt-2 text-xs leading-relaxed text-krypt-muted">
                   <span className="text-white">AI agents (MCP)</span> are the other
                   path worth naming, and they are off until you switch them on under
                   AI Agents. The app itself still contacts no AI service for them:
@@ -271,13 +272,29 @@ export function PrivacyPage() {
                   key, only while you have it switched on. Everything an agent did
                   is listed on the AI Agents page.
                 </p>
+                {/* The host rows said "your position" for Anthropic only. The
+                    prompt is built once, before a provider is chosen
+                    (ai_analyst.render_market), so every provider gets it. */}
+                <p className="mt-2 text-xs leading-relaxed text-krypt-muted">
+                  <span className="text-white">AI analysis</span> sends the same
+                  thing to whichever AI provider you picked, not only to
+                  Anthropic: the market you pressed Analyse on, with its prices,
+                  its rules and your position in it (contracts, average cost,
+                  unrealised dollars), along with your key for that provider.
+                  Autopilot also sends its mission, your guide and rules for the
+                  agent, and the result of every tool it calls, which can include
+                  your positions and balance. Your Kalshi API key is never part
+                  of any of it. With Ollama or LM Studio the same text goes to a
+                  program on this machine and no further.
+                </p>
               </div>
             </div>
           </Card>
 
-          <p className="mt-4 text-[11px] leading-relaxed text-krypt-dim">{data.note}</p>
+          <p className="mt-4 text-xs leading-relaxed text-krypt-dim">{data.note}</p>
         </>
       )}
+      <div className="mt-6"><LogsSection /></div>
     </Page>
   );
 }

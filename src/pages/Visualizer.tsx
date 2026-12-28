@@ -6,18 +6,16 @@ import { useApp } from '../state/AppStateProvider';
 import { bragText } from '../utils/brag';
 import { isLive } from '../utils/account';
 import { Card, Page, ShareButton } from '../components/common';
-import { GlassSegmented } from '../components/glass/GlassSegmented';
 import { cls, fmtUsd } from '../utils/format';
-import { HUB_VIEWS, loadHubView, saveHubView, type HubViewId } from '../hub/views';
+import { SpaceshipScene } from '../hub/views';
 import { hudNumbers, balanceOf } from '../hub/data';
 import { EMPTY_POT, addPot, countPot } from '../hub/pot';
 
-// The Agent Hub. Every view (Spaceship, The Council, Orbital) is a lazy
-// three.js scene in its own chunk; this page only frames it, so three.js is
-// not in the startup bundle. Nothing here runs a render loop or grows a
-// per-event structure: the old 2D orbital canvas kept an orb list that only
-// its own (paused) loop culled, and on any other view it grew until the page
-// sank to ~7 fps. The pots below count settlements directly (hub/pot.ts).
+// The Agent Hub. The Spaceship is a lazy three.js scene in its own chunk; this
+// page only frames it, so three.js is not in the startup bundle. Nothing here
+// runs a render loop or grows a per-event structure: an old 2D canvas kept a
+// list only its own (paused) loop culled, and it grew until the page sank to
+// ~7 fps. The pots below count settlements directly (hub/pot.ts).
 //
 // Read-only like the scenes: the one backend call on this page is the equity
 // series it already showed (`data.pnlSeries`, a local SQLite read).
@@ -38,10 +36,6 @@ function count(v: number | null | undefined): string {
 
 export function VisualizerPage() {
   const { signals, positions, account, scannerStats, config } = useApp();
-  const [view, setViewState] = useState<HubViewId>(loadHubView);
-  const setView = (v: HubViewId) => { setViewState(v); saveHubView(v); };
-  const hubView = HUB_VIEWS.find((v) => v.id === view) ?? HUB_VIEWS[0];
-  const Scene = hubView.scene;
   const hud = hudNumbers(account, scannerStats);
 
   const seenPosRef = useRef<Map<number, boolean>>(new Map());
@@ -127,48 +121,31 @@ export function VisualizerPage() {
     return filtered.length >= 2 ? filtered : series;
   }, [series, sessionStartedAt]);
 
-  // Glass segmented switch: the lens glides between views over the labels.
-  const viewToggle = (
-    <GlassSegmented
-      value={view}
-      onChange={setView}
-      lensTint="linear-gradient(90deg, rgba(99,102,241,0.42), rgba(168,85,247,0.36) 50%, rgba(236,72,153,0.42))"
-      options={HUB_VIEWS.map((v) => ({
-        value: v.id, label: v.label, icon: <v.icon className="h-3.5 w-3.5" />,
-      }))}
-    />
-  );
-
   return (
     <Page
       title="Agent Hub"
-      subtitle={hubView.blurb}
+      subtitle="Each AI agent you connect walks to the room of every real tool call it makes, beside the bot’s signals, backtests, orders and wins. Idle when nothing is happening."
       actions={
-        <>
-          {viewToggle}
-          <ShareButton
-            size="xs"
-            text={bragText(
-              `Krypt Trader session${hud.pnl !== null ? ` P&L: ${fmtUsd(hud.pnl, { sign: true })}` : ''} `
-              + `(${pot.wins}W / ${pot.losses}L). `
-              + `Free Kalshi auto-trader by @YuhgoSlavia · krypt.cc/tools/trader`,
-              isLive(config),
-            )}
-          />
-        </>
+        <ShareButton
+          size="xs"
+          text={bragText(
+            `Krypt Trader session${hud.pnl !== null ? ` P&L: ${fmtUsd(hud.pnl, { sign: true })}` : ''} `
+            + `(${pot.wins}W / ${pot.losses}L). `
+            + `Free Kalshi auto-trader by @YuhgoSlavia · krypt.cc/tools/trader`,
+            isLive(config),
+          )}
+        />
       }
     >
       <div className="space-y-4">
         <Suspense
           fallback={
-            <div className="grid h-[calc(100vh-250px)] min-h-[460px] place-items-center rounded-2xl border border-krypt-border bg-[#05030c]">
-              <div className="animate-pulse font-pixel text-xs text-krypt-purple">Loading {hubView.label}…</div>
+            <div className="grid h-[calc(100vh-250px)] min-h-[460px] place-items-center rounded-lg border border-krypt-border bg-[#05030c]">
+              <div className="animate-pulse font-semibold text-xs text-krypt-accent">Loading…</div>
             </div>
           }
         >
-          {/* keyed by view: switching unmounts the old scene, which disposes
-              its engine and hands back its WebGL context */}
-          <Scene key={view} />
+          <SpaceshipScene />
         </Suspense>
 
         <div className="grid grid-cols-2 gap-2">
@@ -177,7 +154,7 @@ export function VisualizerPage() {
         </div>
 
         <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
-          <Card header={<div className="text-xs uppercase tracking-wider text-krypt-muted">Equity (session)</div>}>
+          <Card header={<div className="text-xs first-letter:uppercase text-krypt-muted">Equity (session)</div>}>
             <div className="text-lg font-mono text-white">{fmtUsd(balanceOf(account))}</div>
             <div className={cls(
               'text-xs',
@@ -188,7 +165,7 @@ export function VisualizerPage() {
             </div>
             <div className="mt-2 h-20">
               {sessionSeries.length < 3 ? (
-                <div className="grid h-full place-items-center text-[11px] text-krypt-dim">collecting data…</div>
+                <div className="grid h-full place-items-center text-xs text-krypt-dim">collecting data…</div>
               ) : (
                 <ResponsiveContainer width="100%" height="100%">
                   <AreaChart data={sessionSeries}>
@@ -199,7 +176,7 @@ export function VisualizerPage() {
                       </linearGradient>
                     </defs>
                     <Tooltip
-                      labelStyle={{ color: '#A1A1AA' }} itemStyle={{ color: '#FFFFFF' }} contentStyle={{ background: '#171722', border: '1px solid #ffffff14', borderRadius: 6, fontSize: 11 }}
+                      labelStyle={{ color: '#A0A4AB' }} itemStyle={{ color: '#FFFFFF' }} contentStyle={{ background: '#1A1C20', border: '1px solid #ffffff14', borderRadius: 6, fontSize: 11 }}
                       formatter={(v: number) => [`$${v.toFixed(2)}`, 'Equity']}
                       labelFormatter={() => ''}
                     />
@@ -210,12 +187,12 @@ export function VisualizerPage() {
             </div>
           </Card>
 
-          <Card header={<div className="text-xs uppercase tracking-wider text-krypt-muted">P&amp;L per hour (12h)</div>}>
+          <Card header={<div className="text-xs first-letter:uppercase text-krypt-muted">P&amp;L per hour (12h)</div>}>
             <div className="h-24">
               <ResponsiveContainer width="100%" height="100%">
                 <BarChart data={hourlyBars}>
                   <Tooltip
-                    labelStyle={{ color: '#A1A1AA' }} itemStyle={{ color: '#FFFFFF' }} contentStyle={{ background: '#171722', border: '1px solid #ffffff14', borderRadius: 6, fontSize: 11 }}
+                    labelStyle={{ color: '#A0A4AB' }} itemStyle={{ color: '#FFFFFF' }} contentStyle={{ background: '#1A1C20', border: '1px solid #ffffff14', borderRadius: 6, fontSize: 11 }}
                     formatter={(v: number, n: string) => {
                       if (n === 'pnl') return [`$${v.toFixed(2)}`, 'pnl'];
                       return [v, n];
@@ -227,7 +204,7 @@ export function VisualizerPage() {
                 </BarChart>
               </ResponsiveContainer>
             </div>
-            <div className="mt-2 grid grid-cols-2 gap-2 text-[11px] text-krypt-muted">
+            <div className="mt-2 grid grid-cols-2 gap-2 text-xs text-krypt-muted">
               <Mini label="Today wins" value={count(account?.todayWins)} tone="good" />
               <Mini label="Today losses" value={count(account?.todayLosses)} tone="bad" />
               <Mini label="Win rate" value={pct(hud.winRate)} />
@@ -235,24 +212,24 @@ export function VisualizerPage() {
             </div>
           </Card>
 
-          <Card header={<div className="text-xs uppercase tracking-wider text-krypt-muted">Scanner activity</div>}>
-            <div className="grid grid-cols-2 gap-2 text-[11px]">
+          <Card header={<div className="text-xs first-letter:uppercase text-krypt-muted">Scanner activity</div>}>
+            <div className="grid grid-cols-2 gap-2 text-xs">
               <Mini label="Whales seen" value={count(scannerStats?.whales.total)} tone="purple" />
-              <Mini label="Whales hit" value={rate(scannerStats?.whales.winRate, scannerStats?.whales.resolved)} tone="good" />
+              <Mini label="Whale wins" value={rate(scannerStats?.whales.winRate, scannerStats?.whales.resolved)} tone="good" />
               <Mini label="Momentum seen" value={count(scannerStats?.momentum.total)} tone="pink" />
-              <Mini label="Momentum hit" value={rate(scannerStats?.momentum.winRate, scannerStats?.momentum.resolved)} tone="good" />
+              <Mini label="Momentum wins" value={rate(scannerStats?.momentum.winRate, scannerStats?.momentum.resolved)} tone="good" />
               <Mini label="Markets" value={count(scannerStats?.marketsTracked)} />
               <Mini label="Session W/L" value={`${pot.wins}/${pot.losses}`} />
             </div>
           </Card>
 
-          <Card header={<div className="text-xs uppercase tracking-wider text-krypt-muted">Hot tickers (24h)</div>}>
+          <Card header={<div className="text-xs first-letter:uppercase text-krypt-muted">Hot tickers (24h)</div>}>
             {hotTickers.length === 0 ? (
-              <div className="py-3 text-center text-[11px] text-krypt-dim">no resolutions yet</div>
+              <div className="py-3 text-center text-xs text-krypt-dim">no resolutions yet</div>
             ) : (
               <div className="divide-y divide-krypt-border">
                 {hotTickers.map((t) => (
-                  <div key={t.ticker} className="flex items-center gap-2 py-1.5 text-[11px]">
+                  <div key={t.ticker} className="flex items-center gap-2 py-1.5 text-xs">
                     <span className="font-mono text-krypt-muted truncate" title={t.ticker}>
                       {t.ticker.split('-').pop() || t.ticker}
                     </span>
@@ -273,8 +250,8 @@ export function VisualizerPage() {
       </div>
 
       <div className="mt-4 grid gap-4 md:grid-cols-2">
-        <Card header={<div className="text-xs uppercase tracking-wider text-krypt-muted"><Activity className="mr-1 inline h-3 w-3" />Latest signals</div>}>
-          {signals.length === 0 && <div className="py-3 text-center text-[11px] text-krypt-dim">no signals yet</div>}
+        <Card header={<div className="text-xs first-letter:uppercase text-krypt-muted"><Activity className="mr-1 inline h-3 w-3" />Latest signals</div>}>
+          {signals.length === 0 && <div className="py-3 text-center text-xs text-krypt-dim">no signals yet</div>}
           {signals.slice(0, 8).map((s) => (
             <div key={`${s.source}:${s.id}`} className="flex items-center gap-2 border-t border-krypt-border py-1.5 first:border-t-0 text-xs">
               <span className="h-2 w-2 rounded-full" style={{ background: s.source === 'whale' ? '#A855F7' : '#EC4899' }} />
@@ -283,8 +260,8 @@ export function VisualizerPage() {
             </div>
           ))}
         </Card>
-        <Card header={<div className="text-xs uppercase tracking-wider text-krypt-muted"><Sparkles className="mr-1 inline h-3 w-3" />Latest trades</div>}>
-          {positions.length === 0 && <div className="py-3 text-center text-[11px] text-krypt-dim">no trades yet</div>}
+        <Card header={<div className="text-xs first-letter:uppercase text-krypt-muted"><Sparkles className="mr-1 inline h-3 w-3" />Latest trades</div>}>
+          {positions.length === 0 && <div className="py-3 text-center text-xs text-krypt-dim">no trades yet</div>}
           {positions.slice(0, 8).map((p) => (
             <TradeRow key={p.id} p={p} />
           ))}
@@ -300,14 +277,14 @@ function Mini({ label, value, tone }: { label: string; value: string; tone?: 'go
     switch (tone) {
       case 'good': return 'text-krypt-win';
       case 'bad': return 'text-krypt-loss';
-      case 'purple': return 'text-krypt-purple';
-      case 'pink': return 'text-krypt-pink';
+      case 'purple': return 'text-krypt-accent';
+      case 'pink': return 'text-krypt-accent';
       default: return 'text-white';
     }
   })();
   return (
     <div className="rounded-md border border-krypt-border bg-krypt-surface2 px-2 py-1.5">
-      <div className="text-[10px] uppercase tracking-wider text-krypt-muted">{label}</div>
+      <div className="text-xs first-letter:uppercase text-krypt-muted">{label}</div>
       <div className={cls('font-mono text-sm', cn)}>{value}</div>
     </div>
   );
@@ -326,7 +303,7 @@ function BucketTile({ tone, label, count, pnl, icon: Icon }: BucketTileProps) {
     ? 'border-krypt-win/50 bg-krypt-win/10 text-krypt-win'
     : 'border-krypt-loss/50 bg-krypt-loss/10 text-krypt-loss';
   return (
-    <div className={cls('flex items-center gap-3 rounded-xl border px-4 py-3 backdrop-blur', bg)}>
+    <div className={cls('flex items-center gap-3 rounded-lg border px-4 py-3', bg)}>
       <div className={cls(
         'grid h-9 w-9 place-items-center rounded-lg',
         tone === 'good' ? 'bg-krypt-win/20' : 'bg-krypt-loss/20',
@@ -334,7 +311,7 @@ function BucketTile({ tone, label, count, pnl, icon: Icon }: BucketTileProps) {
         <Icon className="h-4 w-4" />
       </div>
       <div className="flex-1">
-        <div className="text-[10px] uppercase tracking-wider opacity-70">{label}</div>
+        <div className="text-xs first-letter:uppercase opacity-70">{label}</div>
         <div className="font-mono text-base">{count} · {fmtUsd(pnl, { sign: true })}</div>
       </div>
     </div>

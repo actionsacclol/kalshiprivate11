@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { ClipboardCheck, Eraser, FolderOpen } from 'lucide-react';
 import { useLogs } from '../state/AppStateProvider';
 import { useToast } from '../state/ToastProvider';
-import { Page } from '../components/common';
+import { Section } from '../components/common';
 import { cls, fmtTimeShort } from '../utils/format';
 
 const LEVEL_COLORS: Record<string, string> = {
@@ -13,7 +13,8 @@ const LEVEL_COLORS: Record<string, string> = {
   CRITICAL: 'text-krypt-loss',
 };
 
-export function LogsPage() {
+/** The end of the Privacy page. */
+export function LogsSection() {
   const logs = useLogs();
   const toast = useToast();
   const [filter, setFilter] = useState('');
@@ -44,11 +45,8 @@ export function LogsPage() {
   };
 
   return (
-    <Page
-      title="Logs"
-      subtitle="Live tail from the Python backend. The full rotating log is on disk."
-      actions={
-        <>
+    <Section title="Logs" description="What the engine is doing right now. The full log is on disk.">
+      <div className="mb-3 flex flex-wrap gap-2">
           <button
             onClick={() => {
               void window.krypt.logs.diagnostics({ lines: 300 }).then((r) => {
@@ -66,9 +64,7 @@ export function LogsPage() {
           <button onClick={clear} className="krypt-btn-default">
             <Eraser className="h-4 w-4" /> Clear
           </button>
-        </>
-      }
-    >
+      </div>
       <div className="mb-3 grid grid-cols-1 items-center gap-2 md:grid-cols-[1fr_auto_auto_auto]">
         <input
           type="text"
@@ -105,7 +101,7 @@ export function LogsPage() {
             type="checkbox"
             checked={autoscroll}
             onChange={(e) => setAutoscroll(e.target.checked)}
-            className="h-3.5 w-3.5 accent-krypt-purple"
+            className="h-3.5 w-3.5 accent-krypt-accent"
           />
           Auto-scroll
         </label>
@@ -113,7 +109,7 @@ export function LogsPage() {
 
       <div
         ref={ref}
-        className="h-[calc(100vh-260px)] overflow-y-auto rounded-xl border border-krypt-border bg-black/50 p-3 font-mono text-[12px] leading-relaxed"
+        className="h-96 overflow-y-auto rounded-lg border border-krypt-border bg-black/50 p-3 font-mono text-xs leading-relaxed"
       >
         {filtered.length === 0 ? (
           <div className="grid h-full place-items-center text-xs text-krypt-muted">
@@ -123,15 +119,15 @@ export function LogsPage() {
           filtered.map((l, i) => (
             <div key={i} className="flex gap-3 py-0.5">
               <span className="w-20 shrink-0 text-krypt-dim">{fmtTimeShort(l.ts)}</span>
-              <span className={cls('w-14 shrink-0 uppercase', LEVEL_COLORS[l.level] ?? '')}>
+              <span className={cls('w-14 shrink-0 first-letter:uppercase', LEVEL_COLORS[l.level] ?? '')}>
                 {l.level}
               </span>
-              <span className="w-20 shrink-0 truncate text-krypt-purple">[{l.source}]</span>
+              <span className="w-20 shrink-0 truncate text-krypt-accent">[{l.source}]</span>
               <span className="flex-1 whitespace-pre-wrap break-all text-white/80">{l.msg}</span>
             </div>
           ))
         )}
       </div>
-    </Page>
+    </Section>
   );
 }

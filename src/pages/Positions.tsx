@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { say } from '../utils/words';
 import { Ban, RefreshCw } from 'lucide-react';
 import type { BookEnv, BotPosition } from '@shared/types';
 import { useApp } from '../state/AppStateProvider';
@@ -6,19 +7,19 @@ import { useToast } from '../state/ToastProvider';
 import { Empty, Page } from '../components/common';
 import { GlassSegmented } from '../components/glass/GlassSegmented';
 import { TickerLink } from '../components/KalshiTicker';
-import { cls, fmtCents, fmtRelative, fmtUsd } from '../utils/format';
+import { cls, fmtCents, fmtRelative, fmtSigned, fmtUsd } from '../utils/format';
 import { BOOK_LABEL, bookEnvOf } from '../utils/account';
 import { userMessage } from '../utils/errors';
 
 const STATUS_COLORS: Record<string, string> = {
   submitted: 'bg-krypt-warn/15 text-krypt-warn border-krypt-warn/30',
   partial: 'bg-krypt-warn/15 text-krypt-warn border-krypt-warn/30',
-  filled: 'bg-krypt-indigo/15 text-krypt-indigo border-krypt-indigo/30',
+  filled: 'bg-krypt-accent/15 text-krypt-accent border-krypt-accent/30',
   canceled: 'bg-krypt-dim/15 text-krypt-muted border-krypt-border',
   expired: 'bg-krypt-dim/15 text-krypt-muted border-krypt-border',
   gone: 'bg-krypt-dim/15 text-krypt-muted border-krypt-border',
   error: 'bg-krypt-loss/15 text-krypt-loss border-krypt-loss/30',
-  dry_run: 'bg-krypt-purple/15 text-krypt-purple border-krypt-purple/30',
+  dry_run: 'bg-krypt-accent/15 text-krypt-accent border-krypt-accent/30',
 };
 
 type Tab = 'open' | 'pending' | 'won' | 'lost' | 'errors' | 'all';
@@ -27,7 +28,7 @@ type Tab = 'open' | 'pending' | 'won' | 'lost' | 'errors' | 'all';
 export const BOOK_BADGE: Record<BookEnv, { text: string; title: string; cls: string }> = {
   paper: {
     text: 'PAPER', title: 'Paper: imaginary money on real Kalshi prices.',
-    cls: 'border-krypt-purple/40 bg-krypt-purple/10 text-krypt-purple',
+    cls: 'border-krypt-accent/40 bg-krypt-accent/10 text-krypt-accent',
   },
   production: {
     text: 'LIVE', title: 'Live: real money on your Kalshi account.',
@@ -188,7 +189,7 @@ export function PositionsPage() {
               'rounded-md border px-2.5 py-1 transition-colors',
               book === b
                 ? b === 'production' ? 'border-krypt-loss/50 bg-krypt-loss/10 text-white'
-                  : 'border-krypt-purple/50 bg-krypt-purple/10 text-white'
+                  : 'border-krypt-accent/50 bg-krypt-accent/10 text-white'
                 : 'border-krypt-border text-krypt-muted hover:text-white',
             )}
           >
@@ -225,7 +226,7 @@ export function PositionsPage() {
       </div>
 
       {nonBotOpen > 0 && (
-        <p className="-mt-2 mb-3 text-[11px] text-krypt-dim">
+        <p className="-mt-2 mb-3 text-xs text-krypt-dim">
           Open/Pending include {nonBotOpen} imported or other-book position{nonBotOpen === 1 ? '' : 's'} the
           bot doesn&apos;t count against its max-open cap.
         </p>
@@ -237,7 +238,7 @@ export function PositionsPage() {
           description="Switch tabs or wait for the trader to open something."
         />
       ) : (
-        <div className="overflow-hidden rounded-xl border border-krypt-border">
+        <div className="overflow-hidden rounded-lg border border-krypt-border">
           <table className="krypt-table">
             <thead>
               <tr>
@@ -282,13 +283,13 @@ function PositionRow({ p }: { p: BotPosition }) {
   const pnl = realized ? p.pnlUsd : p.livePnlUsd;
   return (
     <tr>
-      <td className="text-xs text-krypt-muted">{fmtRelative(p.createdAt)}</td>
+      <td className="whitespace-nowrap text-xs text-krypt-muted">{fmtRelative(p.createdAt)}</td>
       <td>
         <span
           data-testid="position-book"
           title={(BOOK_BADGE[p.kalshiEnv] ?? BOOK_BADGE.demo).title}
           className={cls(
-            'inline-flex whitespace-nowrap rounded-md border px-1.5 py-0.5 text-[10px] font-semibold uppercase',
+            'inline-flex whitespace-nowrap rounded-md border px-1.5 py-0.5 text-xs font-semibold capitalize',
             (BOOK_BADGE[p.kalshiEnv] ?? BOOK_BADGE.demo).cls,
           )}
         >
@@ -298,17 +299,17 @@ function PositionRow({ p }: { p: BotPosition }) {
       <td>
         <span
           className={cls(
-            'inline-flex items-center rounded-md px-1.5 py-0.5 text-[10px] uppercase',
+            'inline-flex items-center rounded-md px-1.5 py-0.5 text-xs capitalize',
             p.signalSource === 'whale'
-              ? 'bg-krypt-purple/15 text-krypt-purple'
+              ? 'bg-krypt-accent/15 text-krypt-accent'
               : p.signalSource === 'external'
                 ? 'bg-krypt-dim/15 text-krypt-muted'
                 : p.signalSource === 'manual'
-                  ? 'bg-krypt-indigo/15 text-krypt-indigo'
-                  : 'bg-krypt-pink/15 text-krypt-pink',
+                  ? 'bg-indigo-500/15 text-indigo-300'
+                  : 'bg-pink-500/15 text-pink-400',
           )}
         >
-          {p.signalSource === 'external' ? 'imported' : p.signalSource}
+          {say(p.signalSource)}
         </span>
       </td>
       <td><TickerLink ticker={p.ticker} eventTicker={p.eventTicker} env={p.kalshiEnv} /></td>
@@ -316,7 +317,7 @@ function PositionRow({ p }: { p: BotPosition }) {
       <td>
         <span
           className={cls(
-            'rounded-md px-1.5 py-0.5 text-[10px] font-semibold uppercase',
+            'rounded-md px-1.5 py-0.5 text-xs font-semibold capitalize',
             p.direction === 'yes'
               ? 'bg-krypt-win/10 text-krypt-win'
               : 'bg-krypt-loss/10 text-krypt-loss',
@@ -335,16 +336,16 @@ function PositionRow({ p }: { p: BotPosition }) {
       <td>
         <span
           className={cls(
-            'inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10px] font-medium uppercase',
+            'inline-flex items-center rounded-md border px-1.5 py-0.5 text-xs font-medium capitalize',
             STATUS_COLORS[p.status] ?? 'border-krypt-border bg-krypt-surface2 text-krypt-muted',
           )}
         >
-          {p.status}
+          {say(p.status)}
         </span>
       </td>
       <td>
         {!p.resolved ? (
-          <span className="text-[10px] uppercase tracking-wider text-krypt-dim">open</span>
+          <span className="text-xs first-letter:uppercase text-krypt-dim">open</span>
         ) : p.outcomeCorrect === 1 ? (
           <span className="krypt-pill border-krypt-win/40 bg-krypt-win/10 text-krypt-win">won</span>
         ) : p.outcomeCorrect === 0 ? (
@@ -353,11 +354,11 @@ function PositionRow({ p }: { p: BotPosition }) {
           <span className="krypt-pill text-krypt-muted">closed</span>
         )}
       </td>
-      <td className="font-mono text-xs text-krypt-purple">
+      <td className="font-mono text-xs text-krypt-accent">
         {p.edgePts === null || p.edgePts === undefined
           ? <span className="text-krypt-dim" title={p.signalSource === 'external'
             ? 'Imported from Kalshi — no entry signal' : 'No signal behind this trade, so no edge was claimed'}>—</span>
-          : `+${p.edgePts.toFixed(1)}`}
+          : fmtSigned(p.edgePts)}
       </td>
       <td
         className={cls(
@@ -377,7 +378,7 @@ function PositionRow({ p }: { p: BotPosition }) {
           >
             {fmtUsd(pnl, { sign: true })}
             {!realized && (
-              <span className="ml-1 text-[9px] uppercase tracking-wide text-krypt-dim" title="Not settled yet: this moves with the price.">open</span>
+              <span className="ml-1 text-xs first-letter:uppercase text-krypt-dim" title="Not settled yet: this moves with the price.">open</span>
             )}
           </span>
         )}

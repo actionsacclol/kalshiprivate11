@@ -304,10 +304,16 @@ def _hours_txt(h: float) -> str:
 
 
 def entry_blockers(agent: dict, *, side: str, price_cents: float,
-                   category: Optional[str], hours_left: Optional[float]) -> list[str]:
+                   category: Optional[str], hours_left: Optional[float],
+                   by_expected_end: bool = False) -> list[str]:
     """The agent's decision rules for one BUY, as refusals naming the agent.
     Pure. Exits are never checked here: an agent may always close what it
-    opened, whatever its rules say now."""
+    opened, whatever its rules say now.
+
+    `hours_left` is the time until the market is expected to be over.
+    `by_expected_end`: that is its expected end and not its stated close (a
+    game, whose close is days after it is played: terminal._ends_at). By the
+    close alone the Sports agent ("within 48h") refused every game."""
     r = agent.get("rules") or {}
     who = f"{agent.get('name') or 'This agent'}'s rules"
     out: list[str] = []
@@ -336,11 +342,12 @@ def entry_blockers(agent: dict, *, side: str, price_cents: float,
         else:
             left = (f"{hours_left / 24:.1f} days" if hours_left >= 48
                     else f"{max(hours_left, 0):.1f}h")
+            verb = "is expected to end in" if by_expected_end else "closes in"
             if mx is not None and hours_left > mx:
-                out.append(f"{who}: closes in {left}; {name} trades "
+                out.append(f"{who}: {verb} {left}; {name} trades "
                            f"≤{_hours_txt(mx)} to close.")
             if mn is not None and hours_left < mn:
-                out.append(f"{who}: closes in {left}; {name} wants at "
+                out.append(f"{who}: {verb} {left}; {name} wants at "
                            f"least {_hours_txt(mn)} to close.")
     sides = r.get("sides") or "both"
     if sides in ("yes", "no") and side != sides:
@@ -367,9 +374,10 @@ def rules_summary(agent: dict, rails: dict, mode: str) -> list[str]:
     elif hi is not None:
         out.append(f"Entry price at most {hi:g}¢.")
     if r.get("maxHoursToClose") is not None:
-        out.append(f"Only markets that close within {_hours_txt(r['maxHoursToClose'])}.")
+        out.append(f"Only markets that end within {_hours_txt(r['maxHoursToClose'])} "
+                   f"(a game counts by its expected end, `endsAt`).")
     if r.get("minHoursToClose") is not None:
-        out.append(f"Only markets at least {_hours_txt(r['minHoursToClose'])} from closing.")
+        out.append(f"Only markets at least {_hours_txt(r['minHoursToClose'])} from their end.")
     if (r.get("sides") or "both") != "both":
         out.append(f"Buys {r['sides'].upper()} only.")
     if r.get("maxOpenPositions") == 0 or r.get("maxContractsPerMarket") == 0:
@@ -401,17 +409,19 @@ def is_customised(agent: dict) -> bool:
 
 def instructions(base: str, agent: Optional[dict], rails: dict, mode: str) -> str:
     """The MCP `initialize` instructions for one agent: the server's own
-    rules, then who it is, the user's guide, and its hard rules."""
+    rules, then who it is, its hard rules, and the user's guide."""
     if agent is None or not is_customised(agent):
         return base
     parts = [base, "", f"YOU ARE: {agent['name']} — one of the user's own named agents "
              f"in Krypt Trader."]
-    if agent.get("guide"):
-        parts += ["", "THE USER'S GUIDE FOR YOU (how they want you to think and decide):",
-                  agent["guide"]]
+    # The guide goes last: AI apps cut long instructions (Claude Code at 4,096
+    # characters), and a cut guide costs less than a cut rule.
     parts += ["", "YOUR HARD RULES (enforced by the app; an order that breaks one is "
               "refused, so don't place it):"]
     parts += [f"- {s}" for s in rules_summary(agent, rails, mode)]
+    if agent.get("guide"):
+        parts += ["", "THE USER'S GUIDE FOR YOU (how they want you to think and decide):",
+                  agent["guide"]]
     return "\n".join(parts)
 
 

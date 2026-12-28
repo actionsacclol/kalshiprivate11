@@ -24,6 +24,17 @@ Rules this module holds to:
     MIN_SCORED the verdict is "too few", and inside two standard errors it is
     "indistinguishable". A scoreboard that crowns a winner after six markets is
     a confident lie with a chart on it.
+  * Saying the AI is AHEAD needs more than saying it is behind (AHEAD_SE,
+    AHEAD_MIN_SCORED). The verdict is read again after every settlement, for
+    every agent, right before real money is switched on; at two standard
+    errors and 30 markets a forecaster with exactly the market's skill was
+    shown as ahead at some point 11% of the time, and one of twelve such
+    agents 82% of the time.
+  * The sample is EVENTS, not markets. The strikes of one ladder settle on
+    one outcome; their differences are averaged into one.
+  * A mid is a price only when the quote is tight (MAX_SPREAD_CENTS). The
+    middle of a 2c/40c book is 21c that nobody offered; a forecast made
+    there is left out of the head-to-head, and counted as left out.
 
 Outcomes come from Kalshi's public market record, which is always production
 (kalshi_api.PUBLIC_BASE) — so a forecast is scored the same way whichever
@@ -46,6 +57,17 @@ SOURCES = ("panel", "mcp")
 # better. Brier differences on prediction markets are small and noisy; 30 is
 # already generous to the reader.
 MIN_SCORED = 30
+# What "ahead of the market" takes: this many events AND this many standard
+# errors. "Behind" keeps two standard errors at MIN_SCORED -- wrongly telling
+# someone their AI is behind costs them nothing; wrongly telling them it is
+# ahead is the reason they give it real money.
+AHEAD_MIN_SCORED = 100
+AHEAD_SE = 3.0
+BEHIND_SE = 2.0
+# The widest bid-ask spread at which the mid still counts as the market's
+# forecast. Kalshi's traded markets sit at 1-5c; past 10c the mid is the
+# middle of two orders that are not trying to meet.
+MAX_SPREAD_CENTS = 10.0
 
 # How many pending tickers one resolver pass will look up. The lookups are
 # batched 50 per request, so this is at most a handful of public GETs.
@@ -61,13 +83,54 @@ def _f(v: Any) -> Optional[float]:
 
 
 def _cents_or_none(v: Any) -> Optional[float]:
-    """1..99 or None. 0 and 100 are settled outcomes, not prices — the same
-    rule terminal.price_cents applies, kept local so this module stays
-    importable without the terminal."""
+    """0.1..99.9 or None. 0 and 100 are settled outcomes, not prices.
+
+    It was 1..99, which the terminal dropped when Kalshi began quoting tenths
+    of a cent: a market at 99.7c, or a long shot at 0.4c, had "no mid" here
+    and its forecasts never met the price. Those are Kalshi's busiest
+    near-certain and long-shot markets."""
     x = _f(v)
-    if x is None or x < 1 or x > 99:
+    if x is None or x < 0.1 or x > 99.9:
         return None
     return x
+
+
+def _event_of(r: dict) -> str:
+    """The event a forecast row belongs to: the one stored with it, else read
+    off the ticker. Kalshi names a market <event>-<leg>
+    (KXXRPD-26DEC2505-T0.8399), so for a row saved before the event was
+    stored, everything before the last dash is the event when there are two
+    dashes or more. A ticker with fewer is its own event."""
+    ev = str(r.get("event_ticker") or "").strip().upper()
+    if ev:
+        return ev
+    t = str(r.get("ticker") or "").strip().upper()
+    return t.rsplit("-", 1)[0] if t.count("-") >= 2 else t
+
+
+def market_side(r: dict) -> tuple[Optional[float], bool]:
+    """(the mid this forecast is scored against or None, left out for a wide
+    spread?). No mid stored: (None, False). A mid stored with a bid and an
+    ask further apart than MAX_SPREAD_CENTS: (None, True). A mid whose bid or
+    ask was not kept (rows from before tenths were stored) is still used: the
+    spread is unknown, not wide."""
+    mid = _cents_or_none(r.get("market_mid_cents"))
+    if mid is None:
+        return None, False
+    bid = _cents_or_none(r.get("yes_bid_cents"))
+    ask = _cents_or_none(r.get("yes_ask_cents"))
+    if bid is not None and ask is not None and ask - bid > MAX_SPREAD_CENTS + 1e-9:
+        return None, True
+    return mid, False
+
+
+def _title(m: dict) -> str:
+    """The market's name with the answer it is about: "Where will oil end?" is
+    shared by every range of the event, and "55% yes" to it says nothing."""
+    title, answer = str(m.get("title") or ""), str(m.get("yesSubTitle") or "")
+    if not answer or answer.lower() in title.lower():
+        return title
+    return f"{title} {answer}".strip()
 
 
 def record(*, ticker: str, prob_yes: float, source: str, model: str = "",
@@ -85,8 +148,10 @@ def record(*, ticker: str, prob_yes: float, source: str, model: str = "",
     if source not in SOURCES:
         raise ValueError(f"source must be one of {SOURCES}")
     p = _f(prob_yes)
-    if p is None or not (0.01 <= p <= 0.99):
-        raise ValueError("probability must be between 0.01 and 0.99")
+    # Tenths of a cent, like the prices. Never 0 or 1: certainty is not a
+    # forecast, and its Brier score against any price is not a comparison.
+    if p is None or not (0.001 <= p <= 0.999):
+        raise ValueError("probability must be between 0.001 and 0.999")
     ticker = (ticker or "").strip().upper()
     if not ticker:
         raise ValueError("ticker required")
@@ -100,14 +165,16 @@ def record(*, ticker: str, prob_yes: float, source: str, model: str = "",
             """INSERT INTO ai_forecasts
                (kalshi_env, ticker, title, source, model, client, prob_yes,
                 market_mid_cents, yes_bid_cents, yes_ask_cents, close_time,
-                rationale, agent_id)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (env or "", ticker, str(m.get("title") or "")[:300], source,
+                rationale, agent_id, event_ticker, quote_source)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (env or "", ticker, _title(m)[:300], source,
              str(model or "")[:80], str(client or "")[:80], round(p, 4),
              _cents_or_none(m.get("midCents")),
              _cents_or_none(m.get("yesBid")),
              _cents_or_none(m.get("yesAsk")),
-             m.get("closeTime"), str(rationale or "")[:2000], agent_id),
+             m.get("closeTime"), str(rationale or "")[:2000], agent_id,
+             (str(m.get("eventTicker") or "").strip().upper()[:120] or None),
+             (str(m.get("quoteSource") or "").strip().lower()[:16] or None)),
         )
         return int(cur.lastrowid)
 
@@ -128,14 +195,27 @@ def outcome_of(market: Optional[dict]) -> Optional[float]:
     return _market_yes_payout(market)
 
 
+class _Outcomes(dict):
+    """{ticker: payout or None}, plus the event each market belongs to as
+    Kalshi's record named it (`events`), for rows saved without one."""
+    events: dict
+
+
 async def fetch_outcomes(tickers: list[str]) -> dict[str, Optional[float]]:
     """{ticker: payout or None}. A ticker Kalshi did not return is omitted —
     'we could not read it' is not 'it has not settled'."""
     import kalshi_api
+    out = _Outcomes()
+    out.events = {}
     if not tickers:
-        return {}
+        return out
     found = await kalshi_api.fetch_markets_by_tickers(tickers) or {}
-    return {t: outcome_of(m) for t, m in found.items()}
+    for t, m in found.items():
+        out[t] = outcome_of(m)
+        ev = str((m or {}).get("event_ticker") or "").strip().upper()
+        if ev:
+            out.events[t] = ev[:120]
+    return out
 
 
 def _pending_tickers(conn, limit: int) -> list[str]:
@@ -164,6 +244,12 @@ async def resolve_pending() -> int:
     stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
     n = 0
     with db.get_db() as conn:
+        # Rows saved before the event was stored get it from Kalshi's own
+        # record here, settled or not, so one ladder counts once.
+        for t, ev in (getattr(outcomes, "events", None) or {}).items():
+            conn.execute(
+                "UPDATE ai_forecasts SET event_ticker=? WHERE ticker=? "
+                "AND (event_ticker IS NULL OR event_ticker='')", (ev, t))
         for t in tickers:
             o = outcomes.get(t)
             if o is None:
@@ -191,22 +277,35 @@ def _latest_per_market(rows: list[dict], per_source: bool = True) -> list[dict]:
 
 
 def _verdict(n: int, mean: Optional[float], se: Optional[float]) -> str:
+    """`n` is paired EVENTS. The difference is AI minus market, so negative
+    means the AI's squared error was smaller."""
     if n < MIN_SCORED or mean is None:
         return "too-few"
+    if se is None or mean == 0:
+        return "indistinguishable"
     # se == 0 with a nonzero mean is a perfectly CONSISTENT difference, the
     # most decisive case there is — not an undefined one.
-    if se is None or mean == 0 or abs(mean) < 2 * se:
-        return "indistinguishable"
-    # The difference is AI minus market, so negative means the AI's squared
-    # error was smaller.
-    return "ai-better" if mean < 0 else "market-better"
+    if mean > 0:
+        return "market-better" if mean >= BEHIND_SE * se else "indistinguishable"
+    # Ahead is the verdict someone acts on with real money, and it is read
+    # after every settlement: it takes more events and a wider margin.
+    if n >= AHEAD_MIN_SCORED and -mean >= AHEAD_SE * se:
+        return "ai-better"
+    return "indistinguishable"
 
 
 def score(rows: list[dict]) -> dict:
-    """Score already-resolved, already-deduplicated forecasts. Pure."""
+    """Score already-resolved, already-deduplicated forecasts. Pure.
+
+    `n` and `brierAi` count every scored forecast. The head-to-head
+    (`nPaired`, `brierMarket`, `brierAiPaired`, `diffMean`, `diffSe`,
+    `verdict`) counts EVENTS: the legs of one event are averaged first. It
+    was per market, and 30 strikes of one ladder -- one real-world outcome,
+    30 identical differences -- read as n=30 with a standard error of zero
+    and the verdict "ai-better"."""
     ai_sq: list[float] = []
-    diffs: list[float] = []
-    mkt_sq: list[float] = []
+    by_event: dict[str, list[tuple[float, float]]] = {}
+    n_markets = n_wide = 0
     for r in rows:
         o = _f(r.get("outcome"))
         p = _f(r.get("prob_yes"))
@@ -214,11 +313,17 @@ def score(rows: list[dict]) -> dict:
             continue
         a = (p - o) ** 2
         ai_sq.append(a)
-        mid = _cents_or_none(r.get("market_mid_cents"))
+        mid, wide = market_side(r)
+        if wide:
+            n_wide += 1
         if mid is not None:
             m = (mid / 100.0 - o) ** 2
-            mkt_sq.append(m)
-            diffs.append(a - m)
+            # A row that names neither event nor ticker stands alone: lumped
+            # under "" they would all be one event.
+            by_event.setdefault(_event_of(r) or f"\0{n_markets}", []).append((m, a - m))
+            n_markets += 1
+    mkt_sq = [sum(m for m, _ in legs) / len(legs) for legs in by_event.values()]
+    diffs = [sum(d for _, d in legs) / len(legs) for legs in by_event.values()]
 
     n_pair = len(diffs)
     mean = se = None
@@ -236,6 +341,10 @@ def score(rows: list[dict]) -> dict:
     return {
         "n": len(ai_sq),
         "nPaired": n_pair,
+        # Forecasts behind those events, and forecasts kept out of the
+        # head-to-head because the quote was wider than MAX_SPREAD_CENTS.
+        "nPairedMarkets": n_markets,
+        "nWideSpread": n_wide,
         "brierAi": round(sum(ai_sq) / len(ai_sq), 4) if ai_sq else None,
         "brierAiPaired": round(brier_ai_paired, 4) if brier_ai_paired is not None else None,
         "brierMarket": round(brier_mkt, 4) if brier_mkt is not None else None,
@@ -332,7 +441,7 @@ def by_forecaster(all_rows: list[dict], now: Optional[datetime] = None) -> list[
             "open": [{
                 "ticker": r["ticker"],
                 "fairValueCents": round(float(r["prob_yes"]) * 100, 1),
-                "marketMidCents": _cents_or_none(r.get("market_mid_cents")),
+                "marketMidCents": market_side(r)[0],
                 "createdAt": r.get("created_at"),
             } for r in open_rows[:OPEN_PER_FORECASTER]],
         })
@@ -393,7 +502,7 @@ def scoreboard(recent: int = 40) -> dict:
     def _row(r: dict) -> dict:
         o = _f(r.get("outcome"))
         p = _f(r.get("prob_yes"))
-        mid = _cents_or_none(r.get("market_mid_cents"))
+        mid, wide = market_side(r)
         return {
             "id": int(r["id"]),
             "createdAt": r.get("created_at"),
@@ -405,6 +514,10 @@ def scoreboard(recent: int = 40) -> dict:
             "agentId": _agent_key(r),
             "fairValueCents": round(p * 100, 1) if p is not None else None,
             "marketMidCents": mid,
+            # True: there was a quote, but too wide to call its middle a price.
+            "wideSpread": wide,
+            # book / feed / page, or None when nobody said where it came from.
+            "quoteSource": r.get("quote_source") or None,
             "outcome": o,
             "resolvedAt": r.get("resolved_at"),
             "brierAi": round((p - o) ** 2, 4) if (o is not None and p is not None) else None,
@@ -417,6 +530,8 @@ def scoreboard(recent: int = 40) -> dict:
         "resolved": len(resolved),
         "scoredMarkets": len(overall_rows),
         "minScored": MIN_SCORED,
+        "minScoredAhead": AHEAD_MIN_SCORED,
+        "maxSpreadCents": MAX_SPREAD_CENTS,
         "overall": score(overall_rows),
         "bySource": by_source,
         "buckets": buckets(overall_rows),

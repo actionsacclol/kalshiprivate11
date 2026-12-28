@@ -1,448 +1,373 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { ArrowRight, Cpu, ExternalLink, KeyRound, Loader2, Play, PlugZap, Power } from 'lucide-react';
-import type { AiProvider, AiProviderCheck, AiStatus, AutopilotStatus } from '@shared/market';
+import { useEffect, useState } from 'react';
+import { ArrowLeft, Cpu, ExternalLink, KeyRound, Loader2, PlugZap, Power } from 'lucide-react';
+import type { AiProvider, AiProviderCheck, AiStatus } from '@shared/market';
 import { useApp } from '../state/AppStateProvider';
 import { GlassButton } from './glass/GlassButton';
-import { Badge, Callout, ChoiceCard, StepFooter, StepHeader } from './SetupSteps';
+import { Badge, Callout, ChoiceCard } from './SetupSteps';
 import {
-  BUDGETS, LOCAL_HOWTO, MISSIONS, MISSION_MAX, PROVIDERS, buildQuickstartPatch, costLine,
-  type BudgetId,
+  BUDGETS, LOCAL_HOWTO, MIN_CONTEXT, MISSIONS, PROVIDERS, buildQuickstartPatch, costLine,
+  providerFromKey, startJob, startModel, type BudgetPreset,
 } from '../utils/autopilotQuickstart';
-import { cls, fmtNum, fmtTimeShort } from '../utils/format';
-import { agentsOf, DEFAULT_AGENT_ID } from '@shared/agents';
+import { fmtNum } from '../utils/format';
+import { agentsOf, DEFAULT_AGENT_ID, type McpAgent } from '@shared/agents';
 import { AgentPicker } from './agents/AgentPicker';
 import { userMessage } from '../utils/errors';
 
 /**
- * From nothing to a first Autopilot run, with no other app installed: pick a
- * provider, connect it, pick a mission and a budget, switch on in paper.
+ * From nothing to a first Autopilot run, with no other app installed, in two
+ * screens: get a key, start. Drawn inside a card, so it has no frame of its own.
  *
- * Nothing here writes a setting until the last screen. The AI key is the one
- * exception, and it is the user's explicit "Save & test": it goes to the
- * encrypted store through `aiSetKey`, exactly as on the AI analysis panel.
- * The settings themselves go in ONE `config.update`, built by
- * `buildQuickstartPatch`, which can only say paper.
- *
- * A cloud provider's key is tested only on the button; a local one is
- * checked on arrival, because that is a call to this machine and free.
+ * Nothing here writes a setting until Start. The AI key is the one exception,
+ * and it is the user's own "Save and check": it goes to the encrypted store
+ * through `aiSetKey` and nowhere else, never into a message or a log. The
+ * settings go in ONE `config.update`, built by `buildQuickstartPatch`, which
+ * can only say paper.
  */
 
-const STEPS = 6;
+const infoOf = (id: AiProvider) => PROVIDERS.find((p) => p.id === id)!;
 
-const LOCAL = (p: AiProvider): boolean => p === 'ollama' || p === 'lmstudio';
+/** Who to start with: the one whose key is saved already, else Google. */
+function firstProvider(
+  saved: AiStatus | null, picked: AiProvider | undefined, setUp: boolean, keyFirst: boolean,
+): AiProvider {
+  // `picked` alone proves nothing: a new settings file already names Claude.
+  if (picked && (keyFirst || saved?.keys?.[picked] || (setUp && infoOf(picked).needs === 'local'))) return picked;
+  return PROVIDERS.find((p) => saved?.keys?.[p.id])?.id ?? 'gemini';
+}
+
+/** An agent Autopilot can run as. A deleted or switched-off one would block
+ *  every run, and with one agent left there is no picker to say so. */
+function usableAgent(agents: McpAgent[], wanted: string | undefined): string {
+  const on = agents.filter((a) => a.enabled);
+  return (on.find((a) => a.id === wanted) ?? on.find((a) => a.id === DEFAULT_AGENT_ID) ?? on[0])?.id ?? DEFAULT_AGENT_ID;
+}
 
 export function AutopilotQuickstart({
-  onDone, onSkip, onBackOut,
+  onDone, onBack, startAt,
 }: {
-  onDone?: () => void;
-  onSkip?: () => void;
-  onBackOut?: () => void;
+  /** Autopilot is on and its first run was asked for. */
+  onDone: () => void;
+  onBack: () => void;
+  /** 'key': open on the key, for the AI picked in Settings, saved key or not. */
+  startAt?: 'key';
 }) {
   const { config, refresh } = useApp();
-  const [step, setStep] = useState(0);
-  const [provider, setProvider] = useState<AiProvider>((config?.aiProvider as AiProvider) ?? 'anthropic');
+  const [screen, setScreen] = useState<'loading' | 'key' | 'list' | 'start'>('loading');
+  const [provider, setProvider] = useState<AiProvider>('gemini');
   const [status, setStatus] = useState<AiStatus | null>(null);
   const [draft, setDraft] = useState('');
-  const [replacing, setReplacing] = useState(false);
-  const [checking, setChecking] = useState(false);
-  const [check, setCheck] = useState<AiProviderCheck | null>(null);
-  const [model, setModel] = useState('');
-  const [missionId, setMissionId] = useState(MISSIONS[0].id);
-  const [mission, setMission] = useState(MISSIONS[0].text);
-  const [budgetId, setBudgetId] = useState<BudgetId>('light');
+  const [switched, setSwitched] = useState(false);
+  /** The provider whose key just failed its check: not offered as "saved". */
+  const [badKey, setBadKey] = useState<AiProvider | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [ap, setAp] = useState<AutopilotStatus | null>(null);
-  const [runMsg, setRunMsg] = useState<{ ok: boolean; text: string } | null>(null);
-  const agents = useMemo(() => agentsOf(config), [config]);
-  const [agentId, setAgentId] = useState<string>(config?.autopilotAgentId ?? DEFAULT_AGENT_ID);
+  const [check, setCheck] = useState<AiProviderCheck | null>(null);
+  const [model, setModel] = useState<string | null>(null);
+  const [first] = useState(() => startJob(config));
+  const [missionId, setMissionId] = useState(first.missionId);
+  const [budget, setBudget] = useState<BudgetPreset>(first.budget);
+  const [pickedAgent, setPickedAgent] = useState<string | null>(null);
 
-  const info = PROVIDERS.find((p) => p.id === provider)!;
-  const budget = BUDGETS.find((b) => b.id === budgetId)!;
-  const hasKey = status?.keys?.[provider] ?? false;
+  const info = infoOf(provider);
+  const agents = agentsOf(config);
+  const agentId = pickedAgent ?? usableAgent(agents, config?.autopilotAgentId);
+  const keySaved = (p: AiProvider): boolean => !!status?.keys?.[p] && badKey !== p;
 
-  const loadStatus = useCallback((): void => {
-    window.krypt.terminal.aiStatus().then(setStatus).catch(() => setStatus(null));
-  }, []);
-  useEffect(loadStatus, [loadStatus]);
-
-  const runCheck = useCallback(async (p: AiProvider): Promise<boolean> => {
-    setChecking(true);
-    try {
-      const res = await window.krypt.terminal.aiCheckProvider({ provider: p });
-      setCheck(res);
-      if (res.models?.length) loadStatus();
-      return res.ok;
-    } catch (e) {
-      setCheck({ ok: false, provider: p, message: userMessage(e) });
-      return false;
-    } finally {
-      setChecking(false);
-    }
-  }, [loadStatus]);
-
-  // A new provider: the old check, draft and model belong to the last one.
-  useEffect(() => { setCheck(null); setDraft(''); setReplacing(false); setModel(''); }, [provider]);
-  // Local servers are checked on arrival (a call to this machine, free).
   useEffect(() => {
-    if (step === 1 && LOCAL(provider) && !check && !checking) void runCheck(provider);
-  }, [step, provider, check, checking, runCheck]);
+    let alive = true;
+    window.krypt.terminal.aiStatus().catch(() => null).then((s) => {
+      if (!alive) return;
+      const keyFirst = startAt === 'key';
+      const p = firstProvider(s, config?.aiProvider, !!config?.autopilotEnabled || !!config?.autopilotMission, keyFirst);
+      setStatus(s);
+      setProvider(p);
+      setScreen(!keyFirst && s?.keys?.[p] ? 'start' : 'key');
+    });
+    return () => { alive = false; };
+    // Once, on opening: a later settings change must not move the user around.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
-  const saveKeyAndTest = async (): Promise<void> => {
-    const key = draft.trim();
-    if (!key) return;
-    setBusy(true);
-    try {
-      await window.krypt.terminal.aiSetKey({ provider, key });
-      setDraft('');
-      loadStatus();
-      // A rejected key keeps the box open: the next thing to do is paste the
-      // right one, not read "a key is already saved".
-      setReplacing(!(await runCheck(provider)));
-    } catch (e) {
-      setCheck({ ok: false, provider, message: userMessage(e) });
-    } finally {
-      setBusy(false);
-    }
+  const change = (p: AiProvider): void => {
+    setProvider(p);
+    // The last provider's answer and model mean nothing for this one.
+    setCheck(null);
+    setModel(null);
+    setError(null);
   };
 
-  // The models to offer: what the check listed, else the backend's list. A
-  // local model the check says cannot call tools is shown but disabled:
-  // Autopilot refuses it before a run anyway.
-  const models = useMemo(() => {
-    const listed = check?.ok && check.models?.length ? check.models : (status?.models?.[provider] ?? []);
-    const tools = new Map((check?.modelInfo ?? []).map((m) => [m.id, m.tools]));
-    return listed.slice(0, 60).map((id) => ({ id, tools: tools.get(id) ?? null }));
-  }, [check, status, provider]);
-  const defaultModel = check?.model || status?.models?.[provider]?.[0] || '';
-  const effectiveModel = model || defaultModel;
+  const typed = (value: string): void => {
+    setDraft(value);
+    setError(null);
+    const owner = providerFromKey(value);
+    if (owner && owner !== provider) { change(owner); setSwitched(true); }
+  };
 
-  const turnOn = async (): Promise<void> => {
+  const choose = (p: AiProvider): void => {
+    if (p !== provider) { change(p); setDraft(''); }
+    setSwitched(false);
+    setScreen(keySaved(p) ? 'start' : 'key');
+  };
+
+  /** Goes on when Autopilot could really run on this answer; else says why not. */
+  const judge = (res: AiProviderCheck): void => {
+    setCheck(res);
+    const known = new Map((res.modelInfo ?? []).map((m) => [m.id, m]));
+    if (res.ok && res.tools !== false) {
+      const wanted = startModel(config, provider);
+      const used = known.get(wanted) ?? (res.modelInfo ?? []).find((m) => m.loaded && m.tools !== false);
+      if (provider === 'lmstudio' && used?.context && used.context < MIN_CONTEXT) {
+        setError(`This model was loaded with room for ${fmtNum(used.context)} tokens. Load it again with 16384 or more.`);
+        return;
+      }
+    } else {
+      // The key is good and only the model is not (an old one in Settings):
+      // the user cannot fix that here, so take one that this key can use.
+      const other = info.needs === 'key'
+        ? (status?.models?.[provider] ?? []).find((m) => res.models?.includes(m) && m !== res.model && known.get(m)?.tools !== false)
+        : undefined;
+      if (!other) {
+        if (info.needs === 'key') setBadKey(provider);
+        setError(res.message);
+        return;
+      }
+      setModel(other);
+    }
+    setBadKey((b) => (b === provider ? null : b));
+    setDraft('');
+    setSwitched(false);
+    setScreen('start');
+  };
+
+  const saveAndCheck = async (): Promise<void> => {
+    const key = draft.trim();
+    if (busy || (info.needs === 'key' && !key)) return;
     setBusy(true);
     setError(null);
     try {
-      const patch = buildQuickstartPatch({ provider, model, mission, budget, agentId });
-      await window.krypt.config.update(patch as never);
-      await refresh.state();
-      setStep(5);
+      if (info.needs === 'key') {
+        await window.krypt.terminal.aiSetKey({ provider, key });
+        setStatus((s) => (s ? { ...s, keys: { ...s.keys, [provider]: true } } : s));
+        // Until the check says otherwise, "saved" does not mean "works".
+        setBadKey(provider);
+      }
+      judge(await window.krypt.terminal.aiCheckProvider({ provider }));
     } catch (e) {
-      setError(userMessage(e));
+      // An error is shown on screen, so it must not carry the key along.
+      const text = userMessage(e);
+      setError(key ? text.split(key).join('...') : text);
     } finally {
       setBusy(false);
     }
   };
 
-  // The last screen watches the schedule and the first run.
-  useEffect(() => {
-    if (step !== 5) return undefined;
-    let alive = true;
-    const read = (): void => {
-      window.krypt.terminal.autopilotStatus().then((s) => { if (alive) setAp(s); }).catch(() => {});
-    };
-    read();
-    const t = window.setInterval(read, 3000);
-    return () => { alive = false; window.clearInterval(t); };
-  }, [step]);
+  const wantedModel = model ?? startModel(config, provider);
+  const ownMission = config?.autopilotMission?.trim() ?? '';
+  const mission = MISSIONS.find((m) => m.id === missionId);
 
-  const runNow = async (): Promise<void> => {
-    setRunMsg(null);
+  const start = async (): Promise<void> => {
+    setBusy(true);
+    setError(null);
     try {
-      const r = await window.krypt.terminal.autopilotRunNow();
-      setRunMsg({ ok: r.ok, text: r.message });
-      setAp(await window.krypt.terminal.autopilotStatus());
+      await window.krypt.config.update(buildQuickstartPatch({
+        provider, model: wantedModel, mission: mission?.prompt ?? ownMission, budget, agentId,
+      }));
+      // "Already running" is fine, and a new Autopilot starts by itself within
+      // 30 seconds. Anything else shows on the AI Agents page.
+      void window.krypt.terminal.autopilotRunNow().catch(() => {});
+      await refresh.state();
+      onDone();
     } catch (e) {
-      setRunMsg({ ok: false, text: userMessage(e) });
+      setError(userMessage(e));
+      setBusy(false);
     }
   };
 
-  const back = (): void => { if (step === 0) onBackOut?.(); else setStep((s) => s - 1); };
-  const mode = config?.mcpTradeMode ?? 'paper';
-  const lastRun = ap?.runs?.[0];
+  const back = (to: () => void) => (
+    <button type="button" onClick={to} disabled={busy} className="krypt-btn-ghost">
+      <ArrowLeft className="h-4 w-4" /> Back
+    </button>
+  );
+  const openPage = (): void => { void window.krypt.app.openExternal(info.getUrl); };
+  const failed = error && <div className="mt-3"><Callout tone="error" testId="ai-check-result">{error}</Callout></div>;
 
-  return (
-    <div data-testid="autopilot-quickstart">
-      {step === 0 && (
-        <>
-          <StepHeader
-            step={0} count={STEPS}
-            title="Which AI should run Autopilot?"
-            subtitle="Cloud AIs need an API key and bill you per use. Local AIs run on this computer for free."
-          />
-          <div className="grid gap-2 sm:grid-cols-2">
-            {PROVIDERS.map((p) => (
-              <ChoiceCard
-                key={p.id} testId={`provider-${p.id}`}
-                selected={provider === p.id} onClick={() => setProvider(p.id)}
-                title={<span className="inline-flex items-center gap-1.5">{p.needs === 'local' && <Cpu className="h-3.5 w-3.5" />}{p.name}</span>}
-                badge={p.needs === 'local' ? <Badge>Free</Badge> : (status?.keys?.[p.id] ? <Badge>Key saved</Badge> : <Badge tone="muted">Needs key</Badge>)}
-              >
-                {p.blurb}
-              </ChoiceCard>
-            ))}
-          </div>
-          <StepFooter onBack={onBackOut ? back : undefined} onSkip={onSkip}>
-            <GlassButton variant="primary" onClick={() => setStep(1)} data-testid="qs-next">
-              Continue <ArrowRight className="h-4 w-4" />
-            </GlassButton>
-          </StepFooter>
-        </>
-      )}
+  if (screen === 'loading') {
+    return <p className="text-sm text-krypt-muted" data-testid="autopilot-quickstart">Checking...</p>;
+  }
 
-      {step === 1 && (
-        <>
-          <StepHeader
-            step={1} count={STEPS}
-            title={info.needs === 'local' ? `Start ${info.name} on this computer` : `Connect your ${info.name} key`}
-            subtitle={info.needs === 'local'
-              ? 'No key and no bill. The market data never leaves your computer.'
-              : 'Stored encrypted on this computer, never in settings, never in a log.'}
-          />
-          {info.needs === 'local' ? (
-            <ol className="mb-3 list-decimal space-y-1 pl-5 text-sm text-white/90">
-              {(LOCAL_HOWTO[provider] ?? []).map((s) => <li key={s}>{s}</li>)}
-            </ol>
-          ) : (
-            <div className="space-y-2">
-              {hasKey && !replacing ? (
-                <Callout tone="info" title={`A ${info.name} key is already saved.`}>
-                  <button type="button" className="text-krypt-purple hover:underline" onClick={() => setReplacing(true)}>
-                    Use a different key
-                  </button>
-                </Callout>
-              ) : (
-                <div className="flex gap-2">
-                  <input
-                    data-testid="ai-key-input"
-                    type="password"
-                    value={draft}
-                    autoComplete="off"
-                    spellCheck={false}
-                    placeholder={`Paste your ${info.name} API key (${info.keyHint ?? ''})`}
-                    onChange={(e) => setDraft(e.target.value)}
-                    className="krypt-input min-w-0 flex-1 font-mono"
-                  />
-                  <GlassButton variant="primary" disabled={busy || !draft.trim()} onClick={() => void saveKeyAndTest()} data-testid="ai-key-save">
-                    {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <KeyRound className="h-4 w-4" />} Save &amp; test
-                  </GlassButton>
-                </div>
-              )}
-            </div>
+  if (screen === 'list') {
+    return (
+      <div data-testid="autopilot-quickstart">
+        <div className="grid gap-2 sm:grid-cols-2">
+          {PROVIDERS.map((p) => (
+            <ChoiceCard
+              key={p.id} testId={`provider-${p.id}`}
+              selected={provider === p.id} onClick={() => choose(p.id)}
+              title={<span className="inline-flex items-center gap-1.5">{p.needs === 'local' && <Cpu className="h-3.5 w-3.5" />}{p.name}</span>}
+              badge={p.needs === 'local' ? <Badge>Free</Badge> : (keySaved(p.id) ? <Badge>Key saved</Badge> : <Badge tone="muted">Needs key</Badge>)}
+            >
+              {p.blurb}
+            </ChoiceCard>
+          ))}
+        </div>
+        <div className="mt-4">{back(() => setScreen('key'))}</div>
+      </div>
+    );
+  }
+
+  if (screen === 'key') {
+    const hasText = !!draft.trim();
+    const local = info.needs === 'local';
+    return (
+      <div data-testid="autopilot-quickstart">
+        <h3 className="text-base font-semibold text-white">{info.title}</h3>
+        {info.note && <p className="mt-1 text-xs text-krypt-muted">{info.note}</p>}
+        {switched && <p className="mt-1 text-xs text-krypt-accent" role="status">{info.switched}</p>}
+        <ol className="mt-3 list-decimal space-y-1 pl-5 text-sm text-white/90">
+          {local && (LOCAL_HOWTO[provider] ?? []).map((s) => <li key={s}>{s}</li>)}
+          {provider === 'gemini' && (
+            <>
+              <li>Press the button below and sign in with a Google account.</li>
+              <li>Press Create API key and copy the key.</li>
+              <li>Paste it here.</li>
+            </>
           )}
+          {!local && provider !== 'gemini' && (
+            <>
+              <li>Press the button below and sign in.</li>
+              <li>Make a new key and copy it.</li>
+              <li>Paste it here.</li>
+            </>
+          )}
+        </ol>
+        {local ? (
           <div className="mt-3 flex flex-wrap items-center gap-2">
-            <button type="button" className="krypt-btn-default" onClick={() => void window.krypt.app.openExternal(info.getUrl)}>
+            <GlassButton variant="primary" disabled={busy} onClick={() => void saveAndCheck()} data-testid="ai-check">
+              {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <PlugZap className="h-4 w-4" />} Check
+            </GlassButton>
+            <button type="button" className="krypt-btn-ghost" onClick={openPage}>
               <ExternalLink className="h-4 w-4" /> {info.getLabel}
             </button>
-            {(info.needs === 'local' || hasKey) && (
-              <button type="button" className="krypt-btn-default" disabled={checking} onClick={() => void runCheck(provider)} data-testid="ai-check">
-                {checking ? <Loader2 className="h-4 w-4 animate-spin" /> : <PlugZap className="h-4 w-4" />}
-                {info.needs === 'local' ? 'Check again' : 'Test connection'}
-              </button>
-            )}
           </div>
-          {checking && <p className="mt-2 text-xs text-krypt-muted">Checking… (a free call: it lists models, it doesn&apos;t run one)</p>}
-          {check && (
-            <div className="mt-3">
-              <Callout tone={check.ok ? 'ok' : 'error'} testId="ai-check-result"
-                title={check.ok ? `${info.name} is connected.` : `${info.name} isn't ready yet.`}>
-                {check.message}
-              </Callout>
-            </div>
-          )}
-          {check?.ok && models.length > 0 && (
-            <div className="mt-3">
-              <label className="krypt-label">Model</label>
-              <select
-                value={model}
-                onChange={(e) => setModel(e.target.value)}
-                className="krypt-input"
-              >
-                <option value="">
-                  {provider === 'lmstudio' ? 'Whichever model LM Studio has loaded' : `Recommended: ${defaultModel || 'provider default'}`}
-                </option>
-                {models.map((m) => (
-                  <option key={m.id} value={m.id} disabled={m.tools === false}>
-                    {m.id}{m.tools === false ? ' (cannot use tools)' : ''}
-                    {status?.prices?.[m.id] ? ` · $${status.prices[m.id].inPerMTok}/$${status.prices[m.id].outPerMTok} per M tokens` : ''}
-                  </option>
-                ))}
-              </select>
-              <p className="krypt-help">Autopilot only works through tools, so the model must be able to call them.</p>
-            </div>
-          )}
-          <StepFooter onBack={back} onSkip={onSkip}>
-            <GlassButton variant="primary" disabled={!check?.ok} onClick={() => setStep(2)} data-testid="qs-next">
-              Continue <ArrowRight className="h-4 w-4" />
+        ) : (
+          <form className="mt-3 space-y-3" onSubmit={(e) => { e.preventDefault(); void saveAndCheck(); }}>
+            <GlassButton type="button" variant={hasText ? 'default' : 'primary'} onClick={openPage}>
+              <ExternalLink className="h-4 w-4" />
+              {provider === 'gemini' ? "Open Google's key page" : 'Open the key page'}
             </GlassButton>
-          </StepFooter>
-        </>
-      )}
-
-      {step === 2 && (
-        <>
-          <StepHeader
-            step={2} count={STEPS}
-            title="What should it do each run?"
-            subtitle="Pick a mission. You can edit the words, now or later."
-          />
-          <div className="grid gap-2 sm:grid-cols-2">
-            {MISSIONS.map((m) => (
-              <ChoiceCard
-                key={m.id} testId={`mission-${m.id}`}
-                selected={missionId === m.id}
-                onClick={() => { setMissionId(m.id); setMission(m.text); }}
-                title={m.title}
-              >
-                {m.blurb}
-              </ChoiceCard>
-            ))}
-          </div>
-          <label className="krypt-label mt-3">The mission, in its own words</label>
-          <textarea
-            data-testid="mission-text"
-            value={mission}
-            onChange={(e) => { setMission(e.target.value.slice(0, MISSION_MAX)); setMissionId('custom'); }}
-            rows={5}
-            className="krypt-input resize-y text-xs leading-relaxed"
-          />
-          <p className="krypt-help">
-            A mission is an instruction, not a rail. What actually limits Autopilot: paper mode, no
-            buy without a forecast, an edge that must clear Kalshi&apos;s fee, and your caps.
-          </p>
-          <StepFooter onBack={back} onSkip={onSkip}>
-            <GlassButton variant="primary" disabled={!mission.trim()} onClick={() => setStep(3)} data-testid="qs-next">
-              Continue <ArrowRight className="h-4 w-4" />
-            </GlassButton>
-          </StepFooter>
-        </>
-      )}
-
-      {step === 3 && (
-        <>
-          <StepHeader
-            step={3} count={STEPS}
-            title="How much should it run?"
-            subtitle="These are hard limits, checked before every call. You can change them any time."
-          />
-          <div className="space-y-2">
-            {BUDGETS.map((b) => (
-              <ChoiceCard
-                key={b.id} testId={`budget-${b.id}`}
-                selected={budgetId === b.id} onClick={() => setBudgetId(b.id)}
-                title={b.label}
-                badge={b.id === 'light' ? <Badge>Start here</Badge> : undefined}
-              >
-                <div>{b.blurb}</div>
-                <div className="mt-0.5 text-[11px] text-krypt-dim">
-                  Every {b.intervalMin >= 60 ? `${b.intervalMin / 60} h` : `${b.intervalMin} min`} · up to {b.maxRunsPerDay} runs a day
-                  · {fmtNum(b.dailyTokenBudget)} tokens a day · {b.maxSteps} tool calls a run
-                </div>
-                <div className="mt-0.5 text-[11px] text-white/80">
-                  {costLine({ provider, model: effectiveModel, budget: b, prices: status?.prices })}
-                </div>
-              </ChoiceCard>
-            ))}
-          </div>
-          <StepFooter onBack={back} onSkip={onSkip}>
-            <GlassButton variant="primary" onClick={() => setStep(4)} data-testid="qs-next">
-              Continue <ArrowRight className="h-4 w-4" />
-            </GlassButton>
-          </StepFooter>
-        </>
-      )}
-
-      {step === 4 && (
-        <>
-          <StepHeader
-            step={4} count={STEPS}
-            title="Turn it on, on paper"
-            subtitle="Paper means real Kalshi order books and imaginary money. This never turns on live trading."
-          />
-          <dl className="grid grid-cols-[auto,1fr] gap-x-4 gap-y-1.5 rounded-xl border border-krypt-border bg-krypt-surface2 p-3 text-xs">
-            <dt className="text-krypt-muted">AI</dt>
-            <dd className="text-white">{info.name} · <span className="font-mono">{effectiveModel || 'default'}</span></dd>
-            <dt className="text-krypt-muted">Mission</dt>
-            <dd className="text-white">{MISSIONS.find((m) => m.id === missionId)?.title ?? 'Your own'}</dd>
-            <dt className="text-krypt-muted">Budget</dt>
-            <dd className="text-white">
-              {budget.label}: up to {budget.maxRunsPerDay} runs and {fmtNum(budget.dailyTokenBudget)} tokens a day
-            </dd>
-            <dt className="text-krypt-muted">Cost</dt>
-            <dd className="text-white">{costLine({ provider, model: effectiveModel, budget, prices: status?.prices })}</dd>
-            <dt className="text-krypt-muted">Trading</dt>
-            <dd className="text-white">Paper (imaginary money)</dd>
-          </dl>
-          {agents.length > 1 && (
-            <div className="mt-3">
-              <AgentPicker
-                agents={agents} value={agentId} onChange={setAgentId} testId="qs-agent"
-                hint="Autopilot follows this agent's guide and is held to its rules. Its forecasts count on that agent's record."
+            <div className="flex gap-2">
+              <input
+                data-testid="ai-key-input"
+                type="password"
+                value={draft}
+                autoComplete="off"
+                spellCheck={false}
+                disabled={busy}
+                aria-label="Paste your key here"
+                placeholder="Paste your key here"
+                onChange={(e) => typed(e.target.value)}
+                className="krypt-input min-w-0 flex-1 font-mono"
               />
+              <GlassButton type="submit" variant={hasText ? 'primary' : 'default'} disabled={busy || !hasText} data-testid="ai-key-save">
+                {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <KeyRound className="h-4 w-4" />} Save and check
+              </GlassButton>
             </div>
-          )}
-          <div className="mt-3 space-y-2">
-            {mode === 'live' && (
-              <Callout tone="warn" title="Agent trading is LIVE right now." testId="qs-live-warning">
-                Autopilot uses the same trading mode as your connected agents, so this switches ALL
-                agents back to Paper. You can switch live back on from the AI Agents page.
-              </Callout>
-            )}
-            {mode === 'off' && (
-              <Callout tone="info">Agent trading is off right now. This sets it to Paper.</Callout>
-            )}
-            {info.needs === 'key' && (
-              <Callout tone="info">
-                Each run is billed to your {info.name} account. Autopilot stops for the day when it
-                reaches the budget above.
-              </Callout>
-            )}
-            {error && <Callout tone="error">{error}</Callout>}
-          </div>
-          <StepFooter onBack={back} onSkip={onSkip} skipLabel="Not now">
-            <GlassButton variant="primary" disabled={busy} onClick={() => void turnOn()} data-testid="qs-turn-on">
-              {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Power className="h-4 w-4" />} Turn on Autopilot (paper)
-            </GlassButton>
-          </StepFooter>
-        </>
-      )}
-
-      {step === 5 && (
-        <>
-          <StepHeader step={5} count={STEPS} title="Autopilot is on" subtitle="It runs on paper, on its schedule, inside its budget." />
-          <div className="space-y-2" data-testid="qs-done">
-            <Callout tone="ok" title="Switched on, paper mode.">
-              {ap?.running
-                ? `Running now: step ${ap.step}.`
-                : ap?.nextRunAt
-                  ? `First scheduled run around ${fmtTimeShort(ap.nextRunAt)}. Or run it now and watch.`
-                  : 'Run it now to see what it does.'}
-            </Callout>
-            {ap?.blockedReason && <Callout tone="warn">Next run will not start: {ap.blockedReason}</Callout>}
-            {runMsg && <Callout tone={runMsg.ok ? 'info' : 'warn'}>{runMsg.text}</Callout>}
-            {lastRun && (
-              <div className="rounded-xl border border-krypt-border bg-krypt-surface2 p-3 text-xs">
-                <div className="mb-1 flex items-center gap-2 text-krypt-muted">
-                  <span className={cls('uppercase tracking-wider', lastRun.status === 'error' ? 'text-krypt-loss' : lastRun.status === 'running' ? 'text-krypt-purple' : 'text-krypt-win')}>
-                    {lastRun.status}
-                  </span>
-                  <span>{fmtTimeShort(lastRun.startedAt)}</span>
-                  <span>{lastRun.steps} tool calls</span>
-                </div>
-                <p className="line-clamp-6 whitespace-pre-wrap text-white/85">
-                  {lastRun.error ?? (lastRun.summary || 'Working…')}
-                </p>
-              </div>
-            )}
-          </div>
-          <StepFooter>
-            <button type="button" className="krypt-btn-default" disabled={!!ap?.running} onClick={() => void runNow()} data-testid="qs-run-now">
-              {ap?.running ? <Loader2 className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />} Run now
+            <p className="text-xs text-krypt-dim">The key stays encrypted on this computer.</p>
+          </form>
+        )}
+        {busy && <p className="mt-2 text-xs text-krypt-muted" role="status">{local ? 'Checking...' : 'Checking the key...'}</p>}
+        {failed}
+        <div className="mt-4 flex flex-wrap items-center gap-x-4 gap-y-2">
+          {back(onBack)}
+          {keySaved(provider) && (
+            <button type="button" className="text-xs text-krypt-accent hover:underline" onClick={() => setScreen('start')} data-testid="qs-use-saved">
+              Use the saved key
             </button>
-            <GlassButton variant="primary" onClick={() => onDone?.()} data-testid="qs-done-btn">
-              Done <ArrowRight className="h-4 w-4" />
-            </GlassButton>
-          </StepFooter>
-        </>
+          )}
+          <button type="button" disabled={busy} className="text-xs text-krypt-accent hover:underline" onClick={() => { setError(null); setScreen('list'); }} data-testid="qs-other-provider">
+            {provider === 'gemini' ? 'Use Claude, OpenAI, OpenRouter or a model on this computer' : 'Use another AI'}
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  const tools = new Map((check?.modelInfo ?? []).map((m) => [m.id, m.tools]));
+  const listed = check?.models?.length ? check.models : (status?.models?.[provider] ?? []);
+  const models = [...new Set([...(wantedModel ? [wantedModel] : []), ...listed.slice(0, 60)])];
+  return (
+    <div data-testid="autopilot-quickstart">
+      <h3 className="text-base font-semibold text-white">Ready to start</h3>
+      <p className="mt-2 text-sm text-white/90">
+        Up to {budget.maxRunsPerDay} times a day, {info.name} reads a few markets, writes forecasts and may place practice orders.
+      </p>
+      <p className="mt-1 text-sm text-white/90">Krypt Trader must stay open.</p>
+      {config?.autopilotAgentId && agentId !== config.autopilotAgentId && pickedAgent === null && (
+        <p className="mt-1 text-sm text-krypt-warn" data-testid="qs-agent-changed">
+          It will run as {agents.find((a) => a.id === agentId)?.name}, because its own agent is switched off or gone.
+        </p>
       )}
+      <details className="mt-3 text-xs text-krypt-muted" data-testid="qs-change">
+        <summary className="cursor-pointer select-none transition-colors hover:text-white">Change</summary>
+        <div className="mt-3 grid gap-3 sm:grid-cols-2">
+          <label className="block">
+            <span className="krypt-label">Job</span>
+            <select value={missionId} onChange={(e) => setMissionId(e.target.value)} className="krypt-input" data-testid="qs-job">
+              {ownMission && !MISSIONS.some((m) => m.prompt === ownMission) && <option value="own">Your own</option>}
+              {MISSIONS.map((m) => <option key={m.id} value={m.id}>{m.title}</option>)}
+            </select>
+            {mission && <span className="krypt-help block">{mission.blurb}</span>}
+          </label>
+          <label className="block">
+            <span className="krypt-label">How much it works</span>
+            <select
+              value={budget.id} className="krypt-input" data-testid="qs-budget"
+              onChange={(e) => setBudget([...BUDGETS, first.budget].find((b) => b.id === e.target.value)!)}
+            >
+              {first.budget.id === 'own' && <option value="own">Your own</option>}
+              {BUDGETS.map((b) => <option key={b.id} value={b.id}>{b.label}</option>)}
+            </select>
+            <span className="krypt-help block">{budget.blurb}</span>
+          </label>
+          <label className="block">
+            <span className="krypt-label">Model</span>
+            <select value={wantedModel} onChange={(e) => setModel(e.target.value)} className="krypt-input" data-testid="qs-model">
+              {/* Claude has no "whatever the engine takes": that is its dearest model. */}
+              {provider !== 'anthropic' && (
+                <option value="">
+                  {provider === 'lmstudio' ? 'Whichever model LM Studio has loaded'
+                    : `Recommended: ${status?.models?.[provider]?.[0] ?? 'provider default'}`}
+                </option>
+              )}
+              {models.map((m) => (
+                <option key={m} value={m} disabled={tools.get(m) === false}>
+                  {m}{tools.get(m) === false ? ' (cannot use tools)' : ''}
+                </option>
+              ))}
+            </select>
+          </label>
+          {agents.length > 1 && (
+            <AgentPicker agents={agents} value={agentId} onChange={setPickedAgent} testId="qs-agent" label="Run as" />
+          )}
+        </div>
+      </details>
+      {config?.mcpTradeMode === 'live' && (
+        <div className="mt-3">
+          <Callout tone="warn" testId="qs-live-warning">
+            Agent trading is LIVE now. Starting this puts every agent back on practice money.
+          </Callout>
+        </div>
+      )}
+      {failed}
+      <p className="mt-4 text-xs text-krypt-muted" data-testid="qs-cost">
+        {costLine({ provider, model: wantedModel, budget, prices: status?.prices })}
+      </p>
+      <div className="mt-2 flex flex-wrap items-center gap-3">
+        <GlassButton variant="primary" disabled={busy} onClick={() => void start()} data-testid="qs-turn-on">
+          {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Power className="h-4 w-4" />} Start
+        </GlassButton>
+        {back(() => { setError(null); setScreen('key'); })}
+      </div>
     </div>
   );
 }

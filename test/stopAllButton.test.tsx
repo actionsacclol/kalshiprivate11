@@ -41,3 +41,14 @@ describe('Stop all', () => {
     expect(toast.error).toHaveBeenCalledWith(expect.stringMatching(/did not confirm/));
   });
 });
+
+describe('Stop all with nothing running', () => {
+  it('stays in the bar, disabled, so the bar does not jump and the button can be found', () => {
+    const before = app.value;
+    app.value = { config: { enableTrading: false, crypto15mEnabled: false } };
+    (window as any).krypt = { trading: { stopAll: vi.fn() }, config: { update: vi.fn() } };
+    render(<StopAllButton />);
+    expect((screen.getByText('Stop all').closest('button') as HTMLButtonElement).disabled).toBe(true);
+    app.value = before;
+  });
+});

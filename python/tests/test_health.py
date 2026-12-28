@@ -43,7 +43,7 @@ def test_paper_without_a_key_is_not_a_fault():
     assert r["status"] == "ok" and r["network"] is False
     assert "does not need one" in r["detail"]
     r = health.check_kalshi("paper", present=True, auth_ok=True)
-    assert r["status"] == "ok" and not r["tested"] and "nothing is signed" in r["detail"]
+    assert r["status"] == "ok" and not r["tested"] and "no request is signed" in r["detail"]
 
 
 def test_kalshi_local_state_is_not_dressed_up_as_a_test():

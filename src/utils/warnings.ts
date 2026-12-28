@@ -1,6 +1,7 @@
 import type { AccountSnapshot, TraderConfig } from '@shared/types';
+import type { SettingsTab } from './settingsTab';
 import type { PageId } from '../App';
-import { fmtPct, fmtUsd } from './format';
+import { fmtShare, fmtUsd } from './format';
 
 export interface TradeWarning {
   id: string;
@@ -8,6 +9,8 @@ export interface TradeWarning {
   severity: 'block' | 'warn';
   message: string;
   page?: PageId;
+  /** The Settings tab the fix is on. */
+  tab?: SettingsTab;
   fixLabel?: string;
 }
 
@@ -49,24 +52,27 @@ export function computeTradeWarnings(
   const toSettings = { page: 'settings' as PageId, fixLabel: 'Open Settings' };
 
   // ── Signal sources / whitelists that can never pass ───────────────────────
-  if (!config.tradeWhales && !config.tradeMomentum && !config.tradeConvergence) {
-    out.push({ id: 'no-sources', severity: 'block', ...toSettings,
-      message: 'No signal sources are on — turn on Whales or Momentum, or nothing can ever trade.' });
+  // Only while the bot is switched on: both switches are off on a new install,
+  // and a red "nothing can ever trade" on the first screen read as a broken
+  // app. Paused, the Dashboard says it in its own sentence.
+  if (config.enableTrading && !config.tradeWhales && !config.tradeMomentum && !config.tradeConvergence) {
+    out.push({ id: 'no-sources', severity: 'block', ...toSettings, tab: 'signals',
+      message: 'The main bot follows no signals yet. Turn on whale or momentum signals in Settings, under Bot signals.' });
   }
   if (isEmptyArr(config.allowedCategories)) {
-    out.push({ id: 'no-categories', severity: 'block', ...toSettings,
+    out.push({ id: 'no-categories', severity: 'block', ...toSettings, tab: 'signals',
       message: 'No categories are enabled — every signal gets filtered out. Enable at least one category.' });
   }
   if (config.tradeWhales && isEmptyArr(config.allowedWhaleCategories)) {
-    out.push({ id: 'no-whale-cats', severity: 'block', ...toSettings,
+    out.push({ id: 'no-whale-cats', severity: 'block', ...toSettings, tab: 'signals',
       message: 'Whale trading is on but its category list is empty — no whale signal can pass.' });
   }
   if (config.tradeMomentum && isEmptyArr(config.allowedMomentumCategories)) {
-    out.push({ id: 'no-mom-cats', severity: 'block', ...toSettings,
+    out.push({ id: 'no-mom-cats', severity: 'block', ...toSettings, tab: 'signals',
       message: 'Momentum is on but its category list is empty — no momentum signal can pass.' });
   }
   if (config.tradeMomentum && isEmptyArr(config.allowedMomentumSignalTypes)) {
-    out.push({ id: 'no-mom-types', severity: 'block', ...toSettings,
+    out.push({ id: 'no-mom-types', severity: 'block', ...toSettings, tab: 'signals',
       message: 'Momentum is on but no signal types are allowed — momentum can never trade.' });
   }
 
@@ -101,7 +107,7 @@ export function computeTradeWarnings(
   const c15max = config.crypto15mEntryMax;
   if (config.crypto15mEnabled && c15thr != null && c15max != null && c15thr > c15max) {
     out.push({ id: 'c15-window', severity: 'block', page: 'crypto15m', fixLabel: 'Open 15m',
-      message: `15m entry is impossible: the favorite must be ≥ ${Math.round(c15thr * 100)}¢ yet cost ≤ ${Math.round(c15max * 100)}¢. Raise "Entry max" to at least the threshold.` });
+      message: `15m entry is impossible: the favorite must be ≥ ${Math.round(c15thr * 100)}¢ yet cost ≤ ${Math.round(c15max * 100)}¢. Raise "Skip above" to at least the threshold.` });
   }
 
   // ── Balance vs sizing dead zone (only when actually trading) ──────────────
@@ -125,7 +131,7 @@ export function computeTradeWarnings(
       } else if (bal * config.maxSizeFraction < MIN_ORDER_USD) {
         const needPct = Math.ceil((MIN_ORDER_USD / bal) * 100);
         out.push({ id: 'sizing-never', severity: 'block', ...toSettings,
-          message: `At your sizing (≤${fmtPct(config.maxSizeFraction * 100, 0)}), no trade on ${fmtUsd(bal)} reaches the ${fmtUsd(MIN_ORDER_USD)} minimum order — nothing will place. Raise sizing to ~${needPct}%+ or add funds.` });
+          message: `At your sizing (≤${fmtShare(config.maxSizeFraction * 100, 0)}), no trade on ${fmtUsd(bal)} reaches the ${fmtUsd(MIN_ORDER_USD)} minimum order — nothing will place. Raise sizing to ~${needPct}%+ or add funds.` });
       } else if (bal * config.minSizeFraction < MIN_ORDER_USD) {
         out.push({ id: 'sizing-weak', severity: 'warn', ...toSettings,
           message: `Low-edge trades won't place on ${fmtUsd(bal)} — they'd size under the ${fmtUsd(MIN_ORDER_USD)} minimum. Only stronger-edge signals will trade until you raise sizing or add funds.` });

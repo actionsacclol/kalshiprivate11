@@ -1,6 +1,6 @@
 import { app, BrowserWindow, clipboard, dialog, ipcMain, shell } from 'electron';
 import * as os from 'node:os';
-import { closeSync, existsSync, openSync, readSync, statSync, writeFileSync } from 'node:fs';
+import { readFileSync, closeSync, existsSync, openSync, readSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type {
   ActionResult,
@@ -30,16 +30,17 @@ import {
   MAIN_EXCLUDE, isCrypto15mKey, cleanPositionFilter, cleanSignalFilter, cleanBotRunsArgs,
   cleanSinceHours, cleanBacktestArgs, cleanC15HistoryArgs, cleanScriptId, cleanScriptCode,
   cleanScriptSave, cleanScriptBacktestArgs, cleanTurbineLibraryArgs, cleanOptimizeArgs,
+  cleanBrainId, cleanBrainList, cleanBrainNote,
   cleanMarketUrlArgs, removedAgentIds,
 } from './system/sanitize';
-import {
-  codexConfigDir, existingClaudeDesktopDirs, installClaudeDesktop, installCodex, installJsonApp,
-  jsonAppDir, JSON_APPS, type PathEnv,
-} from './system/agent-config';
-import { MCP_CLIENTS, type McpClient } from '../shared/market';
+import { configDir, connectApp, disconnectApp, isFound, serverNameIn, type PathEnv } from './system/agent-config';
+import { AiConnections } from './system/ai-connections';
+import { aiAppName, isAiApp, isConfigTarget, sameEntry, type AiAppId } from '../shared/aiApps';
+import type { McpSeen } from '../shared/market';
 import { stopAllPatch } from '../shared/stopAll';
 import { checkKalshiKeys } from '../shared/kalshiKeys';
-import { encodeRpcError } from '../shared/errors';
+import { gateStep } from '../shared/kalshiGate';
+import { encodeRpcError, UNCONFIRMED } from '../shared/errors';
 import { ONBOARDING_REVISION } from '../shared/onboarding';
 
 /** What a stopped backend says, per action. There is no Start button on the
@@ -202,6 +203,50 @@ function broadcastState(state: AppState): void {
   }
 }
 
+// Every link the app opens goes through openExternalGated: the renderer's
+// openExternal, and the window's own link handlers in main.ts. The rule and
+// the reason are in shared/kalshiGate.ts. A page of Kalshi's website that
+// would open for somebody with no Kalshi account is held here while the
+// window asks; the renderer answers with a word and never sees the link.
+let heldKalshiLink: string | null = null;
+
+function rememberKalshiAccount(): void {
+  const cur = store.get();
+  if (cur.kalshiAccountKnown) return;
+  broadcastState(store.save({ ...cur, kalshiAccountKnown: true }));
+}
+
+async function kalshiAccountKnown(): Promise<boolean> {
+  const cur = store.get();
+  if (cur.kalshiAccountKnown) return true;
+  // An install from before this question existed: a Live account or a saved
+  // key is the answer, and is never asked for.
+  let known = cur.config.accountMode === 'live';
+  if (!known && pythonBackend.isRunning()) {
+    try {
+      const all = await pythonBackend.request('credentialStatus', {}, 1500) as any;
+      const key = all?.production ?? all;
+      known = !!(key?.hasApiKey && key?.hasRsaKey);
+    } catch { /* no answer is not a yes: the user is asked */ }
+  }
+  if (known) rememberKalshiAccount();
+  return known;
+}
+
+export async function openExternalGated(url: unknown): Promise<void> {
+  if (typeof url !== 'string' || !/^(https?|mailto):/i.test(url)) return;
+  let step = gateStep(url, getReferralUrl(), false);
+  if (step === 'ask' && await kalshiAccountKnown()) step = 'open';
+  if (step !== 'ask') {
+    await shell.openExternal(url);
+    return;
+  }
+  const win = BrowserWindow.getAllWindows().find((w) => !w.isDestroyed());
+  if (!win) return;
+  heldKalshiLink = url;
+  win.webContents.send('kalshi:askAccount');
+}
+
 function genId(): string {
   return `p_${Date.now().toString(36)}_${Math.floor(Math.random() * 1e6).toString(36)}`;
 }
@@ -218,6 +263,12 @@ type PushResult = 'ok' | 'not_running' | 'failed';
  * other push must never prune (a reset once sent a Default-only list and
  * every named agent's token was deleted with it).
  */
+/** Settings that decide whether, and how much, real money can be spent. */
+const MONEY_KEYS: ReadonlyArray<keyof TraderConfig> = [
+  'accountMode', 'mcpEnabled', 'mcpTradeMode', 'mcpAgents', 'mcpLiveApproval', 'autopilotEnabled',
+  'mcpMaxOrderUsd', 'mcpDailySpendUsd', 'mcpMaxPositions', 'mcpDailyLossUsd',
+];
+
 async function pushConfigToBackend(opts: { pruneAgentTokens?: boolean } = {}): Promise<PushResult> {
   if (!pythonBackend.isRunning()) return 'not_running';
   const state = store.get();
@@ -235,9 +286,21 @@ async function pushConfigToBackend(opts: { pruneAgentTokens?: boolean } = {}): P
 export function registerIpc(): void {
   ipcMain.handle('app:version', () => app.getVersion());
   ipcMain.handle('app:openExternal', async (_e, url: string) => {
-    if (typeof url === 'string' && /^(https?|mailto):/i.test(url)) {
-      await shell.openExternal(url);
+    await openExternalGated(url);
+  });
+  ipcMain.handle('kalshi:account', async (_e, answer: unknown) => {
+    if (answer === 'new') {
+      // The held link stays: after signing up, "My account is ready" carries
+      // on to the page that was asked for. Opening the sign-up page is not a
+      // yes; only an answer or a saved key is.
+      await shell.openExternal(getReferralUrl());
+      return;
     }
+    const held = heldKalshiLink;
+    heldKalshiLink = null;
+    if (answer !== 'have') return;
+    rememberKalshiAccount();
+    if (held) await shell.openExternal(held);
   });
   // Argument-free on purpose. This used to be showItemInFolder(any path the
   // renderer sent), which let the renderer point Explorer anywhere. The one
@@ -294,9 +357,15 @@ export function registerIpc(): void {
     clearActiveMarkersForPatch(patch);
     const next = store.get();
     broadcastState(next);
-    await pushConfigToBackend({
+    const push = await pushConfigToBackend({
       pruneAgentTokens: 'mcpAgents' in patch && removedAgentIds(before, next.config.mcpAgents).length > 0,
     });
+    // "Back to paper", an agent or Autopilot switched off, a lower cap: with no
+    // answer from the engine these looked done while it went on with the old ones.
+    if (push === 'failed' && MONEY_KEYS.some((k) => k in patch)) {
+      throw new Error(encodeRpcError(
+        'Saved, but the engine did not confirm it. It may still use the old settings. Press Restart at the top.', UNCONFIRMED));
+    }
     return next.config;
   });
   // config:replace is gone: nothing called it, and it was the one config
@@ -495,6 +564,7 @@ export function registerIpc(): void {
     if (!chk.ok) return err(chk.issues.map((i) => i.message).join(' '));
     try {
       await pythonBackend.request('setCredentials', { apiKey: chk.keyId, rsaPem: chk.pem });
+      rememberKalshiAccount();
       return ok();
     } catch (e: any) {
       return err(`${e?.message || e}`);
@@ -607,10 +677,16 @@ export function registerIpc(): void {
     }
   });
 
-  ipcMain.handle('app:factoryReset', async () => {
+  ipcMain.handle('app:factoryReset', async (_e, opts?: unknown) => {
     if (!pythonBackend.isRunning()) return err(NOT_RUNNING);
+    // Literal true only: it skips the copy that makes a reset survivable.
+    const withoutCopy = (opts as { withoutCopy?: unknown } | null | undefined)?.withoutCopy === true;
     try {
-      const data = await pythonBackend.request('factoryReset', {}) as any;
+      // The copy it takes first can be hundreds of MB.
+      const data = await pythonBackend.request('factoryReset', { withoutCopy }, 300_000) as any;
+      if (data?.copyFailed) {
+        return { ok: false, message: data.message, data: { deleted: {}, copyFailed: true } };
+      }
       const total = Object.values(data?.deleted || {}).reduce(
         (a: number, b: any) => a + (Number(b) || 0), 0,
       );
@@ -707,11 +783,32 @@ export function registerIpc(): void {
   });
   ipcMain.handle('crypto15m:backtest', async (_e, args?: unknown) => {
     if (!pythonBackend.isRunning()) return null;
-    return await pythonBackend.request('c15Backtest', cleanBacktestArgs(args, configKeys()));
+    // Two months of always-on recording takes longer than the default 30s.
+    const source = (args as { source?: unknown } | undefined)?.source === 'history' ? 'history' : 'recorded';
+    return await pythonBackend.request('c15Backtest', { ...cleanBacktestArgs(args, configKeys()), source }, 300_000);
+  });
+  ipcMain.handle('crypto15m:realityCheck', async (_e, args?: unknown) => {
+    if (!pythonBackend.isRunning()) return null;
+    const { sinceDays } = cleanBacktestArgs(args, configKeys());
+    return await pythonBackend.request('realityCheck', { sinceDays }, 300_000);
+  });
+  ipcMain.handle('backtest:historyStatus', async () => {
+    if (!pythonBackend.isRunning()) return null;
+    return await pythonBackend.request('historyStatus', {});
+  });
+  ipcMain.handle('backtest:historyStart', async (_e, args?: unknown) => {
+    if (!pythonBackend.isRunning()) return null;
+    const asked = (args as { kind?: unknown } | undefined)?.kind;
+    const kind = asked === 'moments' || asked === 'trades' ? asked : 'markets';
+    return await pythonBackend.request('historyStart', { ...cleanBacktestArgs(args, configKeys()), kind }, 120_000);
+  });
+  ipcMain.handle('backtest:historyStop', async () => {
+    if (!pythonBackend.isRunning()) return null;
+    return await pythonBackend.request('historyStop', {});
   });
   ipcMain.handle('main:backtest', async (_e, args?: unknown) => {
     if (!pythonBackend.isRunning()) return null;
-    return await pythonBackend.request('mainBacktest', cleanBacktestArgs(args, configKeys()));
+    return await pythonBackend.request('mainBacktest', cleanBacktestArgs(args, configKeys()), 120_000);
   });
   ipcMain.handle('crypto15m:history', async (_e, args?: unknown) => {
     if (!pythonBackend.isRunning()) return null;
@@ -761,7 +858,30 @@ export function registerIpc(): void {
     const clean = cleanScriptBacktestArgs(args, configKeys());
     if (!clean) throw new Error('No such script to backtest.');
     // Script replays chew through the same tick corpus as config replays.
-    return await pythonBackend.request('scriptBacktest', clean, 120_000);
+    return await pythonBackend.request('scriptBacktest', clean, 300_000);
+  });
+  // ─── The Brain (saved notes about strategies, and the log of tests) ───
+  ipcMain.handle('brain:list', async (_e, args?: unknown) => {
+    if (!pythonBackend.isRunning()) return null;
+    return await pythonBackend.request('brainList', cleanBrainList(args));
+  });
+  ipcMain.handle('brain:save', async (_e, note: unknown) => {
+    if (!pythonBackend.isRunning()) backendDown('save this note');
+    const clean = cleanBrainNote(note);
+    if (!clean) throw new Error('That note could not be saved: it needs a title and one of the four kinds.');
+    return await pythonBackend.request('brainSave', clean);
+  });
+  ipcMain.handle('brain:delete', async (_e, id: unknown) => {
+    if (!pythonBackend.isRunning()) backendDown('delete this note');
+    const nid = cleanBrainId(id);
+    if (nid === null) throw new Error('No such note.');
+    return await pythonBackend.request('brainDelete', { id: nid });
+  });
+  ipcMain.handle('brain:pin', async (_e, id: unknown, on: unknown) => {
+    if (!pythonBackend.isRunning()) backendDown('pin this note');
+    const nid = cleanBrainId(id);
+    if (nid === null) throw new Error('No such note.');
+    return await pythonBackend.request('brainPin', { id: nid, on: on === true });
   });
   ipcMain.handle('scripts:contextPack', async () => {
     if (!pythonBackend.isRunning()) backendDown('build the AI context pack');
@@ -804,11 +924,21 @@ export function registerIpc(): void {
     // default 30s so a big DB / long window can't trip the RPC timeout.
     return await pythonBackend.request('coinOptimize', clean, 120_000);
   });
-  ipcMain.handle('backtest:export', async () => {
+  ipcMain.handle('backtest:export', async (_e, opts?: unknown) => {
     if (!pythonBackend.isRunning()) return null;
-    const r = await pythonBackend.request('exportResearch', {}) as { dir?: string } | null;
+    const tape = (opts as { tape?: unknown } | null | undefined)?.tape === true;
+    const r = await pythonBackend.request('exportResearch', { tape }, 300_000) as { dir?: string } | null;
     if (r?.dir) shell.showItemInFolder(r.dir);
     return r;
+  });
+  ipcMain.handle('orderSpeed:get', async () => {
+    if (!pythonBackend.isRunning()) return null;
+    return await pythonBackend.request('orderSpeed', {});
+  });
+  // Five orders and five cancels, each with its own timeout and retries.
+  ipcMain.handle('orderSpeed:test', async () => {
+    if (!pythonBackend.isRunning()) return null;
+    return await pythonBackend.request('orderSpeedTest', {}, 120_000);
   });
   ipcMain.handle('backtest:collection', async () => {
     if (!pythonBackend.isRunning()) return null;
@@ -935,11 +1065,46 @@ function agentPathEnv(): PathEnv {
     codexHome: process.env.CODEX_HOME,
     xdgConfigHome: process.env.XDG_CONFIG_HOME,
     claudeConfigDir: process.env.CLAUDE_CONFIG_DIR,
+    copilotHome: process.env.COPILOT_HOME,
   };
 }
 
-const isMcpClient = (c: unknown): c is McpClient =>
-  typeof c === 'string' && (MCP_CLIENTS as readonly string[]).includes(c);
+/** Which AI app holds an entry of ours (ai-connections.json; never a token). */
+let connections: AiConnections | null = null;
+const aiConnections = (): AiConnections =>
+  (connections ??= new AiConnections(join(app.getPath('userData'), 'ai-connections.json')));
+
+/** An agent client connected or called: main.ts relays it here. */
+export function noteAgentSeen(event: { client?: unknown; agentId?: unknown }): void {
+  const app = aiConnections().seen(event?.client, event?.agentId);
+  const agentId = app ? cleanAgentIdArg(event.agentId) : null;
+  if (!app || !agentId) return;
+  // It just came in with a token that works, so its entry is today's.
+  appEntry(app, agentId).then((entry) => {
+    const server = serverNameIn(app, entry);
+    if (!server || aiConnections().get(app, agentId)) return;
+    aiConnections().added(app, agentId, server, entry);
+    aiConnections().seen(event.client, agentId);
+  }, () => { /* the engine stopped: next time */ });
+}
+
+/** The entry an app's config file gets, token included: it stays in main. */
+async function appEntry(client: AiAppId, agentId: string): Promise<string> {
+  const r = await pythonBackend.request<{ text: string }>('mcpClientConfig', { client, agentId, form: 'file' }, 20_000);
+  return r.text;
+}
+
+/** Null once the agent server listens. A port another program holds fails
+ *  quietly, and "Added" for a server nobody can reach was a dead end. */
+async function serverProblem(): Promise<string | null> {
+  for (let i = 0; i < 10; i++) {
+    const { server } = await pythonBackend.request<McpSeen>('mcpSeen', { start: true }, 10_000);
+    if (!server || server.running) return null;
+    if (server.error) return server.error;
+    await new Promise((r) => { setTimeout(r, 300); });
+  }
+  return 'The agent server did not start. AI Agents, Connection shows why.';
+}
 
 function readWatchlist(): string[] {
   return store.get().terminalWatchlist ?? [];
@@ -1220,8 +1385,8 @@ function registerTerminalIpc(): void {
   });
   ipcMain.handle('mcp:copyConfig', async (_e, args?: { client?: string; agentId?: string }) => {
     if (!pythonBackend.isRunning()) backendDown('reach your AI agents');
-    const client = isMcpClient(args?.client) ? args.client : null;
-    if (!client) throw new Error('Unknown MCP client.');
+    const client = isConfigTarget(args?.client) ? args.client : null;
+    if (!client) throw new Error('Unknown AI app.');
     const agentId = cleanAgentIdArg(args?.agentId);
     if (!agentId) throw new Error('Unknown agent.');
     const res = await pythonBackend.request<{ text: string }>(
@@ -1229,52 +1394,76 @@ function registerTerminalIpc(): void {
     clipboard.writeText(res.text);
     return { ok: true };
   });
-  // One click instead of a hand-merge into a hidden file. Main gets the
-  // snippet from the backend exactly as copyConfig does (token included),
-  // merges it into the client's own config file with a timestamped backup
-  // first, and hands the renderer words and file paths — never the text.
-  ipcMain.handle('mcp:installConfig', async (_e, args?: { client?: string; agentId?: string }) => {
-    if (!pythonBackend.isRunning()) backendDown('add the agent to that app');
-    const client = isMcpClient(args?.client) ? args.client : null;
-    if (!client) throw new Error('That app can\'t be set up in one click. Use Copy config instead.');
+  // The AI apps on this computer and whether each holds a working entry for
+  // this agent. Looks for folders; opens no other app's file.
+  ipcMain.handle('mcp:apps', async (_e, args?: { agentId?: string }) => {
+    if (!pythonBackend.isRunning()) backendDown('look for your AI apps');
     const agentId = cleanAgentIdArg(args?.agentId);
     if (!agentId) throw new Error('Unknown agent.');
-    // Claude Code's copied config is a terminal command; for one click the
-    // backend gives the JSON entry that command would have written.
-    const res = await pythonBackend.request<{ text: string }>(
-      'mcpClientConfig', { client, agentId, ...(client === 'claude-code' ? { form: 'file' } : {}) }, 20_000);
     const env = agentPathEnv();
-    const out = client === 'claude-desktop'
-      ? installClaudeDesktop(env, res.text)
-      : client === 'codex' || client === 'chatgpt'
-        // ChatGPT desktop reads Codex's config.toml: same file, same block.
-        ? installCodex(env, res.text, new Date(), client === 'chatgpt' ? 'ChatGPT' : 'Codex')
-        : installJsonApp(client, env, res.text);
+    return await aiConnections().list(agentId, (id) => isFound(id, env), (id) => appEntry(id, agentId));
+  });
+  // One click instead of a hand-merge into a hidden file. The renderer gets
+  // words back, never the entry or a path.
+  const changeApp = async (args: { client?: string; agentId?: string } | undefined, connect: boolean) => {
+    if (!pythonBackend.isRunning()) backendDown('set up that app');
+    const client = isAiApp(args?.client) ? args.client : null;
+    if (!client) throw new Error('Unknown AI app.');
+    const agentId = cleanAgentIdArg(args?.agentId);
+    if (!agentId) throw new Error('Unknown agent.');
+    const env = agentPathEnv();
+    const entry = await appEntry(client, agentId);
+    const server = serverNameIn(client, entry);
+    const old = aiConnections().get(client, agentId)?.server ?? null;
+    if (connect) {
+      const problem = await serverProblem();
+      if (problem) return { ok: false, message: problem };
+    }
+    const out = connect ? connectApp(client, env, entry, old) : disconnectApp(client, env, old ?? server ?? '');
+    if (out.ok && connect && server) aiConnections().added(client, agentId, server, entry);
+    if (out.ok && !connect) {
+      aiConnections().removed(client, agentId);
+      // The entry both read is gone from the file, so neither holds one.
+      for (const other of sameEntry(client)) aiConnections().removed(other, agentId);
+    }
     appendLog({
       ts: new Date().toISOString(), level: out.ok ? 'INFO' : 'WARN', source: 'main',
-      // Paths only: the file now holds a token, its contents never go here.
-      msg: `${client} config ${out.ok ? `written: ${out.files.join(', ')}` : 'not written'}`
-        + (out.backups.length ? ` (backup: ${out.backups.join(', ')})` : ''),
+      // Paths only: the file holds a token, its contents never go here.
+      msg: `${aiAppName(client)}: entry ${connect ? 'added' : 'removed'}${out.ok ? '' : ' failed'}`
+        + (out.files.length ? ` (${out.files.join(', ')})` : ' (no file changed)')
+        + (out.backups.length ? `, backup ${out.backups.join(', ')}` : ''),
     });
-    return { ok: out.ok, message: out.message, files: out.files, backups: out.backups };
-  });
-  // Opens the folder the client reads its config from, so someone who wants
-  // to look (or undo) can find it. Picks the folder; takes no path.
+    return { ok: out.ok, message: out.message };
+  };
+  ipcMain.handle('mcp:connectApp', (_e, args) => changeApp(args, true));
+  ipcMain.handle('mcp:disconnectApp', (_e, args) => changeApp(args, false));
+  // Opens the folder the app reads its config from. Picks the folder; takes no path.
   ipcMain.handle('mcp:openConfigFolder', async (_e, args?: { client?: string }) => {
-    const env = agentPathEnv();
-    const c = args?.client;
-    if (!isMcpClient(c)) return { ok: false, message: 'Unknown app.' };
-    let dir: string | null = null;
-    if (c === 'claude-desktop') dir = existingClaudeDesktopDirs(env)[0] ?? null;
-    else if (c === 'codex' || c === 'chatgpt') dir = codexConfigDir(env);
-    else dir = jsonAppDir(c, env);
-    if (!dir || !existsSync(dir)) {
-      const name = c === 'claude-desktop' ? 'Claude Desktop'
-        : c === 'codex' || c === 'chatgpt' ? 'Codex' : JSON_APPS[c].name;
-      return { ok: false, message: `${name} hasn't created its settings folder yet. Open ${name} once, or press Add.` };
-    }
+    const client = args?.client;
+    if (!isAiApp(client)) return { ok: false, message: 'Unknown AI app.' };
+    const dir = configDir(client, agentPathEnv());
+    if (!dir) return { ok: false, message: `${aiAppName(client)} has no settings folder yet. Open ${aiAppName(client)} once first.` };
     const fail = await shell.openPath(dir);
     return fail ? { ok: false, message: fail } : { ok: true };
+  });
+  // llms.txt: the whole app explained for an AI that cannot connect (a website, a
+  // phone). It ships with the app, holds nothing of the user's, and needs no engine.
+  ipcMain.handle('ai:guide', async (e, to?: unknown) => {
+    const text = readFileSync(join(app.getAppPath(), 'llms.txt'), 'utf-8');
+    if (to !== 'file') {
+      clipboard.writeText(text);
+      return ok();
+    }
+    const win = BrowserWindow.fromWebContents(e.sender) ?? undefined;
+    const res = await dialog.showSaveDialog(win!, {
+      title: 'Save the guide for your AI',
+      defaultPath: join(app.getPath('documents'), 'krypt-trader-llms.txt'),
+      filters: [{ name: 'Text file', extensions: ['txt'] }],
+    });
+    if (res.canceled || !res.filePath) return err('canceled');
+    writeFileSync(res.filePath, text, 'utf-8');
+    shell.showItemInFolder(res.filePath);
+    return ok();
   });
   // Close one agent's paper positions at the bid (offered when the user
   // deletes or switches off an agent that still holds some). Paper only:
@@ -1463,7 +1652,7 @@ const DIAGNOSTIC_CONFIG_KEYS = [
   'mcpEnabled', 'mcpPort', 'mcpTradeMode', 'mcpMaxOrderUsd',
   'mcpDailySpendUsd', 'mcpMaxPositions', 'mcpMinEdgeCents',
   'mcpAllowResearch', 'mcpAllowScripts', 'mcpAllowScriptRun', 'mcpAllowConfig',
-  'mcpAllowLiveSwitches', 'mcpDailyLossUsd', 'mcpLiveApproval', 'mcpHttpEnabled',
+  'mcpAllowLiveSwitches', 'mcpDailyLossUsd', 'mcpLiveApproval', 'mcpHttpEnabled', 'mcpBrain',
   'autopilotEnabled', 'autopilotIntervalMin', 'autopilotMaxRunsPerDay',
   'autopilotDailyTokenBudget', 'autopilotMaxSteps',
   'perpsFarmEnabled',

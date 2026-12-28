@@ -50,7 +50,7 @@ export function PerpsPage() {
       <div className="mb-4 rounded-lg border border-krypt-loss/40 bg-krypt-loss/5 p-3">
         <div className="flex items-start gap-2">
           <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-krypt-loss" />
-          <div className="text-[11px] leading-relaxed text-krypt-muted">
+          <div className="text-xs leading-relaxed text-krypt-muted">
             <span className="font-semibold text-krypt-loss">Perpetual futures are leveraged derivatives and can lose more than you put in.</span>{' '}
             We audited 11 perps trading strategies on real recorded Kalshi data (adversarially
             verified) and found <span className="font-semibold text-white">zero profitable configurations</span> —
@@ -64,7 +64,7 @@ export function PerpsPage() {
       </div>
 
       {!live && (
-        <div className="mb-4 rounded-lg border border-krypt-purple/30 bg-krypt-purple/5 p-3 text-[11px] leading-relaxed text-krypt-muted" data-testid="perps-paper-note">
+        <div className="mb-4 rounded-lg border border-krypt-accent/30 bg-krypt-accent/5 p-3 text-xs leading-relaxed text-krypt-muted" data-testid="perps-paper-note">
           <span className="font-semibold text-white">You're in Paper.</span> The market list below is
           real — Kalshi's public perps data, the same in both modes. The perps wallet, the farmer and
           positions need Live: Paper has no perps book, so nothing here can trade or show a balance.
@@ -117,10 +117,10 @@ function FarmerCard({ st, onChanged }: { st: PerpsStatus | null; onChanged: () =
   return (
     <Card header={
       <div className="flex items-center gap-2">
-        <Tractor className="h-3.5 w-3.5 text-krypt-purple" />
-        <div className="text-xs uppercase tracking-wider text-krypt-muted">Volume farmer</div>
+        <Tractor className="h-3.5 w-3.5 text-krypt-accent" />
+        <div className="text-xs first-letter:uppercase text-krypt-muted">Volume farmer</div>
         {f?.halted && (
-          <span className="rounded-full border border-krypt-warn/40 bg-krypt-warn/10 px-2 py-0.5 text-[10px] uppercase tracking-wider text-krypt-warn">
+          <span className="rounded-full border border-krypt-warn/40 bg-krypt-warn/10 px-2 py-0.5 text-xs capitalize text-krypt-warn">
             halted today
           </span>
         )}
@@ -135,42 +135,42 @@ function FarmerCard({ st, onChanged }: { st: PerpsStatus | null; onChanged: () =
             description="Rests one small buy and one small sell at the best bid/ask and lets the market trade through them — real two-sided liquidity, never taker, never self-matching. Use it to earn Kalshi's one-time perps signup reward (trade $50 of volume) for a few cents in maker fees, then turn it off. Auto-halts for the day if the measured cost per $ of volume exceeds the cap, or at the daily loss cap. Needs funds in the perps wallet."
           />
           <div className="mt-3 grid grid-cols-2 gap-2">
-            <label className="text-[11px] text-krypt-dim">
+            <label className="text-xs text-krypt-dim">
               Clip (contracts)
               <input type="number" min={1} max={100} defaultValue={config?.perpsFarmClipContracts ?? 1}
                 onBlur={setNum('perpsFarmClipContracts')}
-                className="mt-1 w-full rounded-md border border-krypt-border bg-krypt-surface2 px-2 py-1 text-xs text-white outline-none focus:border-krypt-purple/60" />
+                className="mt-1 w-full rounded-md border border-krypt-border bg-krypt-surface2 px-2 py-1 text-xs text-white outline-none focus:border-krypt-accent/60" />
             </label>
-            <label className="text-[11px] text-krypt-dim">
+            <label className="text-xs text-krypt-dim">
               Max inventory (contracts)
               <input type="number" min={1} max={1000} defaultValue={config?.perpsFarmMaxInventoryContracts ?? 3}
                 onBlur={setNum('perpsFarmMaxInventoryContracts')}
-                className="mt-1 w-full rounded-md border border-krypt-border bg-krypt-surface2 px-2 py-1 text-xs text-white outline-none focus:border-krypt-purple/60" />
+                className="mt-1 w-full rounded-md border border-krypt-border bg-krypt-surface2 px-2 py-1 text-xs text-white outline-none focus:border-krypt-accent/60" />
             </label>
-            <label className="text-[11px] text-krypt-dim">
+            <label className="text-xs text-krypt-dim">
               Daily loss cap ($)
               <input type="number" min={0.1} step={0.5} defaultValue={config?.perpsFarmDailyLossUsd ?? 2}
                 onBlur={setNum('perpsFarmDailyLossUsd')}
-                className="mt-1 w-full rounded-md border border-krypt-border bg-krypt-surface2 px-2 py-1 text-xs text-white outline-none focus:border-krypt-purple/60" />
+                className="mt-1 w-full rounded-md border border-krypt-border bg-krypt-surface2 px-2 py-1 text-xs text-white outline-none focus:border-krypt-accent/60" />
             </label>
-            <label className="text-[11px] text-krypt-dim">
+            <label className="text-xs text-krypt-dim">
               Daily volume target ($, 0 = off)
               <input type="number" min={0} step={1000} defaultValue={config?.perpsFarmDailyVolumeUsd ?? 0}
                 onBlur={setNum('perpsFarmDailyVolumeUsd')}
-                className="mt-1 w-full rounded-md border border-krypt-border bg-krypt-surface2 px-2 py-1 text-xs text-white outline-none focus:border-krypt-purple/60" />
+                className="mt-1 w-full rounded-md border border-krypt-border bg-krypt-surface2 px-2 py-1 text-xs text-white outline-none focus:border-krypt-accent/60" />
             </label>
-            <label className="col-span-2 text-[11px] text-krypt-dim">
+            <label className="col-span-2 text-xs text-krypt-dim">
               Stop for good after this much total volume ($, 0 = off)
               <input type="number" min={0} step={10} defaultValue={config?.perpsFarmLifetimeVolumeUsd ?? 60}
                 onBlur={setNum('perpsFarmLifetimeVolumeUsd')}
-                className="mt-1 w-full rounded-md border border-krypt-border bg-krypt-surface2 px-2 py-1 text-xs text-white outline-none focus:border-krypt-purple/60" />
+                className="mt-1 w-full rounded-md border border-krypt-border bg-krypt-surface2 px-2 py-1 text-xs text-white outline-none focus:border-krypt-accent/60" />
             </label>
-            <label className="col-span-2 text-[11px] text-krypt-dim">
+            <label className="col-span-2 text-xs text-krypt-dim">
               Only farm when maker fee ≤ (bps, 0 = off)
               <input type="number" min={0} max={100} step={0.1} defaultValue={config?.perpsFarmMaxFeeBps ?? 0}
                 onBlur={setNum('perpsFarmMaxFeeBps')}
-                className="mt-1 w-full rounded-md border border-krypt-border bg-krypt-surface2 px-2 py-1 text-xs text-white outline-none focus:border-krypt-purple/60" />
-              <span className="mt-1 block text-[10px] leading-snug text-krypt-dim">
+                className="mt-1 w-full rounded-md border border-krypt-border bg-krypt-surface2 px-2 py-1 text-xs text-white outline-none focus:border-krypt-accent/60" />
+              <span className="mt-1 block text-xs leading-snug text-krypt-dim">
                 Farming cost ≈ the maker fee (5 bps at Tier-0 as of Jul 2026) minus captured spread.
                 For a one-time $50-volume reward that's pennies. For anything beyond it, farming is a
                 slow bleed — set a cap and the farmer stays idle until fees actually make volume free.
@@ -193,7 +193,7 @@ function FarmerCard({ st, onChanged }: { st: PerpsStatus | null; onChanged: () =
             />
             <Stat label="Fee cap" value={f && f.maxFeeBps > 0 ? `${f.maxFeeBps} bp` : 'off'} />
           </div>
-          <div className="mt-2 space-y-1 text-[11px] text-krypt-dim">
+          <div className="mt-2 space-y-1 text-xs text-krypt-dim">
             {f?.liveOrders.map((o) => (
               <div key={o.side} className="font-mono">
                 resting {o.side === 'bid' ? 'BUY' : 'SELL'} {o.contracts} @ ${o.price.toFixed(4)}
@@ -220,7 +220,7 @@ function FarmerCard({ st, onChanged }: { st: PerpsStatus | null; onChanged: () =
           >
             {flattening ? 'Flattening…' : 'Cancel quotes + flatten inventory'}
           </button>
-          <p className="mt-2 text-[10px] leading-relaxed text-krypt-dim">
+          <p className="mt-2 text-xs leading-relaxed text-krypt-dim">
             The math: maker fee is 5 bps of notional per side (Kalshi's advertised tiered cuts had
             not reached retail accounts as of mid-Jul 2026 — the farmer measures the REAL fee from
             its own fills) minus ~1–3 bps captured spread. $50 of volume for the signup reward costs
@@ -240,8 +240,8 @@ function WalletCard({ w, live }: { w: PerpsWallet | null; live: boolean }) {
     <Card
       header={
         <div className="flex flex-wrap items-center justify-between gap-1">
-          <div className="text-xs uppercase tracking-wider text-krypt-muted">Perpetuals wallet</div>
-          <div className="text-[10px] text-krypt-dim">
+          <div className="text-xs first-letter:uppercase text-krypt-muted">Perpetuals wallet</div>
+          <div className="text-xs text-krypt-dim">
             {w?.env ? `${w.env} · ` : ''}separate wallet from your main Kalshi cash
           </div>
         </div>
@@ -255,7 +255,7 @@ function WalletCard({ w, live }: { w: PerpsWallet | null; live: boolean }) {
             <Stat label="Open positions" value={fmtUsd(w.positionValueUsd)} />
             <Stat label="In resting orders" value={fmtUsd(w.restingMarginUsd)} />
           </div>
-          <div className="mt-2 text-[11px] text-krypt-dim">
+          <div className="mt-2 text-xs text-krypt-dim">
             Fund this wallet by transferring cash to Perpetuals on Kalshi — money in your main event-market
             balance can’t be traded here, and vice versa.
           </div>
@@ -277,7 +277,7 @@ function WalletCard({ w, live }: { w: PerpsWallet | null; live: boolean }) {
 function Stat({ label, value }: { label: string; value: string }) {
   return (
     <div className="rounded-lg bg-krypt-surface2/60 p-2">
-      <div className="text-[10px] uppercase tracking-wide text-krypt-dim">{label}</div>
+      <div className="text-xs first-letter:uppercase text-krypt-dim">{label}</div>
       <div className="font-mono text-sm text-white">{value}</div>
     </div>
   );
@@ -382,8 +382,8 @@ export function MarketsCard() {
   return (
     <Card header={
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="text-xs uppercase tracking-wider text-krypt-muted">Perps markets</div>
-        <div className="text-[10px] text-krypt-dim" data-testid="perps-markets-asof">
+        <div className="text-xs first-letter:uppercase text-krypt-muted">Perps markets</div>
+        <div className="text-xs text-krypt-dim" data-testid="perps-markets-asof">
           {view?.asOf ? `Kalshi public data · ${new Date(view.asOf).toLocaleTimeString()}` : 'Kalshi public data'}
           {view?.stale && <span className="ml-1 text-krypt-warn">· couldn&apos;t refresh, showing the last list</span>}
         </div>
@@ -396,7 +396,7 @@ export function MarketsCard() {
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             placeholder="Search ticker or name"
-            className="w-48 rounded-md border border-krypt-border bg-krypt-surface2 py-1 pl-7 pr-2 text-xs text-white outline-none focus:border-krypt-purple/60"
+            className="w-48 rounded-md border border-krypt-border bg-krypt-surface2 py-1 pl-7 pr-2 text-xs text-white outline-none focus:border-krypt-accent/60"
           />
         </div>
         <select
@@ -408,11 +408,11 @@ export function MarketsCard() {
           <option value="all">All classes</option>
           {classes.map((c) => <option key={c} value={c}>{c}</option>)}
         </select>
-        <label className="flex items-center gap-1.5 text-[11px] text-krypt-muted">
+        <label className="flex items-center gap-1.5 text-xs text-krypt-muted">
           <input type="checkbox" checked={activeOnly} onChange={(e) => setActiveOnly(e.target.checked)} />
           Trading now only
         </label>
-        <span className="ml-auto text-[10px] text-krypt-dim">{view ? `${rows.length} of ${view.rows.length}` : ''}</span>
+        <span className="ml-auto text-xs text-krypt-dim">{view ? `${rows.length} of ${view.rows.length}` : ''}</span>
       </div>
 
       {!view ? (
@@ -421,8 +421,8 @@ export function MarketsCard() {
         <div className="text-xs text-krypt-dim">{view.error ?? 'No perps markets came back from Kalshi.'}</div>
       ) : (
         <div className="max-h-[420px] overflow-auto rounded-lg border border-white/[0.06]">
-          <table className="w-full text-[11px]" data-testid="perps-markets-table">
-            <thead className="sticky top-0 bg-krypt-surface2 text-[10px] uppercase tracking-wide text-krypt-dim">
+          <table className="w-full text-xs" data-testid="perps-markets-table">
+            <thead className="sticky top-0 bg-krypt-surface2 text-xs first-letter:uppercase text-krypt-dim">
               <tr>
                 {COLUMNS.map((c) => (
                   <th key={c.key} title={c.title} className="cursor-pointer select-none px-2 py-1.5 text-left font-medium hover:text-white" onClick={() => onSort(c.key)}>
@@ -436,7 +436,7 @@ export function MarketsCard() {
                 <tr key={r.ticker} className={cls('border-t border-white/[0.04]', !r.active && 'opacity-50')}>
                   <td className="px-2 py-1">
                     <div className="text-white">{r.title}</div>
-                    <div className="font-mono text-[10px] text-krypt-dim">
+                    <div className="font-mono text-xs text-krypt-dim">
                       {r.ticker} · {r.assetClass}
                       {!r.active && ' · not trading'}
                       {r.active && r.sessionOpen === false && ' · session closed'}
@@ -444,7 +444,7 @@ export function MarketsCard() {
                   </td>
                   <td className="px-2 py-1 font-mono">
                     <div className="text-white">{fmtPx(r.last)}</div>
-                    <div className="text-[10px] text-krypt-dim">{fmtPx(r.bid)} / {fmtPx(r.ask)}</div>
+                    <div className="text-xs text-krypt-dim">{fmtPx(r.bid)} / {fmtPx(r.ask)}</div>
                   </td>
                   <td className="px-2 py-1 font-mono text-krypt-muted">
                     {r.indexPerUnit !== null ? `$${r.indexPerUnit.toLocaleString(undefined, { maximumFractionDigits: r.indexPerUnit >= 100 ? 2 : 4 })}` : '—'}
@@ -462,7 +462,7 @@ export function MarketsCard() {
           </table>
         </div>
       )}
-      <p className="mt-2 text-[10px] leading-relaxed text-krypt-dim">
+      <p className="mt-2 text-xs leading-relaxed text-krypt-dim">
         Read-only market data — there is no trade button here. Prices are dollars per contract; a dash
         means nobody is quoting it. Funding is Kalshi&apos;s last finalized rate per funding period; basis
         and leverage are Kalshi&apos;s numbers or computed from them, not trade signals.
@@ -498,8 +498,8 @@ export function RiskCard({ live }: { live: boolean }) {
 
   const header = (
     <div className="flex items-center gap-2">
-      <ShieldAlert className="h-3.5 w-3.5 text-krypt-purple" />
-      <div className="text-xs uppercase tracking-wider text-krypt-muted">Positions &amp; risk</div>
+      <ShieldAlert className="h-3.5 w-3.5 text-krypt-accent" />
+      <div className="text-xs first-letter:uppercase text-krypt-muted">Positions &amp; risk</div>
     </div>
   );
 
@@ -525,8 +525,8 @@ export function RiskCard({ live }: { live: boolean }) {
         <Stat label="Position notional" value={fmtUsd(account?.totalNotionalUsd)} />
         <Stat label="Maintenance margin" value={fmtUsd(account?.totalMaintenanceUsd)} />
       </div>
-      {errors.risk && <div className="mb-2 text-[11px] text-krypt-warn">Risk numbers unavailable: {errors.risk}.</div>}
-      {errors.funding && <div className="mb-2 text-[11px] text-krypt-warn">Funding history unavailable: {errors.funding}.</div>}
+      {errors.risk && <div className="mb-2 text-xs text-krypt-warn">Risk numbers unavailable: {errors.risk}.</div>}
+      {errors.funding && <div className="mb-2 text-xs text-krypt-warn">Funding history unavailable: {errors.funding}.</div>}
       {positions === null ? (
         <div className="text-xs text-krypt-warn" data-testid="perps-positions-error">
           — Positions couldn&apos;t be read{errors.positions ? `: ${errors.positions}` : ''}.
@@ -535,8 +535,8 @@ export function RiskCard({ live }: { live: boolean }) {
         <div className="text-xs text-krypt-dim">No open perps positions.</div>
       ) : (
         <div className="overflow-auto rounded-lg border border-white/[0.06]">
-          <table className="w-full text-[11px]" data-testid="perps-positions-table">
-            <thead className="bg-krypt-surface2 text-[10px] uppercase tracking-wide text-krypt-dim">
+          <table className="w-full text-xs" data-testid="perps-positions-table">
+            <thead className="bg-krypt-surface2 text-xs first-letter:uppercase text-krypt-dim">
               <tr>
                 {['Position', 'Entry → mark', 'Unrealized', 'Est. liquidation', 'Distance', 'Margin / lev.', `Funding ${view.fundingDays}d`].map((h) => (
                   <th key={h} className="px-2 py-1.5 text-left font-medium">{h}</th>
@@ -548,7 +548,7 @@ export function RiskCard({ live }: { live: boolean }) {
                 <tr key={`${p.subaccount}:${p.ticker}`} className={cls('border-t border-white/[0.04]', p.nearLiquidation && 'bg-krypt-loss/10')}>
                   <td className="px-2 py-1">
                     <div className={p.side === 'long' ? 'text-krypt-win' : 'text-krypt-loss'}>{p.side.toUpperCase()} {p.contracts}</div>
-                    <div className="font-mono text-[10px] text-krypt-dim">{p.ticker}{p.subaccount ? ` · sub ${p.subaccount}` : ''}</div>
+                    <div className="font-mono text-xs text-krypt-dim">{p.ticker}{p.subaccount ? ` · sub ${p.subaccount}` : ''}</div>
                   </td>
                   <td className="px-2 py-1 font-mono text-krypt-muted">{fmtPx(p.entryPrice)} → {fmtPx(p.markPrice)}</td>
                   <td className="px-2 py-1 font-mono">{fmtUsd(p.unrealizedPnlUsd, { sign: true })}</td>
@@ -557,7 +557,7 @@ export function RiskCard({ live }: { live: boolean }) {
                   </td>
                   <td className={cls('px-2 py-1 font-mono', p.nearLiquidation ? 'font-semibold text-krypt-loss' : 'text-krypt-muted')}>
                     {p.liqDistancePct !== null ? `${p.liqDistancePct.toFixed(1)}%` : '—'}
-                    <div className="text-[10px] text-krypt-dim">{fmtUsd(p.liqDistanceUsd)}</div>
+                    <div className="text-xs text-krypt-dim">{fmtUsd(p.liqDistanceUsd)}</div>
                   </td>
                   <td className="px-2 py-1 font-mono text-krypt-muted">{fmtUsd(p.maintenanceMarginUsd)} / {fmtLev(p.leverage)}</td>
                   <td className="px-2 py-1 font-mono text-krypt-muted">{fmtUsd(p.funding30dUsd, { sign: true })}</td>
@@ -568,12 +568,12 @@ export function RiskCard({ live }: { live: boolean }) {
         </div>
       )}
       {positions?.some((p) => p.nearLiquidation) && (
-        <div className="mt-2 flex items-center gap-1.5 text-[11px] font-semibold text-krypt-loss" data-testid="perps-liq-warning">
+        <div className="mt-2 flex items-center gap-1.5 text-xs font-semibold text-krypt-loss" data-testid="perps-liq-warning">
           <AlertTriangle className="h-3.5 w-3.5" />
           A position is within {view.liqWarnPct}% of Kalshi&apos;s estimated liquidation price.
         </div>
       )}
-      <p className="mt-2 text-[10px] leading-relaxed text-krypt-dim">
+      <p className="mt-2 text-xs leading-relaxed text-krypt-dim">
         Read-only. Liquidation prices, margin and unrealized P&amp;L are Kalshi&apos;s own numbers; distance is
         computed from them. A dash means Kalshi didn&apos;t report it (e.g. positions margined together).
       </p>

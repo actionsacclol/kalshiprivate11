@@ -24,7 +24,7 @@ export function GuideVideoModal({ onClose }: { onClose: () => void }) {
     return () => window.removeEventListener('keydown', onKey, true);
   }, [onClose]);
 
-  // Portalled to <body>: the onboarding GlassPanel is a containing block for
+  // Portalled to <body>: the onboarding Panel is a containing block for
   // `fixed` (its glass filter), so rendered inside it the player was clipped
   // to the panel instead of covering the window.
   return createPortal(
@@ -50,7 +50,7 @@ export function GuideVideoModal({ onClose }: { onClose: () => void }) {
           controls
           autoPlay
           playsInline
-          className="aspect-video w-full rounded-2xl bg-black shadow-krypt-strong"
+          className="aspect-video w-full rounded-lg bg-black"
         />
       </div>
     </div>,
@@ -67,9 +67,9 @@ export function GuideVideoCard() {
         type="button"
         onClick={() => setOpen(true)}
         data-qa="guide-video-open"
-        className="group flex w-full items-center gap-4 rounded-2xl border border-krypt-purple/40 bg-krypt-purple/10 p-2.5 text-left transition-colors hover:border-krypt-purple/70 hover:bg-krypt-purple/15"
+        className="group flex w-full items-center gap-4 rounded-lg border border-krypt-accent/40 bg-krypt-accent/10 p-2.5 text-left transition-colors hover:border-krypt-accent/70 hover:bg-krypt-accent/15"
       >
-        <span className="relative shrink-0 overflow-hidden rounded-xl">
+        <span className="relative shrink-0 overflow-hidden rounded-lg">
           <img src={posterUrl} alt="" className="h-[72px] w-[128px] object-cover" />
           <span className="absolute inset-0 grid place-items-center bg-black/30 transition-colors group-hover:bg-black/10">
             <PlayCircle className="h-8 w-8 text-white drop-shadow" />

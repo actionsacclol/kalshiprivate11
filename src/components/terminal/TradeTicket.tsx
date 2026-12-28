@@ -162,12 +162,12 @@ export function TradeTicket({
   return (
     <div className="space-y-3">
       <div className="flex items-center justify-between">
-        <span className="text-[10px] font-semibold uppercase tracking-wider text-krypt-muted">
+        <span className="text-xs font-semibold first-letter:uppercase text-krypt-muted">
           Manual order
         </span>
         <span
           className={cls(
-            'rounded-full border px-1.5 py-0.5 text-[10px] uppercase tracking-wider',
+            'rounded-full border px-1.5 py-0.5 text-xs capitalize',
             live
               ? 'border-krypt-loss/40 bg-krypt-loss/10 text-krypt-loss'
               : 'border-krypt-warn/40 bg-krypt-warn/10 text-krypt-warn',
@@ -213,7 +213,7 @@ export function TradeTicket({
       </div>
 
       {position && (
-        <div className="rounded-lg border border-krypt-border bg-krypt-surface2/40 px-3 py-2 text-[11px]">
+        <div className="rounded-lg border border-krypt-border bg-krypt-surface2/40 px-3 py-2 text-xs">
           <div className="text-krypt-muted">
             You hold <span className="font-mono text-white">{position.contracts}</span>{' '}
             {position.side.toUpperCase()} here at{' '}
@@ -225,7 +225,7 @@ export function TradeTicket({
         </div>
       )}
 
-      <div className="rounded-lg border border-krypt-border bg-krypt-surface2/40 p-3 text-[11px]">
+      <div className="rounded-lg border border-krypt-border bg-krypt-surface2/40 p-3 text-xs">
         {pricing && !preview ? (
           <div className="flex items-center gap-2 text-krypt-muted">
             <Loader2 className="h-3 w-3 animate-spin" /> Pricing…
@@ -235,7 +235,24 @@ export function TradeTicket({
         ) : (
           <div className="space-y-1">
             <Line label={action === 'buy' ? 'Cost' : 'Proceeds'} value={<Usd value={preview.costUsd} />} />
-            <Line label="Kalshi fee" value={<Usd value={preview.feeUsd} />} />
+            <Line
+              label="Kalshi fee"
+              value={<Usd value={preview.feeUsd} />}
+              hint={preview.feeKnown === false
+                ? "Worked out from Kalshi's general fee table, because this market's own fee could not be read. It can be lower."
+                : 'What this order pays if it trades at once.'}
+            />
+            {/* An order that waits pays less: nothing on most markets, a
+                quarter on the big sports and Fed ones. The ticket quoted the
+                full fee for both. */}
+            {preview.feeRestingUsd !== null && preview.feeRestingUsd !== undefined
+              && preview.feeUsd !== null && preview.feeRestingUsd < preview.feeUsd && (
+              <Line
+                label="Fee if it waits"
+                value={<Usd value={preview.feeRestingUsd} className="text-krypt-muted" />}
+                hint="What Kalshi charges when the order is not filled at once and somebody trades against it later. The total below uses the higher fee."
+              />
+            )}
             <Line
               label={action === 'buy' ? 'Total out' : 'Net in'}
               value={<Usd value={preview.totalUsd} className="text-white" />}
@@ -276,13 +293,13 @@ export function TradeTicket({
       </div>
 
       {preview?.blockers.map((b) => (
-        <div key={b} className="flex gap-2 rounded-lg border border-krypt-loss/40 bg-krypt-loss/[0.07] px-3 py-2 text-[11px] leading-relaxed text-krypt-loss">
+        <div key={b} className="flex gap-2 rounded-lg border border-krypt-loss/40 bg-krypt-loss/[0.07] px-3 py-2 text-xs leading-relaxed text-krypt-loss">
           <ShieldAlert className="mt-px h-3.5 w-3.5 shrink-0" />
           <span>{b}</span>
         </div>
       ))}
       {preview?.warnings.map((w) => (
-        <div key={w} className="flex gap-2 rounded-lg border border-krypt-warn/30 bg-krypt-warn/[0.06] px-3 py-2 text-[11px] leading-relaxed text-krypt-warn">
+        <div key={w} className="flex gap-2 rounded-lg border border-krypt-warn/30 bg-krypt-warn/[0.06] px-3 py-2 text-xs leading-relaxed text-krypt-warn">
           <AlertTriangle className="mt-px h-3.5 w-3.5 shrink-0" />
           <span>{w}</span>
         </div>
@@ -301,7 +318,7 @@ export function TradeTicket({
       {result && (
         <div
           className={cls(
-            'flex gap-2 rounded-lg border px-3 py-2 text-[11px] leading-relaxed',
+            'flex gap-2 rounded-lg border px-3 py-2 text-xs leading-relaxed',
             result.reconciled
               ? 'border-krypt-win/30 bg-krypt-win/[0.06] text-krypt-muted'
               : 'border-krypt-warn/30 bg-krypt-warn/[0.06] text-krypt-warn',

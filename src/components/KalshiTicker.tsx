@@ -22,8 +22,8 @@ export function TickerLink({
       onClick={() => void openKalshiMarket({ ticker, eventTicker, env })}
       title="Open this market on Kalshi"
       className={cls(
-        'group inline-flex items-center gap-1 font-mono text-xs text-krypt-purple',
-        'transition-colors hover:text-krypt-pink hover:underline',
+        'group inline-flex items-center gap-1 font-mono text-xs text-krypt-accent',
+        'transition-colors hover:text-krypt-accent hover:underline',
         className,
       )}
     >

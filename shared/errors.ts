@@ -13,6 +13,10 @@
  * the very same parser.
  */
 
+/** The settings were saved, but the engine gave no answer: it may use the old or
+ *  the new ones. Never "failed" and never "done". */
+export const UNCONFIRMED = 'unconfirmed';
+
 const CODE_RE = /^\[([a-z][a-z0-9_.-]{0,63})\]\s*/i;
 
 /** The message main throws for a backend error carrying a code. */

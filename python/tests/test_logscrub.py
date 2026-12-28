@@ -46,6 +46,23 @@ def test_a_telegram_token_in_a_url_path_is_redacted():
     assert "api.telegram.org/bot" in out       # the host stays legible
 
 
+def test_a_discord_webhook_url_is_redacted_in_every_form_discord_serves():
+    """FAILED before: the rule needed "/api/webhooks/" exactly, so the
+    versioned form (/api/v10/webhooks/<id>/<token>), which the webhook
+    allow-list accepts because it checks the host only, came back from
+    scrub() with its token intact."""
+    token = "N0tAR3alW3bhookT0ken" + "_" + "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
+    for path in ("api/webhooks", "api/v10/webhooks", "api/v9/webhooks"):
+        for host in ("discord.com", "discordapp.com"):
+            line = f"POST https://{host}/{path}/123456789012345678/{token} -> 404"
+            out = logscrub.scrub(line)
+            assert token not in out, line
+            assert token[-12:] not in out, line
+            # The host and the id stay, so the line is still diagnosable.
+            assert f"{host}/{path}/123456789012345678/" in out, out
+            assert out.endswith("-> 404"), out
+
+
 def test_a_private_key_block_is_redacted():
     pem = ("-----BEGIN RSA PRIVATE KEY-----\n"
            "MIIEowIBAAKCAQEAxxxxxxxxxxxxxxxxxxxx\n"

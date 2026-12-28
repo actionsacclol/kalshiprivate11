@@ -14,6 +14,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "account_mode": "paper",
     # The paper account's starting balance. Reset puts the book back here.
     "paper_bankroll_usd": 1000.0,
+    # Paper: sign in to Kalshi's market-data connection with the saved key
+    # (kalshi_auth.sign_data_feed_handshake: the connection's opening and
+    # nothing else), for the real settlement index, the live order book and
+    # every trade. Off until the user switches it on. Personal, like the mode.
+    "paper_live_data": False,
     # Live only: before a buy, move the shortfall onto the Kalshi exchange
     # shard the market trades on (shard_rail.py) — collateral is per shard and
     # Kalshi does not rebalance retail accounts. Moves are between the user's
@@ -26,8 +31,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # a rate-limit grant — no cost, no trading-behavior change. Disclosed; off = leave it.
     "auto_upgrade_api_level": True,
 
-    "trade_whales": True,
-    "trade_momentum": True,
+    # Off on a new install since 7.0.0 (electron/system/settings-store.ts says why).
+    "trade_whales": False,
+    "trade_momentum": False,
     "trade_convergence": False,
 
     "min_edge_pts_whale": 5.0,
@@ -227,6 +233,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # Record whale/momentum signals while the app runs. Forced ON while
     # enable_trading is set — the engine cannot follow signals it never sees.
     "main_record_signals": True,
+    # Look at 15m stops and take-profits on every price Kalshi sends (about once
+    # a second), in Paper and Live alike, instead of once per pass.
+    "crypto15m_fast_exits": True,
+    # Paper experiment: the whale scanner downloads every public trade (about
+    # 1 GB on a busy day), as Live gets them free on its socket.
+    "paper_full_tape": False,
 
     # ── User strategy scripts (Scripts tab) ───────────────────────────
     # Scripts themselves live in the user_scripts DB table (they're code,
@@ -275,7 +287,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # machine and need no key. The model is one id shared by whichever
     # provider is selected; a stale one falls back to that provider's default.
     "ai_provider": "anthropic",
-    "ai_model": "claude-opus-5",
+    "ai_model": "claude-opus-5-6",
     "ai_web_search": False,
 
     # —— AI agents over MCP (Cursor / Claude / Codex) ──────────────────
@@ -298,6 +310,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # switch, off: someone who connected Cursor did not thereby ask for an
     # endpoint any local script holding the token can drive. Same rails as MCP.
     "mcp_http_enabled": False,
+    # The Brain (brain.py): agents read the shared notes and add their own.
+    # On: a note is text and unlocks nothing, and a memory nobody switched on
+    # is a memory nobody has. The user's switch is on the Brain panel.
+    "mcp_brain": True,
 
     # —— Autopilot: the app runs an agent on a timer with the user's AI key ——
     # The ONE place an AI call happens without a click, so it is off, and it
@@ -367,6 +383,17 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # final-minute settlement-average tracker that sharpens modelProb. Off =
     # REST spot chain only. Env override: KRYPT_SPOT_WS=0.
     "crypto15m_spot_ws": True,
+    # Kalshi's public series of the number its crypto markets settle on
+    # (kalshi_index): read about once per coin and quarter-hour, 160 KB a read,
+    # to move the Coinbase price onto the index and to know the final minute.
+    # Off = the coin price is Coinbase's as it comes. Never read while the
+    # signed socket supplies the index itself.
+    "crypto15m_index_reads": True,
+    # The coin's own futures market for scripts and rules (outside_data):
+    # funding, premium and open interest from Hyperliquid's public API, one
+    # read a minute for all seven coins (about 20 MB a day). Off = those
+    # fields are None and nothing is read.
+    "crypto15m_outside_data": True,
     # Up+Down ≠ $1 arbitrage flag (market-neutral edge, detection-only).
     # Min edge 3c: both legs pay a taker fee (~2-4c round trip at mid prices),
     # so the old 1c default flagged "arbs" that lost money after fees.
@@ -424,16 +451,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
 CRYPTO15M_PRESETS: list[dict[str, Any]] = [
     {
         "id": "c15-sniper",
-        "name": "★ Settlement Sniper",
+        "name": "Settlement Sniper",
         "tagline": "Final-minute only: strike while the settlement average is being computed.",
         "description": (
-            "The one mechanism that survived this app's historical replay of "
-            "19,819 settled windows: enter ONLY inside the final 60 seconds, "
-            "when >=30 of the 60 settlement prints are already realized, the "
-            "settlement model is ~3-sigma certain, and the quote still leaves "
-            ">=2c net of fees. Mid-window model entries measured NO edge and "
-            "stay off. Rare entries by design; tail losses are real — "
-            "paper-trade first, size small."
+            "Unproven. Enters only inside the final 60 seconds, when >=30 of "
+            "the 60 settlement prints are in, the settlement model is ~3-sigma "
+            "certain, and the quote still leaves >=2c net of fees. Few trades, "
+            "and one loss wipes out many wins. Paper-trade first."
         ),
         "config": {
             "crypto15m_direction_mode": "model",
@@ -452,12 +476,8 @@ CRYPTO15M_PRESETS: list[dict[str, Any]] = [
         "name": "Deep Favorite",
         "tagline": "Only the deepest favorites: buy at 95-98c.",
         "description": (
-            "Buy the favorite only when it is already >=95c — the single "
-            "price band that did not lose money in this app's replay of "
-            "531 settled 15-minute markets (+2.8c/contract net of fees, "
-            "16/16 wins). CAUTION: that sample is far too small to prove "
-            "an edge; one loss at 97c wipes out ~35 wins. Paper-trade "
-            "first."
+            "Unproven. Buys the favorite only when it is already >=95c. One "
+            "loss at 97c wipes out ~35 wins. Paper-trade first."
         ),
         "config": {
             "crypto15m_direction_mode": "favorite",
@@ -474,12 +494,9 @@ CRYPTO15M_PRESETS: list[dict[str, Any]] = [
         "name": "Contrarian Fade",
         "tagline": "Fade extreme favorites — buy the cheap underdog.",
         "description": (
-            "When a side is an extreme favorite (>=90c), buy the CHEAP "
-            "opposite side, betting the 15-minute move reverts before "
-            "close. Low win rate, high payoff (longshot); holds to "
-            "settlement, no stop. Measured roughly break-even (+1.0c/"
-            "contract, t=0.3, n=64) on the recorded data — no proven "
-            "edge. Paper-trade hard."
+            "Unproven. When a side is an extreme favorite (>=90c), buys the "
+            "cheap opposite side, betting the move reverts before close. Most "
+            "trades lose; holds to settlement, no stop. Paper-trade first."
         ),
         "config": {
             "crypto15m_direction_mode": "contrarian",
@@ -514,8 +531,7 @@ CRYPTO15M_PRESETS: list[dict[str, Any]] = [
         "name": "Favorite 90-95c",
         "tagline": "Favorites in the 90-95c pocket.",
         "description": (
-            "Buy favorites priced 90-95c. Priced off the mid and unconfirmed on "
-            "real fills near close — paper-trade first."
+            "Unproven. Buys favorites priced 90-95c. Paper-trade first."
         ),
         "config": {
             "crypto15m_direction_mode": "favorite",
@@ -532,10 +548,9 @@ CRYPTO15M_PRESETS: list[dict[str, Any]] = [
         "name": "MACD Trend (rules)",
         "tagline": "Enter Up when Up is favored and the underlying MACD is bullish.",
         "description": (
-            "Experimental rule-builder preset: enter Up when Up is favored "
-            "(>=55%) and the 1-minute underlying MACD histogram is positive, in "
-            "the last 6 minutes. Uses the new MACD field — recorded, not yet "
-            "backtested. Paper-trade first."
+            "Unproven. Enters Up when Up is favored (>=55%) and the 1-minute "
+            "underlying MACD histogram is positive, in the last 6 minutes. "
+            "Paper-trade first."
         ),
         "config": {
             "crypto15m_direction_mode": "favorite",
@@ -814,6 +829,8 @@ def _validate_config(cfg: dict[str, Any]) -> dict[str, Any]:
     cfg["crypto15m_model_final_minute"] = bool(cfg.get("crypto15m_model_final_minute", d["crypto15m_model_final_minute"]))
     cfg["crypto15m_model_midwindow"] = bool(cfg.get("crypto15m_model_midwindow", d["crypto15m_model_midwindow"]))
     cfg["crypto15m_model_autopause"] = bool(cfg.get("crypto15m_model_autopause", d["crypto15m_model_autopause"]))
+    cfg["crypto15m_fast_exits"] = bool(cfg.get("crypto15m_fast_exits", True))
+    cfg["paper_full_tape"] = bool(cfg.get("paper_full_tape", False))
     cfg["main_record_signals"] = bool(cfg.get("main_record_signals", d["main_record_signals"]))
     if cfg.get("crypto15m_entry_style") not in ("maker", "taker"):
         cfg["crypto15m_entry_style"] = d["crypto15m_entry_style"]
@@ -837,6 +854,8 @@ def _validate_config(cfg: dict[str, Any]) -> dict[str, Any]:
         cfg["crypto15m_hours"] = None
     cfg["crypto15m_indicator_detect"] = bool(cfg.get("crypto15m_indicator_detect", True))
     cfg["crypto15m_spot_ws"] = bool(cfg.get("crypto15m_spot_ws", d["crypto15m_spot_ws"]))
+    cfg["crypto15m_index_reads"] = bool(cfg.get("crypto15m_index_reads", d["crypto15m_index_reads"]))
+    cfg["crypto15m_outside_data"] = bool(cfg.get("crypto15m_outside_data", d["crypto15m_outside_data"]))
     cfg["crypto15m_strict_threshold"] = bool(cfg.get("crypto15m_strict_threshold", d["crypto15m_strict_threshold"]))
     cfg["crypto15m_arb_detect"] = bool(cfg.get("crypto15m_arb_detect", True))
     cfg["crypto15m_arb_min_edge_cents"] = _clampf(cfg.get("crypto15m_arb_min_edge_cents"), 0.0, 100.0, d["crypto15m_arb_min_edge_cents"])
@@ -925,6 +944,7 @@ def _validate_config(cfg: dict[str, Any]) -> dict[str, Any]:
     for _k in ("mcp_allow_research", "mcp_allow_scripts", "mcp_allow_script_run",
                "mcp_allow_config", "mcp_allow_live_switches", "mcp_http_enabled"):
         cfg[_k] = cfg.get(_k, d[_k]) is True
+    cfg["mcp_brain"] = cfg.get("mcp_brain", True) is not False
     cfg["mcp_port"] = _clampi(cfg.get("mcp_port"), 1024, 65535, d["mcp_port"])
     _m = str(cfg.get("mcp_trade_mode") or "").strip().lower()
     cfg["mcp_trade_mode"] = _m if _m in ("off", "paper", "live") else "off"
@@ -967,6 +987,8 @@ def _validate_config(cfg: dict[str, Any]) -> dict[str, Any]:
     cfg["account_mode"] = "live" if _am == "live" else "paper"
     cfg["paper_bankroll_usd"] = _clampf(
         cfg.get("paper_bankroll_usd"), 10.0, 1e7, d["paper_bankroll_usd"])
+    # Only an explicit true signs anything in Paper.
+    cfg["paper_live_data"] = cfg.get("paper_live_data") is True
     cfg["shard_auto_move"] = cfg.get("shard_auto_move", True) is not False
     cfg["shard_auto_move_max_usd_day"] = _clampf(
         cfg.get("shard_auto_move_max_usd_day"), 1.0, 1e7, d["shard_auto_move_max_usd_day"])

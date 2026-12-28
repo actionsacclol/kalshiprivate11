@@ -40,7 +40,7 @@ def test_handle_message_stores_prices_by_asset():
     c.handle_message(_ticker_msg("ETH-USD", 3500.25))
     assert c.spot("BTC") == pytest.approx(65000.5)
     assert c.spot("eth") == pytest.approx(3500.25)   # case-insensitive
-    assert c.spot("BNB") is None                      # not a Coinbase product
+    assert c.spot("BNB") is None                      # no BNB ticker has arrived
     assert set(c.fresh_spots()) == {"BTC", "ETH"}
 
 
@@ -178,10 +178,10 @@ def test_settlement_prob_guards():
 def test_fetch_spots_overlays_ws_prices(monkeypatch):
     monkeypatch.setattr(spot_ws, "fresh_spots",
                         lambda: {"BTC": 65000.0, "ETH": 3500.0})
-    # REST cache holds an older BTC and the WS-unlisted assets.
+    # REST cache holds an older BTC and the coins the socket has no price for.
     monkeypatch.setattr(crypto15m, "_spot_cache", {
         "at": asyncio.new_event_loop().time(), "spots":
-        {"BTC": 64900.0, "HYPE": 30.0, "BNB": 600.0}, "source": "cryptocompare",
+        {"BTC": 64900.0, "HYPE": 30.0, "BNB": 600.0}, "source": "coinbase",
     })
 
     async def _run():
@@ -200,9 +200,9 @@ def test_fetch_spots_pure_rest_when_ws_cold(monkeypatch):
     async def _run():
         crypto15m._spot_cache["at"] = asyncio.get_event_loop().time()
         crypto15m._spot_cache["spots"] = {"BTC": 64900.0}
-        crypto15m._spot_cache["source"] = "cryptocompare"
+        crypto15m._spot_cache["source"] = "coingecko"
         return await crypto15m.fetch_spots()
 
     spots, source = run_async(_run())
     assert spots == {"BTC": 64900.0}
-    assert source == "cryptocompare"
+    assert source == "coingecko"

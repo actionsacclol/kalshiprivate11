@@ -1,12 +1,13 @@
 import type { TraderConfig } from '@shared/types';
 import type { AiProvider } from '@shared/market';
 import { DEFAULT_AGENT_ID, isValidAgentId } from '@shared/agents';
+import { fmtNum } from './format';
 
 /**
  * The Autopilot quickstart's content and its one config write, kept pure so
  * the part that decides what reaches settings is testable without a window.
  *
- * The quickstart writes NOTHING until its last screen. It then sends exactly
+ * The quickstart writes NOTHING until Start. It then sends exactly
  * one patch through `config.update` (the same path, and the same backend
  * validation, as the Autopilot panel's own inputs), and that patch can only
  * ever say paper: `buildQuickstartPatch` has no way to express live, and a
@@ -20,44 +21,61 @@ export interface ProviderInfo {
   needs: 'key' | 'local';
   /** Where to get the key, or the app. Hardcoded official pages only. */
   getUrl: string;
-  getLabel: string;
+  /** The button to that page, for a program. All key pages share one label. */
+  getLabel?: string;
+  /** What the first screen is called. */
+  title: string;
+  /** What a key costs, said before the user goes and makes one. */
+  note?: string;
+  /** Said when a pasted key turned out to be this provider's. */
+  switched?: string;
   blurb: string;
-  keyHint?: string;
 }
 
+/** Google first: its key is free to start, the others cost money before the
+ *  user has seen anything. */
 export const PROVIDERS: ProviderInfo[] = [
   {
+    id: 'gemini', name: 'Gemini', needs: 'key',
+    getUrl: 'https://aistudio.google.com/app/apikey',
+    title: 'Get a free Google key',
+    switched: 'This is a Google key, so we switched to Google.',
+    blurb: 'Google. Has a free tier with tight limits.',
+  },
+  {
     id: 'anthropic', name: 'Claude', needs: 'key',
-    getUrl: 'https://platform.claude.com/settings/keys', getLabel: 'Get a Claude key',
+    getUrl: 'https://platform.claude.com/settings/keys',
+    title: 'Get a Claude key',
+    note: 'You pay per use. Claude Pro does not include a key.',
+    switched: 'This is a Claude key, so we switched to Claude.',
     blurb: 'Anthropic. Strong at reading rules and reasoning. Pay per use.',
-    keyHint: 'sk-ant-…',
   },
   {
     id: 'openai', name: 'OpenAI', needs: 'key',
-    getUrl: 'https://platform.openai.com/api-keys', getLabel: 'Get an OpenAI key',
+    getUrl: 'https://platform.openai.com/api-keys',
+    title: 'Get an OpenAI key',
+    note: 'You pay per use. ChatGPT Plus does not include a key.',
+    switched: 'This is an OpenAI key, so we switched to OpenAI.',
     blurb: 'GPT models. Pay per use.',
-    keyHint: 'sk-…',
   },
   {
     id: 'openrouter', name: 'OpenRouter', needs: 'key',
-    getUrl: 'https://openrouter.ai/settings/keys', getLabel: 'Get an OpenRouter key',
+    getUrl: 'https://openrouter.ai/settings/keys',
+    title: 'Get an OpenRouter key',
+    note: 'You pay per use. Some models are free.',
+    switched: 'This is an OpenRouter key, so we switched to OpenRouter.',
     blurb: 'One key for hundreds of models. Reports what each run really cost.',
-    keyHint: 'sk-or-…',
-  },
-  {
-    id: 'gemini', name: 'Gemini', needs: 'key',
-    getUrl: 'https://aistudio.google.com/app/apikey', getLabel: 'Get a Gemini key',
-    blurb: 'Google. Has a free tier with tight limits.',
-    keyHint: 'AIza…',
   },
   {
     id: 'ollama', name: 'Ollama', needs: 'local',
     getUrl: 'https://ollama.com/download', getLabel: 'Download Ollama',
+    title: 'Start Ollama on this computer',
     blurb: 'Runs a model on this computer. Free, private, needs a decent PC.',
   },
   {
     id: 'lmstudio', name: 'LM Studio', needs: 'local',
     getUrl: 'https://lmstudio.ai/download', getLabel: 'Download LM Studio',
+    title: 'Start LM Studio on this computer',
     blurb: 'Runs a model on this computer with a friendly app. Free and private.',
   },
 ];
@@ -66,20 +84,37 @@ export const LOCAL_HOWTO: Partial<Record<AiProvider, string[]>> = {
   ollama: [
     'Install Ollama and open it.',
     'Download a model that can use tools. In a terminal: ollama pull llama3.1:8b',
-    'Come back here and press "Check again".',
+    'Come back here and press "Check".',
   ],
   lmstudio: [
     'Install LM Studio and download a model.',
+    'Set the context length to 16384 or more, then load the model.',
     'Open the Developer tab and start the local server.',
-    'Come back here and press "Check again".',
+    'Come back here and press "Check".',
   ],
 };
+
+/** A run does not fit a smaller window: LM Studio would cut it or refuse it halfway. */
+export const MIN_CONTEXT = 16384;
+
+/**
+ * Whose key this is, by its shape, or null. People paste the key they have, not
+ * the one the screen asked for. A bare "sk-" counts only once it is long, or
+ * typing a Claude key by hand would switch to OpenAI on the way.
+ */
+export function providerFromKey(key: string): AiProvider | null {
+  const k = key.trim();
+  if (k.startsWith('AIza')) return 'gemini';
+  if (k.startsWith('sk-ant-')) return 'anthropic';
+  if (k.startsWith('sk-or-')) return 'openrouter';
+  return k.startsWith('sk-') && k.length >= 20 ? 'openai' : null;
+}
 
 export interface Mission {
   id: string;
   title: string;
   blurb: string;
-  text: string;
+  prompt: string;
 }
 
 /**
@@ -93,20 +128,19 @@ export const MISSIONS: Mission[] = [
     id: 'closing',
     title: 'Closing soon: forecast, then paper-trade',
     blurb: 'Looks at markets closing in 48 hours. Trades on paper only when its edge is real.',
-    text:
-      'Look at markets that close in the next 48 hours (discover_markets, column "closing"). '
-      + 'Pick three to five you can actually reason about and read each one\'s resolution rules '
-      + 'with get_market. Record a calibrated forecast for every market you form a view on, '
-      + 'including the ones you decide not to trade. Paper-trade only where record_forecast shows '
-      + 'your edge after Kalshi\'s fee clearing the minimum, one or two contracts at a time. Most '
-      + 'markets should end with a forecast and no trade. In your report, list each forecast next '
-      + 'to the market price.',
+    prompt:
+      'Find busy markets that end in the next 48 hours (discover_markets, column "volume", within_hours 48, min_minutes 60). '
+      + 'Pick three you can actually reason about and read each one\'s rules with get_market. '
+      + 'Save a calibrated forecast for all three with one record_forecasts call, including the '
+      + 'ones you would not trade. Paper-trade only where your edge after Kalshi\'s fee clears '
+      + 'the minimum: one order, up to 10 contracts. Most runs should end with forecasts and no '
+      + 'trade. In your report, list each forecast next to the market price.',
   },
   {
     id: 'positions',
     title: 'Watch my agent\'s positions',
     blurb: 'Re-checks what the agent already holds and flags risks. Opens nothing new.',
-    text:
+    prompt:
       'Review the open positions in the agent portfolio (get_portfolio). For each one, re-read '
       + 'the market and its rules with get_market, note what has changed since it was opened, and '
       + 'record an updated forecast. Flag anything risky in your report: a price that has moved '
@@ -118,7 +152,7 @@ export const MISSIONS: Mission[] = [
     id: 'crypto15m',
     title: 'Crypto 15-minute: forecast only',
     blurb: 'Forecasts the fast Bitcoin and Ethereum markets. Never places an order.',
-    text:
+    prompt:
       'Find the Bitcoin and Ethereum markets that close within the next hour, including the '
       + '15-minute ones (discover_markets with column "closing", or search_markets for "Bitcoin" '
       + 'and "Ethereum"). For each, read the rules: which price source settles it, and at what '
@@ -130,7 +164,7 @@ export const MISSIONS: Mission[] = [
     id: 'research',
     title: 'Research only, no trades',
     blurb: 'Forecasts busy markets and reports where it disagrees with the price.',
-    text:
+    prompt:
       'Browse trending and high-volume markets (discover_markets, columns "trending" and '
       + '"volume"). Pick a handful you can reason about, read their rules, and record honest '
       + 'forecasts. Do not place any orders. In your report, list the three markets where your '
@@ -138,7 +172,8 @@ export const MISSIONS: Mission[] = [
   },
 ];
 
-export type BudgetId = 'light' | 'standard' | 'heavy';
+/** 'own' = the numbers the user set in the Autopilot panel. */
+export type BudgetId = 'light' | 'standard' | 'heavy' | 'own';
 
 export interface BudgetPreset {
   id: BudgetId;
@@ -151,15 +186,17 @@ export interface BudgetPreset {
 }
 
 /** All inside the Autopilot panel's own input bounds (15-1440 min, 1-96
- *  runs, 50k-50M tokens, 3-40 steps), so nothing is clamped on the way in. */
+ *  runs, 50k-50M tokens, 3-40 steps), so nothing is clamped on the way in.
+ *  Light has 12 steps because the default job takes about 8 when nothing goes
+ *  wrong: a limit of 8 could stop a run before its forecasts are saved. */
 export const BUDGETS: BudgetPreset[] = [
   {
     id: 'light', label: 'Light', blurb: 'A few careful looks a day. Cheapest.',
-    intervalMin: 240, maxRunsPerDay: 3, dailyTokenBudget: 300_000, maxSteps: 8,
+    intervalMin: 240, maxRunsPerDay: 3, dailyTokenBudget: 300_000, maxSteps: 12,
   },
   {
     id: 'standard', label: 'Standard', blurb: 'Every two hours, a solid look each time.',
-    intervalMin: 120, maxRunsPerDay: 6, dailyTokenBudget: 1_000_000, maxSteps: 12,
+    intervalMin: 120, maxRunsPerDay: 6, dailyTokenBudget: 1_000_000, maxSteps: 16,
   },
   {
     id: 'heavy', label: 'Heavy', blurb: 'Hourly and thorough. Costs the most.',
@@ -185,6 +222,9 @@ export function maxDailyCostUsd(
   return Math.round((tokensPerDay / 1e6) * perM * 100) / 100;
 }
 
+/** What it costs, said right above Start. Dollars only where a price is
+ *  published. Google's line names billing, because "free" ends the moment it
+ *  is on in the user's account. */
 export function costLine(args: {
   provider: AiProvider;
   model: string;
@@ -192,19 +232,64 @@ export function costLine(args: {
   prices?: Record<string, { inPerMTok: number; outPerMTok: number }>;
 }): string {
   const info = PROVIDERS.find((p) => p.id === args.provider);
-  if (info?.needs === 'local') return 'Free: it runs on your computer.';
+  if (info?.needs === 'local') return 'Free. It runs on this computer.';
+  if (args.provider === 'gemini') {
+    return "Free within Google's limits. If billing is on in your Google account, Google may charge you.";
+  }
   const usd = maxDailyCostUsd(args.budget.dailyTokenBudget, args.prices?.[args.model]);
-  if (usd !== null) {
-    return `At most about $${usd.toFixed(2)} a day on ${args.model}, if it uses the whole budget. `
-      + 'Most days use less.';
+  if (args.provider === 'anthropic' && usd !== null) {
+    return `Up to about $${usd.toFixed(2)} a day, paid to Anthropic.`;
   }
-  if (args.provider === 'openrouter') {
-    return 'Cost depends on the model you picked. OpenRouter reports what each run really cost.';
-  }
-  return 'Cost depends on your provider\'s pricing. The token budget is the hard cap.';
+  return `${info?.name ?? args.provider} charges you per use. It stops after ${fmtNum(args.budget.dailyTokenBudget)} tokens a day.`;
 }
 
 export const MISSION_MAX = 2000;
+
+export const CLAUDE_MODEL = 'claude-sonnet-5-6';
+/** What a new settings file holds (electron/system/settings-store.ts), now and
+ *  before 7.0.0. Nobody picked either, and each costs at least twice as much
+ *  as CLAUDE_MODEL. */
+const SHIPPED_MODELS = ['claude-opus-5-6', 'claude-opus-5'];
+
+type Config = Partial<TraderConfig> | null | undefined;
+
+const setUpBefore = (c: Config): boolean => !!c?.autopilotEnabled || !!c?.autopilotMission?.trim();
+
+/** The model to start with: the user's own pick for this provider, else ours.
+ *  '' lets the backend use its default (LM Studio: whichever is loaded). */
+export function startModel(c: Config, provider: AiProvider): string {
+  const theirs = c?.aiProvider === provider ? c.aiModel?.trim() : '';
+  if (theirs && (!SHIPPED_MODELS.includes(theirs) || setUpBefore(c))) return theirs;
+  return provider === 'anthropic' ? CLAUDE_MODEL : '';
+}
+
+/**
+ * The job and budget to start with. Someone who set Autopilot up before keeps
+ * their own words and numbers: this setup also opens when only a key is
+ * missing, and Start would otherwise write our defaults over them.
+ */
+export function startJob(c: Config): { missionId: string; budget: BudgetPreset } {
+  if (!c) return { missionId: MISSIONS[0].id, budget: BUDGETS[0] };
+  const text = c.autopilotMission?.trim();
+  const own: BudgetPreset = {
+    id: 'own', label: 'Your own', blurb: 'The numbers you set yourself.',
+    intervalMin: c.autopilotIntervalMin ?? 60,
+    maxRunsPerDay: c.autopilotMaxRunsPerDay ?? 12,
+    dailyTokenBudget: c.autopilotDailyTokenBudget ?? 1_500_000,
+    maxSteps: c.autopilotMaxSteps ?? 15,
+  };
+  // A new settings file's own numbers: nobody chose those.
+  const shipped = own.intervalMin === 60 && own.maxRunsPerDay === 12
+    && own.dailyTokenBudget === 1_500_000 && own.maxSteps === 15;
+  if (!setUpBefore(c) && shipped) return { missionId: MISSIONS[0].id, budget: BUDGETS[0] };
+  const same = (b: BudgetPreset): boolean => b.intervalMin === own.intervalMin
+    && b.maxRunsPerDay === own.maxRunsPerDay && b.dailyTokenBudget === own.dailyTokenBudget
+    && b.maxSteps === own.maxSteps;
+  return {
+    missionId: text ? MISSIONS.find((m) => m.prompt === text)?.id ?? 'own' : MISSIONS[0].id,
+    budget: BUDGETS.find(same) ?? own,
+  };
+}
 
 /**
  * The one config write the quickstart makes. Paper, always: `mcpTradeMode`

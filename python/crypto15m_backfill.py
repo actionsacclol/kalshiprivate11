@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import sqlite3
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -44,6 +45,42 @@ _KEY_TO_COL = {
 }
 
 
+# Set to 1 on every tick whose trend fields this tool wrote. They come from
+# Hyperliquid candles asked for afterwards and end up to a minute before the
+# tick, while a live row holds what the engine saw at that second. Without the
+# mark the two could not be told apart, and a backtest on old ticks passed
+# rebuilt values off as recorded ones. NULL: recorded live, or never filled.
+MARK_COL = "indicators_backfilled"
+
+
+def _ensure_mark(conn) -> None:
+    """Add the mark's column where it is missing. Here and not in db.py's list
+    of migrations, so the tool marks its rows on any database it is run on."""
+    try:
+        conn.execute(f"ALTER TABLE crypto15m_ticks ADD COLUMN {MARK_COL} INTEGER")
+    except sqlite3.OperationalError:
+        pass                   # it is there already
+
+
+def backfilled(tickers) -> dict[str, tuple[int, int]]:
+    """{ticker: (ticks whose trend fields were filled in afterwards, ticks)}
+    for a backtest that wants to say what its trend values are. Markets with
+    no tick are left out; on a database the tool never ran on, every count of
+    backfilled ticks is 0."""
+    wanted = list(tickers)
+    out: dict[str, tuple[int, int]] = {}
+    with dbmod.get_db() as conn:
+        marked = any(r[1] == MARK_COL for r in conn.execute("PRAGMA table_info(crypto15m_ticks)"))
+        for i in range(0, len(wanted), 500):
+            part = wanted[i:i + 500]
+            for ticker, filled, n in conn.execute(
+                    f"""SELECT ticker, {f"SUM({MARK_COL} IS NOT NULL)" if marked else "0"}, COUNT(*)
+                        FROM crypto15m_ticks WHERE ticker IN ({','.join('?' * len(part))})
+                        GROUP BY ticker""", part):
+                out[ticker] = (int(filled or 0), int(n))
+    return out
+
+
 def _epoch_ms(observed_at: str) -> Optional[int]:
     try:
         dt = datetime.strptime(observed_at[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
@@ -53,7 +90,10 @@ def _epoch_ms(observed_at: str) -> Optional[int]:
 
 
 async def _fetch_candles(asset: str, client: httpx.AsyncClient, end_ms: int) -> tuple[list[float], list[float]]:
-    """(closes, volumes) for the 90 minutes ending at end_ms, oldest→newest."""
+    """(closes, volumes) of the one-minute candles that had CLOSED by end_ms,
+    from the 90 minutes before it, oldest→newest. Asked after the fact, the
+    candle still open at end_ms comes back finished, and its close is a price
+    from up to a minute later: it is left out."""
     body = {"type": "candleSnapshot", "req": {
         "coin": asset, "interval": "1m",
         "startTime": end_ms - _LOOKBACK_MIN * 60_000, "endTime": end_ms}}
@@ -66,6 +106,11 @@ async def _fetch_candles(asset: str, client: httpx.AsyncClient, end_ms: int) -> 
     for r in rows:
         if not isinstance(r, dict) or not r.get("c"):
             continue
+        try:
+            if float(r["t"]) + 60_000 > end_ms + 1:      # `t`: when the candle opened
+                continue
+        except (KeyError, TypeError, ValueError):
+            pass
         try:
             closes.append(float(r["c"]))
         except (TypeError, ValueError):
@@ -109,9 +154,14 @@ async def backfill(env: str = "production", since_days: int = 90, limit: int = 5
 
     async def fetch_group(client: httpx.AsyncClient, key: tuple[str, str]):
         asset, minute = key
-        end_ms = _epoch_ms(minute + ":30")  # mid-minute
+        # The last millisecond BEFORE the tick's own minute. Ending mid-minute
+        # gave every tick of that minute the minute's final price: a tick seen
+        # at :05 got trend fields built on the coin price of :59. Backfilled
+        # values are now up to a minute older than live ones, never newer.
+        end_ms = _epoch_ms(minute + ":00")
         if end_ms is None:
             return ("skip", key)
+        end_ms -= 1
         async with sem:
             try:
                 closes, vols = await _fetch_candles(asset, client, end_ms)
@@ -129,6 +179,7 @@ async def backfill(env: str = "production", since_days: int = 90, limit: int = 5
 
     updated = errors = nodata = 0
     with dbmod.get_db() as conn:  # writes serialized in one connection
+        _ensure_mark(conn)
         for r in results:
             tag = r[0]
             if tag == "err":
@@ -140,7 +191,7 @@ async def backfill(env: str = "production", since_days: int = 90, limit: int = 5
                 cols_sql = ", ".join(f"{c}=?" for c in sets)
                 q = "?, " * (len(ids) - 1) + "?"
                 conn.execute(
-                    f"UPDATE crypto15m_ticks SET {cols_sql} WHERE id IN ({q})",
+                    f"UPDATE crypto15m_ticks SET {cols_sql}, {MARK_COL}=1 WHERE id IN ({q})",
                     list(sets.values()) + ids,
                 )
                 updated += len(ids)

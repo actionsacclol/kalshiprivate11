@@ -52,7 +52,7 @@ const mount = (props: Partial<Parameters<typeof ShardStrip>[0]> = {}) => render(
 );
 
 const openPanel = () => fireEvent.click(
-  screen.getByRole('button', { name: /swap cash between exchanges/i }));
+  screen.getByRole('button', { name: /move cash between exchanges/i }));
 
 describe('ShardStrip', () => {
   it('names every exchange and what it holds', () => {

@@ -9,7 +9,7 @@ import { TOP_INSET, placeCard } from '../src/components/tour/useTour';
  * whose target was renamed would be skipped silently at runtime (that is the
  * graceful path for a folded group), so the only place a broken target can
  * show up is here. And the order is derived from the Sidebar's own nav
- * definition: a tab added there without a tour stop fails this file.
+ * definition: a section added there without a tour stop fails this file.
  */
 
 const app = vi.hoisted(() => ({ value: {} as Record<string, unknown> }));
@@ -58,23 +58,20 @@ describe('tour steps', () => {
     expect(missing).toEqual([]);
   });
 
-  it('visits the sidebar tabs first, in exactly the sidebar order, then the header', async () => {
-    const { NAV_GROUPS } = await import('../src/components/Sidebar');
-    const navIds = NAV_GROUPS.flatMap((g) => g.items.map((it) => navTourId(it.id)));
+  it('visits the sidebar sections first, in exactly the sidebar order, then the rest', async () => {
+    const { NAV_SECTIONS } = await import('../src/components/nav');
+    const navIds = NAV_SECTIONS.map((s) => navTourId(s.pages[0].id));
     expect(TOUR_STEPS.slice(0, navIds.length).map((s) => s.id)).toEqual(navIds);
     // Nothing after the nav block is a nav step.
     expect(TOUR_STEPS.slice(navIds.length).every((s) => !s.page)).toBe(true);
   });
 
-  it('names each tab as the sidebar does, under its group, and "Go there" opens that tab', async () => {
-    const { NAV_GROUPS } = await import('../src/components/Sidebar');
-    for (const g of NAV_GROUPS) {
-      for (const it of g.items) {
-        const s = TOUR_STEPS.find((x) => x.id === navTourId(it.id))!;
-        expect(s.title).toBe(it.label);
-        expect(s.group).toBe(g.label);
-        expect(s.page).toBe(it.id);
-      }
+  it('names each section as the sidebar does, and "Go there" opens its first page', async () => {
+    const { NAV_SECTIONS } = await import('../src/components/nav');
+    for (const s of NAV_SECTIONS) {
+      const step = TOUR_STEPS.find((x) => x.id === navTourId(s.pages[0].id))!;
+      expect(step.title).toBe(s.label);
+      expect(step.page).toBe(s.pages[0].id);
     }
   });
 

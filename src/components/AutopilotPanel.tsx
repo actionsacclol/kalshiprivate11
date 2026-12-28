@@ -18,7 +18,7 @@ const PLACEHOLDER =
   + 'forecasts, and trade only where the edge after fees clears the minimum. Keep sizes small.';
 
 const STATUS_TONE: Record<AutopilotRun['status'], string> = {
-  running: 'text-krypt-purple',
+  running: 'text-krypt-accent',
   ok: 'text-krypt-win',
   steps: 'text-krypt-muted',
   budget: 'text-krypt-warn',
@@ -47,7 +47,8 @@ export function AutopilotPanel() {
   const a = st.data;
 
   const patch = async (p: Record<string, unknown>): Promise<void> => {
-    await window.krypt.config.update(p as never);
+    // "Off" that the engine never heard is a run that goes on.
+    try { await window.krypt.config.update(p as never); } catch (e) { toast.push(userMessage(e), 'error', 15_000); }
     await refresh.state();
     st.reload();
   };
@@ -68,16 +69,20 @@ export function AutopilotPanel() {
       title="Autopilot"
       description="The app runs an agent on a schedule with your AI analysis key. It gets exactly the tools and rails a connected client would."
     >
+      {/* Said before anyone pays for a run: the default mission is markets
+          closing in days, which mostly turn on news the model never saw. */}
+      <Caveat className="mb-3">
+        Autopilot cannot read the news or the web. It knows nothing after its model&apos;s training date, so do not rely on it for markets that turn on recent events.
+      </Caveat>
       {/* The front door for someone with no agent app installed: provider,
           key, mission, budget, on in paper — in one guided flow. */}
       {!config?.autopilotEnabled && (
-        <div className="mb-3 flex flex-col items-start gap-3 rounded-xl border border-krypt-purple/40 bg-gradient-to-r from-krypt-indigo/10 via-krypt-purple/10 to-krypt-pink/10 p-4 md:flex-row md:items-center">
-          <Sparkles className="h-5 w-5 shrink-0 text-krypt-purple" />
+        <div className="mb-3 flex flex-col items-start gap-3 rounded-lg border border-krypt-accent/40 bg-krypt-accent/10 p-4 md:flex-row md:items-center">
+          <Sparkles className="h-5 w-5 shrink-0 text-krypt-accent" />
           <div className="flex-1 text-sm">
-            <div className="font-medium text-white">New to Autopilot? Set it up in a few steps.</div>
+            <div className="font-medium text-white">New to Autopilot? Set it up in two steps.</div>
             <div className="mt-0.5 text-xs text-krypt-muted">
-              Pick an AI, add its key (or use a free local one), choose a mission and a budget.
-              It starts on paper: real order books, imaginary money.
+              Paste a key from an AI company, press Start. It starts with practice money.
             </div>
           </div>
           <button type="button" className="krypt-btn-primary" onClick={() => setQuick(true)} data-testid="autopilot-quickstart-open">
@@ -94,14 +99,14 @@ export function AutopilotPanel() {
             description="Off by default. Switching it off also stops a run in progress at its next step."
           />
           <div className="flex items-center justify-end gap-3">
-            <div className="text-right text-[11px] text-krypt-muted">
+            <div className="text-right text-xs text-krypt-muted">
               <div>
                 Model: <span className="font-mono text-white">{a?.model ?? '—'}</span>
                 {' '}({a?.providerLabel ?? a?.provider ?? '—'}, from AI analysis settings)
               </div>
               <div>
                 {a?.running
-                  ? <span className="text-krypt-purple">Running — step {a.step}</span>
+                  ? <span className="text-krypt-accent">Running — step {a.step}</span>
                   : a?.enabled && a.nextRunAt
                     ? `Next run ${fmtTimeShort(a.nextRunAt)}`
                     : 'Not scheduled'}
@@ -192,11 +197,11 @@ export function AutopilotPanel() {
               <div key={r.id} className="py-2">
                 <button
                   onClick={() => setOpen(open === r.id ? null : r.id)}
-                  className="flex w-full items-center gap-3 text-left text-[11px]"
+                  className="flex w-full items-center gap-3 text-left text-xs"
                 >
                   <ChevronDown className={cls('h-3.5 w-3.5 text-krypt-dim transition-transform', open !== r.id && '-rotate-90')} />
                   <span className="w-20 text-krypt-muted">{fmtTimeShort(r.startedAt)}</span>
-                  <span className={cls('w-16 uppercase tracking-wider', STATUS_TONE[r.status])}>{r.status}</span>
+                  <span className={cls('w-16 first-letter:uppercase', STATUS_TONE[r.status])}>{r.status}</span>
                   <span className="w-20 text-krypt-muted">{r.trigger}</span>
                   <span className="font-mono text-krypt-muted">{r.steps} steps</span>
                   <span className="font-mono text-krypt-muted" title={r.inputTokens === null && r.outputTokens === null
@@ -209,10 +214,10 @@ export function AutopilotPanel() {
                   </span>
                 </button>
                 {open === r.id && (
-                  <div className="mt-2 space-y-2 pl-6 text-[11px] leading-relaxed">
+                  <div className="mt-2 space-y-2 pl-6 text-xs leading-relaxed">
                     {r.summary && <p className="whitespace-pre-wrap text-krypt-muted">{r.summary}</p>}
                     {r.tools.length > 0 && (
-                      <ol className="space-y-0.5 font-mono text-[10px]">
+                      <ol className="space-y-0.5 font-mono text-xs">
                         {r.tools.map((t, i) => (
                           <li key={i} className={t.ok ? 'text-krypt-dim' : 'text-krypt-warn'}>
                             {i + 1}. {t.tool} — {t.brief.replace(/\s+/g, ' ').slice(0, 120)}
@@ -231,7 +236,7 @@ export function AutopilotPanel() {
       <Modal open={quick} onClose={() => setQuick(false)} maxWidth="max-w-2xl">
         <AutopilotQuickstart
           onDone={() => { setQuick(false); st.reload(); }}
-          onSkip={() => setQuick(false)}
+          onBack={() => setQuick(false)}
         />
       </Modal>
 

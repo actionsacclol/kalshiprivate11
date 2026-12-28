@@ -156,7 +156,7 @@ describe('the account Go live checklist', () => {
     };
     const armed = liveSwitchLines(cfg);
     expect(armed).toEqual(expect.arrayContaining([
-      'Main bot: auto-trading on', '15-minute crypto: Real orders (LIVE)', 'Scripts: live, Paper mode off',
+      'Main bot: auto-trading on', '15-minute crypto: Real orders (LIVE)', 'Your strategies: on, not kept on paper',
     ]));
     const l = accountGoLiveChecklist({ config: cfg, creds: creds(true), verify: verified, armed, ack: true });
     expect(l.steps.find((s) => s.id === 'engines')!.state).toBe('warn');
@@ -176,5 +176,46 @@ describe('reading the mode', () => {
     expect(isLive(null)).toBe(false);
     expect(bookEnvOf({ accountMode: 'live' })).toBe('production');
     expect(bookEnvOf(undefined)).toBe('paper');
+  });
+});
+
+/**
+ * "Live Kalshi data in Paper" (paperLiveData): the one setting that lets a
+ * Paper account use the saved Kalshi key, and only to open Kalshi's data
+ * connection (python/kalshi_auth.sign_data_feed_handshake). Whether this
+ * computer's key is used for anything is the user's own choice: off on a new
+ * install, never an agent's to write, never carried by a profile.
+ */
+describe('live Kalshi data in Paper is the user\'s own switch', () => {
+  const page = (p: string): string => readFileSync(join(__dirname, '..', p), 'utf8');
+
+  it('is off until the user switches it on', () => {
+    expect(page('electron/system/settings-store.ts')).toMatch(/\n {2}paperLiveData: false,/);
+  });
+
+  it('no agent can write it', () => {
+    expect(filterAgentConfigPatch({ paperLiveData: true, minEdgePtsWhale: 2 })).toEqual({ minEdgePtsWhale: 2 });
+  });
+
+  it('no profile carries it, applies it or exports it', () => {
+    const cfg = { paperLiveData: true, minEdgePtsWhale: 7 };
+    expect(isPersonalKey('paperLiveData')).toBe(true);
+    expect(omitPersonal(cfg)).toEqual({ minEdgePtsWhale: 7 });
+    expect(omitForShare(cfg)).toEqual({ minEdgePtsWhale: 7 });
+    expect(JSON.parse(profileExportJson({ id: 'p', name: 'P', config: cfg })).profile.config)
+      .toEqual({ minEdgePtsWhale: 7 });
+  });
+
+  it('is offered where the data is used, and says what the key cannot do', () => {
+    const card = page('src/components/PaperLiveData.tsx');
+    expect(card).toContain('No order can be sent over it');
+    expect(card).toContain('cannot place, change or cancel anything on your real account');
+    // Shown in Paper only, and finishing the key wizard from it is the one
+    // place the switch goes on without its own click.
+    expect(card).toContain('if (!paper || live?.available === false) return null;');
+    expect(card.match(/set\(true\)/g)?.length).toBe(2);
+    for (const p of ['src/pages/Crypto15m.tsx', 'src/pages/Settings.tsx', 'src/pages/ApiKeys.tsx']) {
+      expect(page(p)).toContain('<PaperLiveData ');
+    }
   });
 });

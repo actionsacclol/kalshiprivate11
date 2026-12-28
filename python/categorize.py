@@ -124,6 +124,23 @@ MICRO_MARKET_FILTERS = [
 ]
 
 
+# Combo markets ("multivariate events", KXMVE...): parlays of other markets'
+# outcomes, filled by a market maker answering a request for a quote. A print
+# there is the two of them agreeing a price, not somebody sweeping a public
+# book, which is all a whale signal claims to be. And the big side of it is the
+# maker laying the parlay at 95 to 100c: on a fresh install 24 of 28 "whale"
+# signals were such rows ("No 100c, confidence 96%, edge -4"), every one of
+# them "won", and the Dashboard read "Whale wins 100.0%" (2026-12-26). The
+# Terminal's lists already leave them out.
+COMBO_PREFIX = "KXMVE"
+
+
+def is_combo_market(ticker: str) -> bool:
+    return (ticker or "").upper().startswith(COMBO_PREFIX)
+
+
 def is_micro_market(ticker: str) -> bool:
+    """A market the scanners leave alone: the short crypto and weather series,
+    and every combo market."""
     upper = (ticker or "").upper()
-    return any(upper.startswith(f) for f in MICRO_MARKET_FILTERS)
+    return upper.startswith(COMBO_PREFIX) or any(upper.startswith(f) for f in MICRO_MARKET_FILTERS)

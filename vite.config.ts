@@ -1,5 +1,6 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
+import i18n from './scripts/i18n-plugin.mjs';
 import electron from 'vite-plugin-electron';
 import rendererPlugin from 'vite-plugin-electron-renderer';
 import path from 'node:path';
@@ -7,7 +8,7 @@ import path from 'node:path';
 
 export default defineConfig({
   plugins: [
-    react(),
+    react({ babel: { plugins: [i18n] } }),
     electron([
       {
         entry: 'electron/main.ts',
@@ -33,7 +34,7 @@ export default defineConfig({
   ],
   resolve: {
     alias: {
-      '@shared': path.resolve(__dirname, 'shared'),
+      '@shared': path.resolve(__dirname, 'shared'), '@i18n': path.resolve(__dirname, 'src/i18n/index.ts'),
     },
   },
   server: {

@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import logging
 import math
 import statistics
 import time
 import uuid
+import weakref
 from collections import deque
 from datetime import datetime, timezone
 from typing import Optional
@@ -15,7 +17,10 @@ import crypto15m
 import db
 import kalshi_api
 import kalshi_auth
+import kalshi_index
 import kalshi_ws
+import latency
+import paper_exchange
 import rules as rules_engine
 import shard_rail
 import trader
@@ -287,13 +292,51 @@ def maker_limit_cents(side: str, yes_bid, yes_ask, entry_cost: float) -> int:
     return max(1, min(99, int(round(float(bid) * 100))))
 
 
+def _real_quote_dollars(market: dict, key: str) -> float:
+    """`key` ('yes_bid' | 'yes_ask') in dollars when somebody really quotes it,
+    else 0.0. Kalshi's market rows write a side nobody quotes as a bid of
+    "0.0000" or an ask of "1.0000", and a market that has not opened as an ask
+    of "0.0000" (read from its public rows, 2026-12-24). The live ticker
+    writes them the same way and always sends both fields (1,069 messages over
+    one close, signed in, 2026-12-25: 342 empty asks, all "1.0000" with size
+    "0.00", 7 empty bids, all "0.0000", and the order book agreed every time),
+    so kalshi_ws stores 0 / 100. A field left out (None) was never seen and is
+    still handled. None of those is a price: 0 < p < 1 is."""
+    p = crypto15m._price_dollars(market, key)
+    return p if 0.0 < p < 1.0 else 0.0
+
+
 def side_prob_from_market(market: Optional[dict], direction: str) -> Optional[float]:
+    """The middle of the book for `direction`, from the prices somebody really
+    quotes. An ask of 1.00 means nobody offers, so it is left out, as a bid of 0
+    always was: averaged in, a YES bid of 60c with no ask read as 80c, a REAL
+    take-profit at 75c fired and sold at the 60c bid (a loss booked as a
+    take-profit), and a held DOWN position read as half of what its sellers
+    asked, so its stop fired and rested a sell far under them. One real side
+    alone is that side; with neither it is the last trade, which no stop or
+    take-profit is judged on (exit_marks)."""
     if not market:
         return None
-    yes_bid = crypto15m._price_dollars(market, "yes_bid")
-    yes_ask = crypto15m._price_dollars(market, "yes_ask")
-    up = crypto15m._mid_up(yes_bid, yes_ask, crypto15m._price_dollars(market, "last_price"))
+    up = crypto15m._mid_up(_real_quote_dollars(market, "yes_bid"),
+                           _real_quote_dollars(market, "yes_ask"),
+                           crypto15m._price_dollars(market, "last_price"))
     return up if direction == "yes" else (1.0 - up)
+
+
+# ── no new order on Kalshi's cached list ────────────────────────────────────
+# When a coin's live ticker is quiet and its order book cannot be read, the
+# snapshot still shows the market list's price (quoteSource 'list'), which
+# Kalshi serves from a cache: about 25 s behind when measured (2026-12-24: list
+# 44/45c while the book and the trades were 33/34c). Live went on BUYING on it:
+# a favorite, a rule, a pair leg or a script that looked right at a price the
+# market had left 25 s ago. Nothing new is bought on it now, real or paper; the
+# coin says why (status blockReasons) and is looked at again in the next pass.
+# Exits and settlement never read the snapshot and carry on.
+LIST_PRICE_REASON = "this coin's current price can't be read from Kalshi right now, so no new trades"
+
+
+def on_list_price(asset: dict) -> bool:
+    return (asset or {}).get("quoteSource") == "list"
 
 
 _WS_QUOTE_MAX_AGE_MS = 15_000.0
@@ -425,6 +468,11 @@ def should_enter(asset: dict, cfg: dict, *, has_open: bool, open_count: int) -> 
         return False, "max concurrent"
     if not asset.get("hasMarket"):
         return False, "no market"
+    # Before every strategy's own gate (favorite, rules, model): none of them
+    # may buy on a price that is about 25 s old. A replayed tick never carries
+    # this (list prices are not recorded), so backtests are unchanged.
+    if on_list_price(asset):
+        return False, LIST_PRICE_REASON
     if asset.get("favorite") not in ("up", "down"):
         return False, "no favorite"
     # The trading-hours gate is a HARD time control and always applies — even
@@ -540,6 +588,16 @@ def stop_loss_pct(cfg: dict) -> float:
         return 0.0
 
 
+def _bought_at_or_under(position: dict, price: float) -> bool:
+    """Was this position's average price at or under `price`? Unknown: no."""
+    try:
+        filled = float(position.get("filled_contracts") or 0)
+        cost = float(position.get("cost_usd") or 0.0)
+    except (TypeError, ValueError):
+        return False
+    return filled > 0 and cost > 0 and cost / filled <= float(price) + 1e-9
+
+
 def should_stop_loss(position: dict, side_prob: Optional[float], cfg: dict) -> bool:
     if side_prob is None:
         return False
@@ -558,7 +616,13 @@ def should_stop_loss(position: dict, side_prob: Optional[float], cfg: dict) -> b
         except (TypeError, ValueError):
             pass
     # Cents/price stop: the held side has fallen to (or below) the exit price.
-    if side_prob < crypto15m._const(cfg, "exit_threshold"):
+    # Not for a position bought at or under that price: it stood under its
+    # stop the moment it filled, and the stop sold it straight back for less.
+    # The default 40c stop did that to every "Contrarian fade" buy (the cheap
+    # side, 2 to 10c) for anyone who picked the mode from the dropdown, which
+    # left the stop as it was. The percent stop below still guards it.
+    stop_at = crypto15m._const(cfg, "exit_threshold")
+    if side_prob < stop_at and not _bought_at_or_under(position, stop_at):
         return True
     # Percent-of-entry stop: the position is down >= X% from its entry cost. 0=off.
     # A binary contract's current mark ≈ side_prob dollars, so current value is
@@ -620,9 +684,44 @@ def exec_side_prob(market: Optional[dict], side: Optional[str],
     it — the configured stop was silently bypassed and the position rode to
     settlement. Falls back to the mid when the book can't price the bid.
     (Take-profit stays on the mid: firing TP off the bid would only delay
-    locking a winner, the harmless direction.)"""
+    locking a winner, the harmless direction.)
+
+    The engine itself now asks exit_marks, which gives this number when
+    somebody bids and never a middle made of "nobody" when nobody does."""
     bid_c = _paper_side_bid_cents(market, side or "")
     return (bid_c / 100.0) if bid_c is not None else mid_prob
+
+
+def exit_marks(market: Optional[dict], direction: str) -> tuple[Optional[float], Optional[float]]:
+    """(take-profit mark, stop mark) of a held position, as 0..1 fractions, from
+    prices somebody really quotes. None = not judged on this quote. One rule for
+    real rows, paper rows, the fast exits and the stop on a part-filled entry.
+
+      our side has a bid   take-profit on the middle of the book (the bid alone
+                           when nobody offers), stop on the bid: what a sale
+                           would bring now (see exec_side_prob).
+      nobody bids for it   no take-profit: there is nobody to sell to. The stop
+                           is judged on our side's lowest ASK, the most anyone
+                           could get: other sellers already ask that little, so
+                           the position is worth less still. _place_exit then
+                           rests a sell 2c under that ask.
+      nobody quotes at all neither. The last trade is not a quote.
+
+    Before this, real rows read "nobody" (bid 0, ask 1.00, or a field the
+    ticker left out) as a price. An empty book made a held UP position worth
+    100c (take-profit, a sell rested at 98c and then followed down to the first
+    bid) and a held DOWN position worth 0c (stop, a sell rested at 0.1c: the
+    next buyer at any price got it for a tenth of a cent). With the ask left out
+    by the ticker a DOWN position's bid came out as 100 - 0 = 99.9c and its
+    stop could not fire at all."""
+    if not market:
+        return None, None
+    side = "up" if direction == "yes" else "down"
+    bid_c = _paper_side_bid_cents(market, side)
+    if bid_c is not None:
+        return side_prob_from_market(market, direction), bid_c / 100.0
+    ask_c = _paper_side_ask_cents(market, side)
+    return None, (ask_c / 100.0 if ask_c is not None else None)
 
 
 def _stop_slippage(cfg: dict) -> int:
@@ -713,6 +812,18 @@ def _crypto_shard_cash_usd() -> Optional[float]:
     return shards.get(int(idx))
 
 
+async def _balance_readable(cfg: dict, env: str) -> bool:
+    if trader.balance_is_recent(cfg, env):
+        return True
+    try:
+        # Bounded: its own retries run past a minute, and this is the pass that
+        # also looks after open positions.
+        await asyncio.wait_for(trader.refresh_balance(cfg, force=True), 5.0)
+    except Exception as e:
+        logger.info("15m balance check failed: %s", type(e).__name__)
+    return trader.balance_is_recent(cfg, env)
+
+
 async def _bankroll_usd(cfg: dict, authed: bool) -> float:
     """Money this engine can actually deploy.
 
@@ -740,8 +851,11 @@ async def _bankroll_usd(cfg: dict, authed: bool) -> float:
                 # who switched the rail off.
                 here = None if shard_rail.enabled(cfg) else _crypto_shard_cash_usd()
                 return min(usd, here) if here is not None else usd
-        except Exception:
-            pass
+        except Exception as e:
+            # The configured start bankroll stands in below, so a %-of-balance
+            # order is then sized from a number that may not match the account.
+            logger.warning("15m bankroll: balance read failed, sizing from "
+                           "start_bankroll_usd instead: %s", e)
     return max(0.0, float(cfg.get("start_bankroll_usd", 0.0) or 0.0))
 
 
@@ -790,6 +904,9 @@ def _pos_to_js(r: dict) -> dict:
         "createdAt": _iso(r.get("created_at")) or "",
         "resolvedAt": _iso(r.get("resolved_at")),
         "error": r.get("error"),
+        # Why a paper row holds fewer contracts than it asked for (or none
+        # yet): the order book showed no more. None = nothing to say.
+        "fillNote": r.get("fill_note"),
     }
 
 
@@ -822,10 +939,11 @@ def _unfunded_shard(ticker: str) -> Optional[str]:
         return None
     return kalshi_api.shard_name(idx)
 
-async def _open_entry(
-    a: dict, cfg: dict, env: str, balance_usd: float,
-    *, runner_id: str = "", paper: bool = False,
-) -> Optional[dict]:
+def plan_entry(a: dict, cfg: dict) -> Optional[dict]:
+    """Side, order style and limit for an entry the gate accepted, or None when
+    the price rules refuse it. Pure, and shared with replay.py: the backtest
+    used to price entries by its own rule (always filled, at the ask) while the
+    engine rested maker bids, so it scored a strategy nobody was running."""
     mode = (cfg.get("crypto15m_direction_mode") or "favorite").lower()
     favorite = a.get("favorite")
     fav_price = float(a.get("favoritePrice") or 0.0)
@@ -856,7 +974,6 @@ async def _open_entry(
         side = favorite
         entry_cost = float(a.get("entryCost") or fav_price)
         conf = fav_price * 100.0
-    direction = direction_for_favorite(side)
     style = (cfg.get("crypto15m_entry_style") or "maker").lower()
     if mode == "model":
         # The sniper's edge is minutes from expiry — a resting maker bid would
@@ -888,6 +1005,22 @@ async def _open_entry(
             )
             return None
         limit_cents = max(limit_cents, min(99, thr_cents))
+    return {"side": side, "style": style, "limit_cents": limit_cents,
+            "conf": conf, "mode": mode}
+
+
+async def _open_entry(
+    a: dict, cfg: dict, env: str, balance_usd: float,
+    *, runner_id: str = "", paper: bool = False,
+) -> Optional[dict]:
+    if on_list_price(a):
+        return None       # should_enter refuses it first; no caller gets past this
+    plan = plan_entry(a, cfg)
+    if plan is None:
+        return None
+    side, limit_cents, conf, mode = (
+        plan["side"], plan["limit_cents"], plan["conf"], plan["mode"])
+    direction = direction_for_favorite(side)
     order_size = compute_entry_contracts(
         cfg,
         entry_limit_cents=limit_cents,
@@ -963,6 +1096,7 @@ async def _open_entry(
         # _with_mgmt_snapshot) so a later roster/schedule change can't silently
         # disable the stop-loss/TP on an already-open position.
         "mgmt_config": _mgmt_snapshot_json(cfg),
+        "sent_ms": latency.engine_now_ms(),
     }
 
     if paper:
@@ -972,6 +1106,9 @@ async def _open_entry(
         # executable ask reaches the limit; unfilled by close → canceled). All
         # the gating above (sizing, exposure cap, wall-clock guard) already ran
         # identically to live, so paper P&L transfers to a live promotion.
+        # It buys only the contracts the order book shows inside the limit
+        # (paper_cross_at_once now, _paper_manage_position later), so a row
+        # can hold fewer than target_contracts, as a real part-filled one does.
         row.update({"status": "submitted", "dry_run": True})
         with db.get_db() as conn:
             pid = db.insert_crypto15m_position(conn, row)
@@ -979,6 +1116,8 @@ async def _open_entry(
                 f"[paper] entry {a['asset']} {direction} x{order_size} @ "
                 f"{limit_cents}c (runner {runner_id or 'default'})"
             )
+        paper_cross_at_once(pid, a, side, limit_cents, order_size)
+        with db.get_db() as conn:
             return db.fetch_crypto15m_by_id(conn, pid)
 
     # Insert the row BEFORE the POST. If the process dies between the POST and
@@ -1157,8 +1296,9 @@ async def _cancel_entry_and_finalize(pos: dict, kid: str, filled: int) -> Option
     # reads as "gone" here.
     try:
         await kalshi_api.cancel_order(kid, ticker=pos.get("ticker"), pin_env=pos.get("kalshi_env") or None)
-    except Exception:
-        pass
+    except Exception as e:
+        # Often just "already gone"; the read below decides what happened.
+        logger.info("15m cancel of entry %s failed: %s", kid, e)
     final_filled, final_cost, final_avg, final_fees = filled, None, None, None
     read_ok = False
     # A zero-fill read is NOT enough to book "canceled". The cancel above
@@ -1278,7 +1418,8 @@ async def _protect_partial_entry(pos: dict, cfg: dict) -> Optional[dict]:
 
     Take-profit is deliberately NOT evaluated here — missing a TP on a partial
     leaves profit on the table (the harmless direction); the stop is the
-    safety rail. Live rows only: paper fills are all-or-nothing."""
+    safety rail. Live rows only: a part-filled PAPER entry gets the same stop
+    in _paper_manage_position, on the order book it fills from."""
     with db.get_db() as conn:
         # _poll_entry may have just written fill progress — read the truth.
         fresh = db.fetch_crypto15m_by_id(conn, pos["id"]) or pos
@@ -1286,18 +1427,16 @@ async def _protect_partial_entry(pos: dict, cfg: dict) -> Optional[dict]:
     kid = fresh.get("kalshi_order_id")
     if filled <= 0 or not kid or fresh.get("dry_run") or fresh.get("resolved"):
         return None
-    market = _ws_quote_market(fresh["ticker"])
+    # The ticker, else the order book, else (last) the cached page: exit_quote.
+    market = await exit_quote(fresh["ticker"])
     if market is None:
-        try:
-            market = await kalshi_api.fetch_market(fresh["ticker"])
-        except Exception:
-            return None
-    mid = side_prob_from_market(market, fresh["direction"])
+        return None
+    _tp_mark, stop_mark = exit_marks(market, fresh["direction"])
     # should_stop_loss gates on status=='filled'; evaluate a view of the filled
     # portion (cost_usd already reflects only the filled contracts — the
     # partial-progress branch of _poll_entry books the parsed fill cost).
     view = {**fresh, "status": "filled"}
-    if not should_stop_loss(view, exec_side_prob(market, fresh.get("side"), mid), cfg):
+    if not should_stop_loss(view, stop_mark, cfg):
         return None
     logger.warning(
         f"[crypto15m] stop-loss on PARTIAL entry {fresh.get('asset')} "
@@ -1337,8 +1476,26 @@ async def _place_exit(
     except Exception:
         exit_cents = None
     if exit_cents is None:
-        sp = side_prob_from_market(market, direction) or 0.0
-        exit_cents = round(sp * 100, 1) - 2
+        # The full book shows no bid for our side, or could not be read: price
+        # from the quote the exit was judged on, 2c under its middle (the bid
+        # alone when nobody offers). When nobody BIDS that is 2c under our
+        # side's lowest ask: the sell rests first in line, _chase_exit leaves
+        # it there while nobody bids, and moves it down to the first bid under
+        # it (within a second with fast exits). Never the last trade, and never
+        # no number at all: that came out as -2c, floored to 0.1c, and a real
+        # position rested for sale at a tenth of a cent for the next buyer at
+        # any price. With nobody quoting either side nothing is sent, and the
+        # next pass looks again.
+        tp_mark, stop_mark = exit_marks(market, direction)
+        mark = tp_mark if tp_mark is not None else stop_mark
+        if mark is None:
+            if _warn_once(f"exit-no-quote:{pid}", 30.0):
+                logger.warning(
+                    f"[live] {reason} sell {pos['asset']}: nobody quotes this "
+                    f"market right now, so there is no price to sell at. "
+                    f"Nothing was sent; trying again on the next pass.")
+            return None
+        exit_cents = round(mark * 100, 1) - 2
     # Price `slippage` cents THROUGH the bid so a stop-loss sweeps depth and fills
     # instead of resting at the top of a falling book (0 for a take-profit).
     exit_cents = round(max(0.1, min(99.9, exit_cents - slippage)), 1)
@@ -1440,14 +1597,16 @@ async def _poll_exit(pos: dict) -> Optional[dict]:
         parsed = trader._parse_kalshi_order(order)
     except Exception:
         return None
-    sold = int(parsed.get("filled") or 0)
+    # A SALE: whole contracts rounded up (never believe fewer were sold than
+    # were), and the cash from Kalshi's exact count.
+    sold = _sold(parsed)
     remaining = int(parsed.get("remaining") or 0)
     exit_fees = float(parsed.get("fees_usd") or 0.0)
     # Kalshi reports a SELL's taker/maker_fill_cost as the OFFSETTING-leg cost
     # basis (sold*(100-sell_price)), NOT the cash received. Actual cash proceeds =
     # face value (sold contracts * $1) minus that complement. (A BUY's cost_cents
     # IS the cost paid, so the entry path is unaffected — this is exit-only.)
-    proceeds = sold - parsed["cost_cents"] / 100.0
+    proceeds = _sold_exact(parsed) - parsed["cost_cents"] / 100.0
 
     held = int(pos.get("filled_contracts") or 0)
     # A position is fully exited ONLY when every held contract is confirmed
@@ -1503,8 +1662,8 @@ async def _settle_if_closed(pos: dict, *, pin_env: Optional[str] = None) -> Opti
     if kid:
         try:
             await kalshi_api.cancel_order(kid, ticker=pos.get("ticker"), pin_env=pin_env)
-        except Exception:
-            pass
+        except Exception as e:
+            logger.info("15m cancel of exit %s before settling failed: %s", kid, e)
         # The exit may have (partially) filled between the last poll and this
         # cancel — re-read its FINAL fills so the settlement books the real
         # partial proceeds instead of a stale zero (a same-tick partial fill
@@ -1517,13 +1676,13 @@ async def _settle_if_closed(pos: dict, *, pin_env: Optional[str] = None) -> Opti
             parsed = trader._parse_kalshi_order(
                 (resp.get("order") if isinstance(resp, dict) else resp) or {}
             )
-            sold_final = int(parsed.get("filled") or 0)
+            sold_final = _sold(parsed)
             if sold_final > int(pos.get("exit_filled_contracts") or 0):
                 with db.get_db() as conn:
                     db.update_crypto15m_position(
                         conn, pos["id"],
                         exit_filled_contracts=sold_final,
-                        proceeds_usd=sold_final - parsed["cost_cents"] / 100.0,
+                        proceeds_usd=_sold_exact(parsed) - parsed["cost_cents"] / 100.0,
                         exit_fees_usd=float(parsed.get("fees_usd") or 0.0),
                     )
                     pos = db.fetch_crypto15m_by_id(conn, pos["id"]) or pos
@@ -1606,8 +1765,8 @@ async def _chase_exit(pos: dict, cfg: dict) -> Optional[dict]:
     if kid:
         try:
             await kalshi_api.cancel_order(kid, ticker=pos.get("ticker"), pin_env=pos.get("kalshi_env") or None)
-        except Exception:
-            pass
+        except Exception as e:
+            logger.info("15m cancel of exit %s before re-pricing failed: %s", kid, e)
         # CONFIRM the old order is dead before placing a replacement. If its
         # state can't be read, or it's somehow still live (cancel timed out or
         # 5xx'd while the order kept resting), skip this tick and retry on the
@@ -1620,13 +1779,13 @@ async def _chase_exit(pos: dict, cfg: dict) -> Optional[dict]:
             )
         except Exception:
             return None
-        sold = int(parsed.get("filled") or 0)
+        sold = _sold(parsed)
         if sold > 0:
             # The cancelled order filled in the race — record/resolve instead of
             # placing a second sell for the same contracts. SELL fill_cost is the
             # offsetting-leg cost; cash proceeds = face value (sold * $1) minus
             # that complement (see _poll_exit).
-            proceeds = sold - parsed["cost_cents"] / 100.0
+            proceeds = _sold_exact(parsed) - parsed["cost_cents"] / 100.0
             exit_fees = float(parsed.get("fees_usd") or 0.0)
             with db.get_db() as conn:
                 if sold >= filled:
@@ -1709,12 +1868,25 @@ async def _chase_exit(pos: dict, cfg: dict) -> Optional[dict]:
 # paper record is an honest preview of what live would have done — which is what
 # lets users race many strategies risk-free and promote only the winners.
 
-_PAPER_FEE_COEFF = {"maker": 0.0175, "taker": 0.07}
+# Kalshi charges resting orders nothing on the 15m series (fee_type "quadratic").
+_PAPER_FEE_COEFF = {"maker": 0.0, "taker": 0.07}
+
+
+def _sold(parsed: dict) -> int:
+    """Whole contracts a SELL order sold, rounded up (trader.whole_sold)."""
+    return int(parsed.get("sold", parsed.get("filled")) or 0)
+
+
+def _sold_exact(parsed: dict) -> float:
+    """What Kalshi says it sold, to the hundredth of a contract: the cash is
+    worked out from this. Rounded, 3.5 contracts sold was booked as $4.00 of
+    face value, 50c that never arrived."""
+    return float(parsed.get("filled_exact", parsed.get("filled")) or 0)
 
 
 def _paper_fee_usd(price_cents: int, contracts: int, style: str) -> float:
     """Estimate the Kalshi fee on a simulated fill, mirroring the backtest's
-    fee model (coeff·P·(1−P) per contract). Maker rests cheaper than taker."""
+    fee model (coeff·P·(1−P) per contract). A resting (maker) fill is free."""
     p = max(0.0, min(1.0, price_cents / 100.0))
     coeff = _PAPER_FEE_COEFF.get(style, 0.07)
     return round(coeff * p * (1.0 - p) * max(0, contracts), 4)
@@ -1728,108 +1900,1190 @@ def _paper_side_ask_cents(market: Optional[dict], side: str) -> Optional[float]:
     yb = crypto15m._price_dollars(market, "yes_bid")
     ya = crypto15m._price_dollars(market, "yes_ask")
     px = ya if side == "up" else ((1.0 - yb) if yb is not None else None)
-    if px is None or px <= 0:
-        return None
+    if px is None or px <= 0 or px >= 1.0:
+        return None       # 1.00 is how a side nobody offers is written
     return max(0.1, min(99.9, round(px * 100, 1)))  # deci-cent resolution
 
 
 def _paper_side_bid_cents(market: Optional[dict], side: str) -> Optional[float]:
     """Executable bid in cents to SELL the held side (up→yes bid; down→no bid
-    = 1−yes ask)."""
+    = 1−yes ask). None when nobody bids for it. Real rows read it too
+    (exit_marks, exec_side_prob), straight from the ticker or the page, so
+    "nobody" is checked here and not left to the caller: a YES ask the ticker
+    left out read as 0, and a held DOWN position's bid came out as 100 - 0 =
+    99.9c, on which a real stop-loss could never fire."""
     if not market:
         return None
-    yb = crypto15m._price_dollars(market, "yes_bid")
-    ya = crypto15m._price_dollars(market, "yes_ask")
-    px = yb if side == "up" else ((1.0 - ya) if ya is not None else None)
-    if px is None or px <= 0:
+    if side == "up":
+        px = _real_quote_dollars(market, "yes_bid")
+    else:
+        ya = _real_quote_dollars(market, "yes_ask")
+        px = (1.0 - ya) if ya else 0.0
+    if px <= 0:
         return None
     return max(0.1, min(99.9, round(px * 100, 1)))  # deci-cent resolution
+
+
+# ── the price a paper order is booked on ────────────────────────────────────
+# Paper DECIDES on Kalshi's order book (crypto15m._asset_snapshot), so it has
+# to fill, stop and take profit on the order book too. It booked on the
+# single-market page instead, which Kalshi serves from a cache (measured 5 to
+# 9c behind the book, 2026-12-24): a taker "bought" at 81c while the book
+# offered 91c, a bid at the best bid "filled" at once with no fee, and a stop
+# fired one pass later on a bid that was no longer there. The page is still
+# what says how a market settled (_settle_if_closed); it never prices a paper
+# order again.
+#
+# A book is current for this long: the same limit kalshi_api.fetch_top_of_book
+# puts on its own answer. The remembered books below are shared with real rows
+# (real_quote), which read the order book when their ticker is quiet.
+_PAPER_BOOK_MAX_AGE_MS = 2000.0
+# After a read that failed, nobody asks for that market again before this. A
+# pass and the fast exits of several positions would otherwise each wait out
+# the same dead read, one after the other.
+_PAPER_BOOK_RETRY_SEC = 1.0
+_paper_books: dict[str, dict] = {}          # ticker -> the newest top of book
+# Monotonic time of a failed read, under two kinds of key. `ticker`: any read
+# of that book failed, and no PAPER row asks again before the retry time.
+# `("real", ticker)`: a read made for a REAL position failed, and no real row
+# asks again. Apart, because they are not the same request: a Live account's
+# paper runner asks for 100 levels, and when that heavier read failed, a real
+# position in the same market was kept from its own one-level read for a
+# second and its stop went by the cached page (80c against a book at 90c).
+_paper_book_failed: dict = {}
+_paper_book_locks: "weakref.WeakValueDictionary[str, asyncio.Lock]" = weakref.WeakValueDictionary()
+
+
+def _book_market(yes_bid_cents, yes_ask_cents, quote_ms,
+                 levels: Optional[dict] = None, floors: Optional[dict] = None) -> dict:
+    """A top of book in the shape side_prob_from_market and the _paper_side_*
+    helpers read. A side nobody quotes is written the way Kalshi's own pages
+    and crypto15m._asset_snapshot write it: bid 0, ask 1.00. As None it was
+    read as 0, so with no YES ask a held DOWN position's bid came out as
+    100 - 0 = 99.9c: a script's paper sale of a position nobody would buy was
+    booked at 99.9c, and its paper stop could not fire.
+
+    `levels` / `floors` (see _levels_of_top): the contracts behind the prices,
+    which is all a paper order may trade with. Without them no size is known."""
+    def cents_of(value) -> Optional[float]:
+        try:
+            c = float(value)
+        except (TypeError, ValueError):
+            return None
+        return c if 0.0 < c < 100.0 else None
+    bid, ask = cents_of(yes_bid_cents), cents_of(yes_ask_cents)
+    return {"yes_bid_dollars": 0.0 if bid is None else bid / 100.0,
+            "yes_ask_dollars": 1.0 if ask is None else ask / 100.0,
+            "last_price_dollars": None, "quote_ms": int(quote_ms),
+            "levels": levels if levels is not None else {"yes": None, "no": None},
+            "level_floors": floors or {}}
+
+
+def _book_is_empty(market: dict) -> bool:
+    return not market["yes_bid_dollars"] and market["yes_ask_dollars"] >= 1.0
+
+
+def _quoted_market(market: dict, source: Optional[str] = None) -> dict:
+    """A quote from the live ticker or the market page with a side nobody
+    quotes written as _book_market writes it (bid 0, ask 1.00), and where it
+    came from ('feed' | 'book' | 'page'). First made for paper rows: with the
+    ask None or 0 a held DOWN paper position's bid came out as 99.9c on the
+    ticker's path. Real rows go through it too now (real_quote): they had the
+    same 99.9c, and their stop could not fire."""
+    out = dict(market)
+    out["yes_bid_dollars"] = _real_quote_dollars(market, "yes_bid")
+    out["yes_ask_dollars"] = _real_quote_dollars(market, "yes_ask") or 1.0
+    if source:
+        out["source"] = source
+    return out
+
+
+def _keep_paper_book(ticker: str, market: dict) -> None:
+    if len(_paper_books) > 64:       # markets last 15 minutes; drop the old ones
+        now_ms = latency.engine_now_ms()
+        for t in [t for t, m in _paper_books.items()
+                  if abs(now_ms - m["quote_ms"]) > _PAPER_BOOK_MAX_AGE_MS]:
+            _paper_books.pop(t, None)
+            _paper_book_failed.pop(t, None)
+            _paper_book_failed.pop(("real", t), None)
+            _snapshot_missed_books.pop(t, None)
+    _paper_books[ticker] = market
+
+
+def note_snapshot_books(assets, fetched_ms=None) -> None:
+    """Keep the order book tops a snapshot has just read. The pass that decided
+    on them then books on the same read, and Kalshi is not asked twice.
+
+    `fetched_ms`: the engine time the snapshot was built (its `fetchedMs`). A
+    snapshot is shared for 3 s (crypto15m.snapshot) by the 15m pass, the script
+    loop and the open page, so "this snapshot could not read the book" has to
+    be dated by the snapshot, not by each time it is handed in: dated "now", a
+    2.5 s old snapshot kept a real position off a book that answered again
+    (90c), and its stop was judged on the cached page (80c) and sold.
+
+    It only warms a memory, so nothing in one coin's numbers may raise out of
+    it: the real positions of every coin are managed right after."""
+    age = 0.0
+    if fetched_ms:
+        try:
+            age = max(0.0, (latency.engine_now_ms() - float(fetched_ms)) / 1000.0)
+        except (TypeError, ValueError):
+            age = 0.0
+    for a in assets or []:
+        try:
+            _note_snapshot_book(a, time.monotonic() - age)
+        except Exception as e:
+            logger.debug(f"[crypto15m] snapshot book of {a.get('asset')} not kept: {e}")
+
+
+def _note_snapshot_book(a: dict, built_at: float) -> None:
+    ticker, ms = a.get("ticker"), a.get("quoteMs")
+    if ticker and on_list_price(a):
+        # The snapshot has just waited out its deadline for this book and
+        # got nothing. A real position in that market must not wait the
+        # same second again a moment later, with every other position's
+        # stop behind it: it goes to its last resort, the page. Paper rows
+        # are not told: they come last and still get their one read.
+        if len(_snapshot_missed_books) > 64:     # markets last 15 minutes
+            cutoff = time.monotonic() - _PAPER_BOOK_RETRY_SEC
+            for t in [t for t, at in _snapshot_missed_books.items() if at < cutoff]:
+                _snapshot_missed_books.pop(t, None)
+        _snapshot_missed_books[ticker] = max(built_at, _snapshot_missed_books.get(ticker, built_at))
+        return
+    # 'feed' is read from the socket directly; 'list' is not a current price.
+    if not (a.get("hasMarket") and ticker and ms and a.get("quoteSource") == "book"):
+        return
+    held = _paper_books.get(ticker)
+    if held is not None and held["quote_ms"] >= ms:
+        return
+    yb, ya = a.get("yesBid"), a.get("yesAsk")
+    _keep_paper_book(ticker, _book_market(
+        round(float(yb) * 100, 2) if yb else None,
+        round(float(ya) * 100, 2) if ya else None, ms, *_asset_levels(a)))
+
+
+async def paper_quote(ticker: str, *, after_ms: Optional[float] = None) -> Optional[dict]:
+    """The price a PAPER (dry_run) position is booked on right now, as a
+    market-shaped dict, or None when there is no current price. On None the
+    caller books nothing in this pass (no fill, no stop, no take-profit, no
+    script sale) and tries again in the next one. Never the market page.
+
+    A Live account's paper runner keeps the live ticker it always used; a Paper
+    account has no feed and gets the top of the order book: the one this pass's
+    snapshot read if it is still current, otherwise one read of its own.
+    `after_ms`: only a book read after this engine time counts. An order cannot
+    fill on a book that was read before the order existed.
+
+    The answer carries `levels`: how many contracts stand at each price, which
+    is all a paper order may trade with (_paper_take). The ticker has prices
+    and no sizes, so beside it the socket's own order book is read (local, no
+    request), and when that is missing, one order book read as in Paper. Only
+    when that fails too does the ticker's price come back alone, with sizes
+    unknown: the caller then books nothing and the row says why."""
+    market = _ws_quote_market(ticker)
+    if market is not None:
+        quote = _quoted_market(market, "feed")
+        book = kalshi_ws.orderbook(ticker)
+        if book is not None and (book["yes"] or book["no"]):
+            quote["levels"] = {"yes": _whole_ladder(book["yes"]), "no": _whole_ladder(book["no"])}
+            quote["level_floors"] = {"yes": 0.0, "no": 0.0}
+            return quote
+        held = await _book_top_market(ticker, after_ms=after_ms)
+        if held is not None and not _book_is_empty(held):
+            return held
+        quote["levels"], quote["level_floors"] = {"yes": None, "no": None}, {}
+        return quote
+    held = await _book_top_market(ticker, after_ms=after_ms)
+    if held is None or _book_is_empty(held):
+        return None       # an empty book is not a price
+    return held
+
+
+# How long a real position may wait for order books in ONE 15m pass.
+#
+# A held real row whose ticker is quiet reads the order book (real_quote), and
+# a read that never answers costs _LIVE_TOP_DEADLINE_SEC. Done row by row that
+# was one second PER held market, one after the other, with every later stop
+# and the pass's new orders behind it: seven real positions, stops due, a book
+# request that hung and a page that took 300 ms put the last stop out 6.3 s
+# after the pass began (3.2 s before real rows read a book at all), 7.5 s with
+# the 15m switch off, and a new real buy left 4.0 s after the snapshot it was
+# decided on. A 5xx, a 429 or a refused connection answer at once; only a
+# hanging request costs this. So a pass now waits like this:
+#   * a book the snapshot of this pass could not read is not asked again by
+#     any real row for the WHOLE pass (it used to be forgotten after 1 s, in
+#     the middle of the pass);
+#   * the books of all held real markets that need one are read TOGETHER
+#     before the first row is managed (_read_books_together): one wait of at
+#     most a second, however many markets;
+#   * a book that failed there is not asked again in this pass, and after one
+#     more failed read later in the pass (a book that answered at the start
+#     and is over 2 s old by the time its row comes up) no real row waits for
+#     any book again until the next pass.
+# So a real row waits about two seconds in one pass at the very worst, and its
+# last resort is then what it always was: the ticker's one side, else the page.
+#
+# Markets whose book could not be read for a real row in the pass that is
+# running now (None between passes).
+_pass_missed_books: Optional[set] = None
+_pass_opened = False        # the rows are being managed: the opening read is over
+_pass_reads_off = False     # a book failed after that: no real row waits again
+# True in the 15m pass's own task and the reads it starts, and nowhere else.
+# The fast exits and a script's own sale run in other tasks while a pass is
+# under way: they keep to their own rules, and a read of theirs that failed
+# must not switch the pass's reads off (or the other way round).
+_in_pass: contextvars.ContextVar[bool] = contextvars.ContextVar("crypto15m_in_pass", default=False)
+# True inside fast_exit: see real_quote.
+_no_book_wait: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "crypto15m_no_book_wait", default=False)
+# ticker -> monotonic time at which a snapshot showed the list price for it,
+# which says its own read of that book had just failed (note_snapshot_books).
+_snapshot_missed_books: dict[str, float] = {}
+
+
+def _held_book(ticker: str, after_ms: Optional[float] = None) -> Optional[dict]:
+    """The remembered top of book while it is current, else None. No request."""
+    held = _paper_books.get(ticker)
+    if held is not None and (
+            abs(latency.engine_now_ms() - held["quote_ms"]) > _PAPER_BOOK_MAX_AGE_MS
+            or (after_ms is not None and held["quote_ms"] <= after_ms)):
+        return None
+    return held
+
+
+async def _book_top_market(ticker: str, *, after_ms: Optional[float] = None,
+                           real: bool = False) -> Optional[dict]:
+    """The top of the order book as _book_market writes it, or None when no
+    current book could be read. A book that WAS read and holds nobody is
+    returned (see _book_is_empty): that is an answer, not a failed read.
+
+    The one this pass's snapshot read is used while it is current, so usually
+    Kalshi is not asked again. `after_ms`: only a read after this engine time
+    counts. `real`: for a real position, which never waits longer than the
+    Live pass's own deadline, whatever mode the account is in."""
+    global _pass_reads_off
+    lock = _paper_book_locks.get(ticker)
+    if lock is None:
+        lock = _paper_book_locks[ticker] = asyncio.Lock()
+    async with lock:      # one read per market, however many positions wait
+        held = _held_book(ticker, after_ms)
+        if held is None:
+            now = time.monotonic()
+            failed = _paper_book_failed.get(("real", ticker) if real else ticker)
+            if failed is not None and now - failed < _PAPER_BOOK_RETRY_SEC:
+                return None
+            in_pass = real and _in_pass.get() and _pass_missed_books is not None
+            if in_pass and (_pass_reads_off or ticker in _pass_missed_books):
+                return None
+            missed = _snapshot_missed_books.get(ticker) if real else None
+            if missed is not None and now - missed < _PAPER_BOOK_RETRY_SEC:
+                return None
+            try:
+                if real:
+                    top = await kalshi_api.fetch_top_of_book(
+                        ticker, deadline_sec=crypto15m._LIVE_TOP_DEADLINE_SEC)
+                elif kalshi_auth.is_paper():
+                    # With the levels a paper order could trade with, in the
+                    # same one request: in a Paper account the reader asks
+                    # for crypto15m.PAPER_BOOK_DEPTH of them by itself.
+                    top = await kalshi_api.fetch_top_of_book(ticker)
+                else:
+                    # A Live account's paper runner with the feed down: real
+                    # positions are checked in the same pass, so no paper row
+                    # holds it up longer than the snapshot's own read does.
+                    top = await kalshi_api.fetch_top_of_book(
+                        ticker, deadline_sec=crypto15m._LIVE_TOP_DEADLINE_SEC,
+                        depth=crypto15m.PAPER_BOOK_DEPTH)
+            except Exception as e:
+                logger.debug(f"[crypto15m] top of book {ticker} failed: {e}")
+                top = None
+            if top is None:
+                _paper_book_failed[ticker] = time.monotonic()
+                if real:
+                    _paper_book_failed[("real", ticker)] = _paper_book_failed[ticker]
+                if in_pass and _pass_missed_books is not None:
+                    _pass_missed_books.add(ticker)
+                    _pass_reads_off = _pass_reads_off or _pass_opened
+                return None
+            _paper_book_failed.pop(ticker, None)
+            _paper_book_failed.pop(("real", ticker), None)
+            held = _book_market(top.get("yes_bid_cents"), top.get("yes_ask_cents"),
+                                top.get("read_ms") or latency.engine_now_ms(),
+                                *_levels_of_top(top))
+            _keep_paper_book(ticker, held)
+            if after_ms is not None and held["quote_ms"] <= after_ms:
+                return None
+    return held
+
+
+# ── the price a REAL position is managed on ─────────────────────────────────
+# A real position's stop and take-profit were judged on the live ticker and,
+# when it was quiet, on the single-market page, which Kalshi serves from a
+# cache (about 25 s behind the order book when measured, 2026-12-24). A stop
+# then fired on a price the market had left, or did not fire on one it had
+# reached. The order now: the ticker, then the order book (the read this pass
+# already made if it is at most 2 s old, else one read with the Live pass's 1 s
+# deadline), and the page only when neither can be had. The page is still the
+# one that says how a market settled.
+
+async def real_quote(ticker: str) -> Optional[dict]:
+    """The freshest quote for a real position as a market-shaped dict with
+    `source` ('feed' | 'book'), or None when neither could be read (the caller's
+    last resort is the market page, see exit_quote). A side nobody quotes is
+    bid 0 / ask 1.00; with both like that nobody quotes at all, and exit_marks
+    then judges nothing: an empty book is an answer, so the page (older, and
+    maybe still showing the quotes that just left) is NOT asked instead.
+
+    The ticker counts when it says both sides: Kalshi is not known to send
+    "nobody" on it in one fixed way (0 / 1.00 by what REST does; a field left
+    out is possible), and a side left out is not known to be empty. The order
+    book says which. The ticker's one real side is used alone:
+      * when the book cannot be read: it is still fresher than the page;
+      * when the book reads EMPTY: the ticker spoke in the last 15 s and showed
+        somebody, and before real rows read the book at all a stop was sold on
+        that bid. Reading "nobody at all" over it left a position with a 30c
+        bid on the ticker with no stop, for as long as the book read empty;
+      * in a fast exit (_no_book_wait) with no current book in memory: a fast
+        exit is there to act within the second, and with a book request that
+        hung it sold 1004 ms after the price that called for it (2 ms before).
+        One side is enough to act on: a stop due on the bid is due whatever
+        the ask is, and with no bid it is judged on the ask, which is at most
+        what a bid could be (exit_marks)."""
+    feed = _ws_quote_market(ticker)
+    if (feed is not None and feed.get("yes_bid_dollars") is not None
+            and feed.get("yes_ask_dollars") is not None):
+        return _quoted_market(feed, "feed")
+    one_side = _quoted_market(feed, "feed") if feed is not None else None
+    if one_side is not None and _book_is_empty(one_side):
+        one_side = None
+    if one_side is not None and _no_book_wait.get():
+        book = _held_book(ticker)
+    else:
+        book = await _book_top_market(ticker, real=True)
+    if book is not None and not (one_side is not None and _book_is_empty(book)):
+        return {**book, "source": "book"}
+    return one_side
+
+
+async def exit_quote(ticker: str) -> Optional[dict]:
+    """real_quote, and when neither the ticker nor the order book can be read,
+    the market page as the last resort. None = no price at all: sell nothing."""
+    market = await real_quote(ticker)
+    if market is not None:
+        return market
+    try:
+        page = await kalshi_api.fetch_market(ticker)
+    except Exception:
+        return None
+    return _quoted_market(page, "page") if page else None
+
+
+# ── how many contracts a paper order may trade ──────────────────────────────
+# A paper order filled IN FULL at one price, whatever the order book showed: 20
+# contracts "bought" at the best ask where 2 were offered, and a stop "sold"
+# all 20 to a bid for 3. One contract (the default size) was booked right;
+# anything larger was booked better than a real order could do, and better
+# than the backtest, which already takes only what was on offer. Now a paper
+# row trades only with contracts the order book shows, the way the paper
+# account's own orders do (paper_exchange):
+#   * an order that crosses takes the levels inside its limit, best first, each
+#     at its own price with the taker fee, and the rest waits at the limit.
+#     Never contracts another paper row took while they stayed on screen
+#     (_paper_take): two orders arriving on one book share what it shows;
+#   * what waits fills only from contracts that cross its limit on a later
+#     book and were not there before (seen_cross_qty / exit_seen_qty on the
+#     row), and that no other paper order took (paper_exchange's memory): a
+#     paper fill takes nothing out of the real book, so the same offer is
+#     still on screen at the next read. It pays its own limit and no fee: it
+#     was resting when the seller came, as the backtest books it (replay);
+#   * a sale takes the bids down to its limit, and the unsold rest waits there
+#     until the close, as the unsold rest of a real sale does (_chase_exit
+#     only moves a sale that has sold nothing);
+#   * one exception, and it is an assumption: when the price goes THROUGH a
+#     waiting order, the whole rest of it fills at its own price (_through).
+# Whole contracts only, each level rounded down: it is all the bot orders in,
+# and what the paper account and the price tape do. A level showing under one
+# contract trades nothing.
+# No size, no fill. Where a price is known but not how many contracts stand
+# behind it (a Live account's paper runner on the ticker alone, with no order
+# book to be had), nothing is booked and the row says so (fill_note). Filling
+# it whole is the assumption this replaces; filling one contract would still
+# be a guess. The backtest calls a profit that rests on such fills unproven
+# (verdict depends-on-fills), and Paper has no verdict to carry that warning.
+
+_NOTE_NO_SIZE = ("waiting: Kalshi's order book could not be read with its sizes, "
+                 "so nothing is booked yet")
+
+
+def _whole_ladder(raw) -> list:
+    """One ladder's bids, best first, as (cents, whole contracts). Levels
+    showing less than one contract are left out, and so is a level whose size
+    is not a number: int() of an infinite size raises OverflowError, which was
+    not caught here, and since a snapshot's sizes are read before the real
+    positions are managed (note_snapshot_books) one such size in ANY coin
+    ended the pass before a single real stop was looked at."""
+    out = []
+    for lvl in raw or []:
+        try:
+            px, n = round(float(lvl[0]), 1), int(float(lvl[1]))
+        except (TypeError, ValueError, IndexError, OverflowError, KeyError):
+            continue
+        if 0.0 < px < 100.0 and n >= 1:
+            out.append((px, n))
+    out.sort(reverse=True)
+    return out
+
+
+def _levels_of_top(top: dict) -> tuple[dict, dict]:
+    """(levels, floors) of an order book answer (kalshi_api.fetch_top_of_book):
+    for each of Kalshi's two bid ladders ('yes', 'no') its whole-contract
+    levels, or None when that side has a price but no size; and the price down
+    to which the list is complete (0 = all of the ladder). An answer with no
+    `levels` knows the best price of each side only.
+
+    Never raises: sizes are read for paper fills only, but the same answer
+    prices a held REAL position (real_quote), and its stop must not be lost to
+    a size or a level in a form this cannot read. Then no size is known."""
+    try:
+        return _read_levels(top)
+    except (TypeError, ValueError, IndexError, OverflowError, KeyError, AttributeError):
+        return {"yes": None, "no": None}, {}
+
+
+def _read_levels(top: dict) -> tuple[dict, dict]:
+    given = top.get("levels") if isinstance(top.get("levels"), dict) else {}
+    cut = top.get("cut") if isinstance(top.get("cut"), dict) else {}
+    ask = top.get("yes_ask_cents")
+    levels: dict = {}
+    floors: dict = {}
+    for ladder, best, size in (
+            ("yes", top.get("yes_bid_cents"), top.get("yes_bid_size")),
+            ("no", None if ask is None else round(100.0 - float(ask), 1), top.get("yes_ask_size"))):
+        raw = given.get(ladder)
+        if isinstance(raw, list):
+            levels[ladder] = _whole_ladder(raw)
+            floors[ladder] = (min((float(lv[0]) for lv in raw), default=0.0)
+                              if cut.get(ladder) else 0.0)
+        elif best is None:
+            levels[ladder], floors[ladder] = [], 0.0      # nobody there: an answer
+        elif size is None:
+            levels[ladder], floors[ladder] = None, 100.0  # a price, and no size
+        else:
+            levels[ladder], floors[ladder] = _whole_ladder([[best, size]]), float(best)
+    return levels, floors
+
+
+def _asset_levels(a: dict) -> tuple[dict, dict]:
+    """_levels_of_top for the order book a snapshot's asset was priced on: the
+    answer the snapshot kept (crypto15m.book_read), else the best price and
+    size the asset itself carries."""
+    top = crypto15m.book_read(a.get("ticker"), a.get("quoteMs"))
+    if top is None:
+        yb, ya = a.get("yesBid"), a.get("yesAsk")
+        top = {"yes_bid_cents": round(float(yb) * 100, 2) if yb else None,
+               "yes_ask_cents": round(float(ya) * 100, 2) if ya and float(ya) < 1.0 else None,
+               "yes_bid_size": a.get("yesBidSize"), "yes_ask_size": a.get("yesAskSize")}
+    return _levels_of_top(top)
+
+
+def _decision_levels(a: dict) -> dict:
+    """The contracts on offer when an entry was decided on asset `a`, in the
+    shape _paper_take reads. A Paper account decided on an order book read; a
+    Live account's paper runner on the ticker, and the socket's own order book
+    (a local read) says how much stands there. Without it the size is unknown."""
+    if a.get("quoteSource") == "feed":
+        book = kalshi_ws.orderbook(a.get("ticker") or "")
+        if book is None or not (book["yes"] or book["no"]):
+            return {"levels": {"yes": None, "no": None}, "level_floors": {}}
+        return {"levels": {"yes": _whole_ladder(book["yes"]), "no": _whole_ladder(book["no"])},
+                "level_floors": {"yes": 0.0, "no": 0.0}}
+    levels, floors = _asset_levels(a)
+    return {"levels": levels, "level_floors": floors}
+
+
+def _paper_take(ticker: str, market: dict, direction: str, action: str, limit_c: float,
+                want: int, *, resting: bool, seen: int = 0) -> Optional[tuple[int, list, bool]]:
+    """What a paper order for `want` contracts gets from the order book in
+    `market`: (contracts on screen that cross `limit_c`, [(cents, contracts),
+    ...] taken best first, whether that count is the whole of what crosses).
+    None when the book has no sizes for that side: nothing may be booked.
+
+    `resting`: the order was already there when this book was read. It gets
+    only what crosses beyond the `seen` contracts it has met before.
+
+    Nobody gets contracts another paper row already took while they stayed on
+    screen (paper_exchange's memory), whether the order waits or has just
+    arrived. Only waiting orders used to look: two scripts deciding on one book
+    with 7 contracts on offer bought 7 each, a third order a pass later bought
+    them again, and three rows sold 18 contracts to 6 buyers. 15m runners
+    cannot meet in one market (a coin held by one is closed to the rest), but
+    scripts can, with each other and with a runner. The paper ACCOUNT's own
+    orders (paper_exchange) still take the book as it stands on arrival; they
+    write the same memory, so a 15m row never takes what one of them did."""
+    ladder = paper_exchange._ladder_of(direction, action)
+    levels = (market.get("levels") or {}).get(ladder)
+    if levels is None:
+        return None
+    buy = action == "buy"
+    crossing = []          # (traded cents, the ladder's own cents, contracts)
+    for px, n in levels:
+        traded = round(100.0 - px, 1) if buy else px
+        if (traded > limit_c + 1e-9) if buy else (traded < limit_c - 1e-9):
+            break
+        crossing.append((traded, px, n))
+    cross = sum(n for _, _, n in crossing)
+    floor = float((market.get("level_floors") or {}).get(ladder) or 0.0)
+    # The list may stop short of the limit (Kalshi answers 100 levels at most;
+    # a real position's read has one). Then more may cross than was counted.
+    whole = floor <= ((100.0 - limit_c) if buy else limit_c) + 1e-9
+    paper_exchange.reconcile_taken(ticker, ladder, levels, floor)
+    if resting:
+        want = min(want, max(0, cross - seen))
+    parts = []
+    for traded, px, n in crossing:
+        if want <= 0:
+            break
+        free = n - paper_exchange.taken_from(ticker, ladder, px)
+        k = min(free, want)
+        if k > 0:
+            parts.append((traded, k))
+            paper_exchange.note_taken(ticker, ladder, px, k, n)
+            want -= k
+    return cross, parts, whole
+
+
+def _seen_after(seen: int, cross: int, whole: bool) -> int:
+    """What a resting paper order has now seen crossing its limit. A read that
+    stopped short of the limit cannot show that contracts left: taking its
+    smaller count as "they left" made the next whole read look like a refill,
+    and the same offer filled the order again."""
+    return cross if whole else max(seen, cross)
+
+
+# ── when the price goes THROUGH a waiting paper order ───────────────────────
+# A waiting order got only the contracts newly on screen inside its limit, by
+# one count (seen_cross_qty). When the market fell through a resting bid that
+# count hardly moved: what stands under the bid is small and REPLACES what
+# stood there, so it read as "not new". A bid for 100 at 90c with the price
+# falling to 80c bought 12 and lost $0.87, where the same order before sizes
+# were read bought 100 and lost $11.12; the rest of a 93c order saw an ask of
+# 82c and bought nothing. Those are the fills a real resting order always
+# gets, and they are the losing ones: Paper made large resting orders look far
+# safer in a fall than they are.
+# A real bid cannot still be there while somebody offers for less: Kalshi
+# would have matched it first. So when the other side's best price is
+# strictly better than the order's limit AND than anything the order has met
+# before, the order was in those sellers' way and the whole rest is filled at
+# its own limit (resting side, no fee), as far as contracts are proven for it
+# (below). "Than anything it has met": a paper
+# fill takes nothing out of the real book, so the asks an order bought on
+# arrival stay on screen under its limit, and they are not sellers coming
+# through it. At exactly the limit, and for offers no better than ones
+# already met, the count rule above stands. The same for the rest of a sale
+# when buyers bid over it.
+# How MUCH it gets was an assumption until 2026-12-25: the whole rest, however
+# large. Right for an order small against the flow; for one that would itself
+# have stopped the fall it booked contracts nobody sold. Now it is counted:
+#   * the contracts standing inside its limit that no paper row has taken
+#     (each level once, paper_exchange's memory), and
+#   * the contracts Kalshi's own trade list shows SOLD under its limit since
+#     the order last looked (_traded_through): a taker who sold our side for
+#     less than this bid would have been matched with it first. Only the
+#     taker's side counts. A trade where somebody BOUGHT our side under our
+#     limit lifted an offer standing there, and standing offers are the first
+#     count: both would book the same contracts twice.
+# The trade list is read while the other side's best price is strictly inside
+# the limit, one unsigned request per market and pass. Not read (a failure, or
+# a fast exit, which never waits): nothing is booked for that order on that
+# look and the next pass asks again. A dip under the limit and back between
+# two looks is still missed: nothing triggers the read.
+# (the order's client id, "buy" | "sell") -> the best price on the other side
+# this order has met inside its limit, in the held side's cents. By the order's
+# own id, not the row's number: a Reset empties the table and the numbers
+# start again. In memory only: after a restart an order that had met something
+# (seen > 0) starts from what it sees then and is not filled whole on that look.
+_paper_met: dict[tuple[str, str], float] = {}
+
+
+def _met_key(pos: dict, action: str) -> tuple[str, str]:
+    return (str(pos.get("client_order_id") or pos.get("id")), action)
+
+
+def _through(pos: dict, action: str, best_c: float, limit_c: float, seen: int) -> tuple[bool, float]:
+    """(did the price go through this waiting order, the best price it has now
+    met). `best_c`: the other side's best price now, already inside the limit.
+    Nothing is remembered here: the caller keeps the second value (_met) once
+    the book it came from has been booked."""
+    met = _paper_met.get(_met_key(pos, action))
+    better = (lambda a, b: a < b - 1e-9) if action == "buy" else (lambda a, b: a > b + 1e-9)
+    if met is None:
+        # Nothing met since the last book that did not cross (seen 0): judged
+        # against the limit. Something met that this process does not remember
+        # (a restart): not judged on this look.
+        return (seen <= 0 and better(best_c, limit_c)), best_c
+    return better(best_c, met), (best_c if better(best_c, met) else met)
+
+
+def _met(pos: dict, action: str, price_c: Optional[float]) -> None:
+    """Remember (or with None forget) the best price an order has met."""
+    if price_c is None:
+        _paper_met.pop(_met_key(pos, action), None)
+        return
+    if len(_paper_met) > 512:          # rows last 15 minutes; forgetting is safe
+        for k in list(_paper_met)[:256]:
+            _paper_met.pop(k, None)
+    _paper_met[_met_key(pos, action)] = float(price_c)
+
+
+# (order key, "buy" | "sell") -> (ms, ids of the trades at that ms): the newest
+# trade this order has counted. In memory only: an order this process did not
+# see placed starts from its first look, so a restart counts nothing twice.
+_paper_trade_cursor: dict[tuple[str, str], tuple[int, frozenset]] = {}
+# ticker -> (monotonic time, since_sec, rows): one request serves every paper
+# order waiting in that market in the same pass.
+_paper_trade_reads: dict[str, tuple[float, int, list]] = {}
+_paper_trades_failed_at = 0.0
+_TRADES_FRESH_SEC = 2.0
+# Paper rows are managed one after another, and a later row's stop waits behind
+# this read: one second for the whole call, and after a failure nobody asks
+# again for three.
+_TRADES_DEADLINE_SEC = 1.0
+_TRADES_PARK_SEC = 3.0
+_STARTED_MS = latency.engine_now_ms()
+_NEED_TRADES = object()      # "this look needs the trade list first"
+_UNREAD = object()
+
+
+def _keep_trade_cursor(key: tuple[str, str], cur: tuple[int, frozenset]) -> None:
+    if len(_paper_trade_cursor) > 512:       # rows last 15 minutes
+        for k in list(_paper_trade_cursor)[:256]:
+            _paper_trade_cursor.pop(k, None)
+    _paper_trade_cursor[key] = cur
+
+
+def _trade_ms(trade: dict) -> int:
+    # Parsed, never sliced: Kalshi writes 2 to 6 decimals.
+    at = datetime.fromisoformat(str(trade["created_time"]).replace("Z", "+00:00"))
+    if at.tzinfo is None:
+        at = at.replace(tzinfo=timezone.utc)
+    return round(at.timestamp() * 1000.0)
+
+
+def _count_through(rows: list, cur: tuple[int, frozenset], direction: str,
+                   action: str, limit_c: float) -> tuple[float, tuple[int, frozenset]]:
+    """(contracts in `rows` that traded strictly through a waiting order since
+    `cur`, the cursor after them). For a bid: takers who SOLD the held side
+    under its limit. For a resting sale: takers who BOUGHT it over its limit.
+    A trade that cannot be read counts as nothing."""
+    last_ms, last_ids = cur
+    top_ms, top_ids = last_ms, set(last_ids)
+    n = 0.0
+    for t in rows:
+        try:
+            ms = _trade_ms(t)
+            yes_c = float(t["yes_price_dollars"]) * 100.0
+            k = float(t.get("count_fp") or 0)
+        except (KeyError, TypeError, ValueError):
+            continue
+        tid = t.get("trade_id")
+        if ms < last_ms or (ms == last_ms and tid in last_ids):
+            continue
+        if ms > top_ms:
+            top_ms, top_ids = ms, {tid}
+        elif ms == top_ms:
+            top_ids.add(tid)
+        # A block trade is negotiated off the book: it fills no resting order.
+        if t.get("is_block_trade") or not 0.0 < yes_c < 100.0:
+            continue
+        taker = t.get("taker_side") or t.get("taker_outcome_side")
+        if taker not in ("yes", "no"):
+            continue
+        px = yes_c if direction == "yes" else 100.0 - yes_c
+        if action == "buy":
+            hit = taker != direction and px < limit_c - 1e-9
+        else:
+            hit = taker == direction and px > limit_c + 1e-9
+        if hit:
+            n += k
+    return n, (top_ms, frozenset(top_ids))
+
+
+async def _traded_through(pos: dict, action: str, limit_c: float):
+    """(contracts, cursor) that Kalshi's public trades show going strictly
+    through this waiting paper order since it last looked, or None when the
+    list was not read. The caller keeps the cursor once it has booked them."""
+    global _paper_trades_failed_at
+    if _no_book_wait.get():
+        return None                  # a fast exit waits for nothing
+    key = _met_key(pos, action)
+    cur = _paper_trade_cursor.get(key)
+    if cur is None:
+        sent = pos.get("sent_ms")
+        if not (action == "buy" and sent and float(sent) >= _STARTED_MS):
+            # An order this process did not see placed (a restart): what it
+            # counted before is not known, so it starts from this look.
+            return 0.0, (latency.engine_now_ms(), frozenset())
+        cur = (int(sent), frozenset())
+    ticker, since = pos["ticker"], cur[0] // 1000
+    hit = _paper_trade_reads.get(ticker)
+    now = time.monotonic()
+    if hit and now - hit[0] <= _TRADES_FRESH_SEC and hit[1] <= since:
+        rows = hit[2]
+    else:
+        if now - _paper_trades_failed_at < _TRADES_PARK_SEC:
+            return None
+        try:
+            rows = await asyncio.wait_for(
+                kalshi_api.fetch_trades_since(ticker, since), _TRADES_DEADLINE_SEC)
+        except Exception as e:       # a timeout too: asked again on a later pass
+            logger.debug(f"[paper] trades of {ticker} not read: {e!r}")
+            rows = None
+        if rows is None:
+            _paper_trades_failed_at = time.monotonic()
+            return None
+        if len(_paper_trade_reads) > 64:
+            _paper_trade_reads.clear()
+        _paper_trade_reads[ticker] = (time.monotonic(), since, rows)
+    return _count_through(rows, cur, pos["direction"], action, float(limit_c))
+
+
+def _entry_fill_fields(row: dict, parts: list, style: str) -> dict:
+    """The row after buying `parts` [(cents, contracts)] more, in the shape a
+    real part-filled entry has (_poll_entry): filled_contracts, cost_usd,
+    avg_entry_cents and fees_usd are those of the contracts held so far, and
+    status stays 'submitted' while the rest of the order waits."""
+    had = int(row.get("filled_contracts") or 0)
+    filled = had + sum(k for _, k in parts)
+    cost = float(row.get("cost_usd") or 0.0) + sum(k * px / 100.0 for px, k in parts)
+    fees = float(row.get("fees_usd") or 0.0) + sum(_paper_fee_usd(px, k, style) for px, k in parts)
+    target = int(row.get("target_contracts") or 0)
+    limit = int(row.get("entry_limit_cents") or 0)
+    done = filled >= target
+    return {
+        "status": "filled" if done else "submitted", "filled_contracts": filled,
+        # One price: that price, exactly as it was always written.
+        "avg_entry_cents": (parts[0][0] if had == 0 and len(parts) == 1
+                            else round(cost / filled * 100.0, 4)),
+        "cost_usd": cost, "fees_usd": round(fees, 4),
+        "fill_note": None if done else (
+            f"bought {filled} of {target}: all the order book showed up to "
+            f"{limit}c. The rest waits at {limit}c"),
+    }
+
+
+def _parts_text(parts: list) -> str:
+    return ", ".join(f"{k}@{px:g}c" for px, k in parts)
+
+
+def paper_cross_at_once(pid: int, a: dict, side: str, limit_cents, contracts: int) -> bool:
+    """Fill a paper order that crosses the ask it was decided on, now, with the
+    taker fee: a real order at or over the ask trades the moment it arrives.
+    Left to the next pass, a paper taker bought about 4 s later at whatever
+    the ask was by then: cheaper than the real order when the price fell, and
+    not at all when it rose past the limit.
+
+    It takes only the contracts the decision's order book showed inside the
+    limit, each level at its own price (see "how many contracts a paper order
+    may trade" above). The rest waits at the limit as status 'submitted', and
+    _paper_manage_position fills it from later books. True when it bought any.
+
+    Only on a price this pass really read (the feed or the order book, at most
+    as old as a paper book may be). An order under the ask rests, and fills
+    later only on a book read after it was placed (paper_quote)."""
+    if a.get("quoteSource") not in ("feed", "book") or contracts <= 0:
+        return False
+    ms = a.get("quoteMs")
+    if not ms or abs(latency.engine_now_ms() - float(ms)) > _PAPER_BOOK_MAX_AGE_MS:
+        return False
+    ask = a.get("upAsk") if side == "up" else a.get("downAsk")
+    try:
+        ask = float(ask)
+    except (TypeError, ValueError):
+        return False
+    if not 0.0 < ask < 1.0:
+        return False
+    ask_c = max(0.1, min(99.9, round(ask * 100, 1)))
+    if ask_c > float(limit_cents or 0):
+        return False
+    book = _decision_levels(a)
+    with db.get_db() as conn:
+        row = db.fetch_crypto15m_by_id(conn, pid)
+        if (not row or not row.get("dry_run") or row.get("status") != "submitted"
+                or int(row.get("filled_contracts") or 0) > 0):
+            return False      # never a real order, never a row already booked
+        got = _paper_take(row["ticker"], book, row["direction"], "buy",
+                          float(limit_cents), int(contracts), resting=False)
+        if got is None:
+            db.update_crypto15m_position(conn, pid, fill_note=_NOTE_NO_SIZE)
+            logger.info(f"[paper] {a.get('asset')} x{contracts}: no order book sizes, "
+                        "nothing filled at once")
+            return False
+        cross, parts, _whole = got
+        fields = {"seen_cross_qty": cross}
+        if parts:
+            fields.update(_entry_fill_fields(row, parts, "taker"))
+        db.update_crypto15m_position(conn, pid, **fields)
+    _met(row, "buy", ask_c)       # these asks stay on screen: see _through
+    if not parts:
+        return False
+    logger.info(f"[paper] fill at once {a.get('asset')} "
+                f"x{sum(k for _, k in parts)} of {contracts} @ {_parts_text(parts)}")
+    return True
+
+
+def _paper_fill_resting(pos: dict, market: dict, cfg: dict, came=_UNREAD):
+    """Fill what a waiting paper entry gets from `market`, an order book read
+    after it was placed. The row when it bought something, else None.
+    `came`: what _traded_through answered. Left out, and the look needs it
+    (sellers stand under the limit): _NEED_TRADES, and nothing was changed."""
+    pid, side = pos["id"], pos.get("side")
+    limit = int(pos.get("entry_limit_cents") or 0)
+    want = int(pos.get("target_contracts") or 0) - int(pos.get("filled_contracts") or 0)
+    seen = int(pos.get("seen_cross_qty") or 0)
+    # Has this order already met a book (at the decision, or on an earlier
+    # pass)? Then it was resting when the contracts it gets now arrived.
+    rested = pos.get("seen_cross_qty") is not None
+    if want <= 0:
+        return None
+    ask_c = _paper_side_ask_cents(market, side)
+    if ask_c is None or ask_c > limit:
+        # A book was read and nothing in it crosses: whatever crossed before
+        # has gone, and the next offer inside the limit is a new one. The
+        # shared memory of contracts taken is told too, or an offer that left
+        # and came back stayed "already bought" for every paper order.
+        _paper_take(pos["ticker"], market, pos["direction"], "buy", float(limit), 0,
+                    resting=True, seen=seen)
+        _met(pos, "buy", None)
+        if seen or not rested:
+            with db.get_db() as conn:
+                db.update_crypto15m_position(conn, pid, seen_cross_qty=0)
+        return None
+    style = (cfg.get("crypto15m_entry_style") or "maker").lower()
+    # Was the order resting when this book's sellers came? A taker meeting its
+    # first book is arriving: it pays the asks it finds, and nothing went
+    # "through" an order that was not there yet.
+    waited = style != "taker" or rested
+    through, met = _through(pos, "buy", ask_c, float(limit), seen) if waited else (False, ask_c)
+    under = waited and ask_c < float(limit) - 1e-9
+    if under and came is _UNREAD:
+        return _NEED_TRADES
+    if under and came is None:
+        return None          # the trade list was not read: asked again next pass
+    got = _paper_take(pos["ticker"], market, pos["direction"], "buy", float(limit), want,
+                      resting=not through, seen=seen)
+    if got is None:
+        if pos.get("fill_note") != _NOTE_NO_SIZE:
+            with db.get_db() as conn:
+                db.update_crypto15m_position(conn, pid, fill_note=_NOTE_NO_SIZE)
+        return None
+    _met(pos, "buy", met)
+    cross, parts, whole = got
+    fields: dict = {}
+    if pos.get("fill_note") == _NOTE_NO_SIZE:
+        fields["fill_note"] = None         # the sizes are known now
+    if _seen_after(seen, cross, whole) != seen:
+        fields["seen_cross_qty"] = _seen_after(seen, cross, whole)
+    if under:
+        # Sellers stand under this bid. It gets the contracts standing there
+        # (above; all of them when they are under everything it has met, see
+        # _through) and the contracts that were SOLD under it since its last
+        # look, as Kalshi's trade list has them. No more: the whole rest used
+        # to be booked here, sold by nobody.
+        more = min(int(came[0]), want - sum(k for _, k in parts))
+        if more > 0:
+            parts = list(parts) + [(limit, more)]
+        _keep_trade_cursor(_met_key(pos, "buy"), came[1])
+    if parts:
+        if waited:
+            # A resting MAKER buy fills at OUR posted limit — a crossing
+            # seller hits our bid at our price — not at the current ask.
+            # Booking at the ask (≤ limit) understated entry cost and biased
+            # paper P&L optimistic vs live, so a paper-validated edge could
+            # be net-negative live. A TAKER crosses and pays each ask, but
+            # only on arrival: what is left of it rests at its limit like any
+            # bid. Priced at the ask, the rest of a 93c order "bought" at 72c
+            # when the price fell through it, where the real one had been
+            # filled at 93c on the way down, and its stop was then judged
+            # from an entry 21c better than a real one.
+            parts = [(limit, sum(k for _, k in parts))]
+            style = "maker"
+        fields.update(_entry_fill_fields(pos, parts, style))
+    if not fields:
+        return None
+    with db.get_db() as conn:
+        db.update_crypto15m_position(conn, pid, **fields)
+        if not parts:
+            return None
+        logger.info(f"[paper] fill {pos['asset']} x{sum(k for _, k in parts)} "
+                    f"@ {_parts_text(parts)} ({fields['filled_contracts']} of "
+                    f"{pos.get('target_contracts')})")
+        return db.fetch_crypto15m_by_id(conn, pid)
+
+
+def _paper_book_sale(pos: dict, parts: list, reason: str, limit_c: float,
+                     seen: int, style: str) -> dict:
+    """Book `parts` [(cents, contracts)] sold from a paper position. All of it
+    sold: resolved, in the shape a paper sale always had. Part of it: the row
+    a real part-filled exit has (status 'exiting' with exit_filled_contracts,
+    proceeds_usd and exit_fees_usd so far), and the rest waits at `limit_c`
+    until it sells or the market closes (_settle_if_closed books the rest)."""
+    pid = pos["id"]
+    filled = int(pos.get("filled_contracts") or 0)
+    sold = int(pos.get("exit_filled_contracts") or 0) + sum(k for _, k in parts)
+    proceeds = float(pos.get("proceeds_usd") or 0.0) + sum(k * px / 100.0 for px, k in parts)
+    exit_fees = round(float(pos.get("exit_fees_usd") or 0.0)
+                      + sum(_paper_fee_usd(px, k, style) for px, k in parts), 4)
+    with db.get_db() as conn:
+        if sold >= filled:
+            pnl = (proceeds - float(pos.get("cost_usd") or 0.0)
+                   - float(pos.get("fees_usd") or 0.0) - exit_fees)
+            fields = {}
+            if pos.get("status") == "exiting" or pos.get("fill_note") == _NOTE_NO_SIZE:
+                fields["fill_note"] = None      # it said "part sold" or "waiting"
+            _mark_resolved(
+                conn, pid, status="settled", exit_reason=reason,
+                settlement_usd=proceeds, proceeds_usd=proceeds,
+                exit_filled_contracts=filled, exit_fees_usd=exit_fees, pnl_usd=pnl,
+                outcome_correct=1 if pnl > 0.01 else 0, **fields,
+            )
+            logger.info(f"[paper] {reason} {pos['asset']} pnl=${pnl:+.2f}")
+        else:
+            db.update_crypto15m_position(
+                conn, pid, status="exiting", exit_reason=reason,
+                exit_limit_cents=limit_c, exit_filled_contracts=sold,
+                proceeds_usd=proceeds, exit_fees_usd=exit_fees, exit_seen_qty=seen,
+                fill_note=(f"sold {sold} of {filled}: all that buyers took at "
+                           f"{limit_c:g}c or better. The rest waits at {limit_c:g}c "
+                           f"until it sells or the market closes"),
+            )
+            logger.info(f"[paper] {reason} {pos['asset']} sold {sold} of {filled} "
+                        f"({_parts_text(parts)}), the rest waits at {limit_c:g}c")
+            if _met_key(pos, "sell") not in _paper_trade_cursor:
+                # The rest rests from now: buyers who trade over it later count.
+                _keep_trade_cursor(_met_key(pos, "sell"),
+                                   (latency.engine_now_ms(), frozenset()))
+        return db.fetch_crypto15m_by_id(conn, pid)
+
+
+def paper_sell(pos: dict, market: Optional[dict], reason: str, slip: int = 0) -> Optional[dict]:
+    """Sell a held paper position into the bids `market` shows: each level at
+    its own price with the taker fee, down to the best bid less `slip` cents
+    (the stop's slippage setting). The caller holds position_lock and has just
+    read `pos` again. None when nothing could be sold: nobody bids, the bid is
+    for less than one contract, or the book has no sizes. The position is then
+    still held, and the next pass judges it again.
+
+    It used to book the whole position at the best bid less the slippage,
+    whatever stood there."""
+    bid_c = _paper_side_bid_cents(market, pos.get("side") or "")
+    if bid_c is None:
+        return None       # no quote to exit against — retry next tick
+    held = int(pos.get("filled_contracts") or 0) - int(pos.get("exit_filled_contracts") or 0)
+    if pos.get("status") != "filled" or held <= 0:
+        return None
+    # The slippage is counted from the best bid that holds a whole contract.
+    # From the very best bid, one showing 0.4 of a contract at 80c over 50
+    # contracts at 79c blocked the whole sale at slippage 0: nothing crossed
+    # "80c" that could be sold, pass after pass, where a real sale would have
+    # been moved down to the 79c buyers (_chase_exit).
+    levels = (market.get("levels") or {}).get(paper_exchange._ladder_of(pos["direction"], "sell"))
+    best_c = min(bid_c, levels[0][0]) if levels else bid_c
+    # These markets quote tenths of a cent near 0 and 100, and 0.1c is the
+    # least a sale can ask (_place_exit floors a real one there too). Floored
+    # at 1c, a position whose only buyers stood at 0.1c never sold.
+    limit_c = max(0.1, round(best_c - slip, 1))
+    got = _paper_take(pos["ticker"], market, pos["direction"], "sell", limit_c, held,
+                      resting=False)
+    if got is None:
+        if pos.get("fill_note") != _NOTE_NO_SIZE:
+            with db.get_db() as conn:
+                db.update_crypto15m_position(conn, pos["id"], fill_note=_NOTE_NO_SIZE)
+        return None
+    cross, parts, _whole = got
+    if not parts:
+        return None
+    _met(pos, "sell", bid_c)           # these bids stay on screen: see _through
+    return _paper_book_sale(pos, parts, reason, limit_c, cross, "taker")
+
+
+def _paper_sell_rest(pos: dict, market: dict, came=_UNREAD):
+    """The unsold rest of a paper sale, resting at its limit: it sells only to
+    buyers at that price or better who were not there before, at its own
+    price and as the resting side (no fee on this series). `came` and
+    _NEED_TRADES as in _paper_fill_resting, for buyers who bid over it."""
+    limit_c = float(pos.get("exit_limit_cents") or 0.0)
+    rest = int(pos.get("filled_contracts") or 0) - int(pos.get("exit_filled_contracts") or 0)
+    if limit_c <= 0 or rest <= 0:
+        return None
+    seen = int(pos.get("exit_seen_qty") or 0)
+    bid_c = _paper_side_bid_cents(market, pos.get("side") or "")
+    crosses = bid_c is not None and bid_c >= limit_c - 1e-9
+    # Buyers bid more than this sale asks: it was in their way. It sells the
+    # contracts they bid for on screen and the contracts that were BOUGHT over
+    # its price since its last look (see _through and _traded_through).
+    through, met = _through(pos, "sell", bid_c, limit_c, seen) if crosses else (False, None)
+    over = crosses and bid_c > limit_c + 1e-9
+    if over and came is _UNREAD:
+        return _NEED_TRADES
+    if over and came is None:
+        return None
+    got = _paper_take(pos["ticker"], market, pos["direction"], "sell", limit_c, rest,
+                      resting=not through, seen=seen)
+    if got is None:
+        return None       # sizes unknown: the row already says what it waits for
+    _met(pos, "sell", met)
+    cross, parts, whole = got
+    now_seen = _seen_after(seen, cross, whole)
+    if over:
+        more = min(int(came[0]), rest - sum(k for _, k in parts))
+        if more > 0:
+            parts = list(parts) + [(limit_c, more)]
+        _keep_trade_cursor(_met_key(pos, "sell"), came[1])
+    if parts:
+        return _paper_book_sale(pos, [(limit_c, sum(k for _, k in parts))],
+                                pos.get("exit_reason") or "stop_loss", limit_c, now_seen, "maker")
+    if now_seen != seen:
+        with db.get_db() as conn:
+            db.update_crypto15m_position(conn, pos["id"], exit_seen_qty=now_seen)
+    return None
+
+
+def _note_at_close(pos: dict, settled: Optional[dict]) -> Optional[dict]:
+    """A paper row's note, once the row is settled. The note of a part-sold row
+    said "the rest waits at 80c until it sells or the market closes" for good,
+    on a row that had settled; and "waiting ... nothing is booked yet" stayed
+    on a position that had been booked at the close."""
+    if not settled or not settled.get("resolved") or not settled.get("fill_note"):
+        return settled
+    note = settled["fill_note"]
+    if pos.get("status") == "exiting":
+        new = (f"sold {int(pos.get('exit_filled_contracts') or 0)} of "
+               f"{int(pos.get('filled_contracts') or 0)} before the market closed. "
+               "The rest was held to the close")
+    elif note == _NOTE_NO_SIZE:
+        new = None
+    else:
+        return settled
+    with db.get_db() as conn:
+        db.update_crypto15m_position(conn, settled["id"], fill_note=new)
+        return db.fetch_crypto15m_by_id(conn, settled["id"])
 
 
 async def _paper_manage_position(pos: dict, cfg: dict, env: str) -> Optional[dict]:
     pid = pos["id"]
     status = pos.get("status")
     direction = pos["direction"]
-    side = pos.get("side")
-    market = _ws_quote_market(pos["ticker"])
-    if market is None:
-        try:
-            market = await kalshi_api.fetch_market(pos["ticker"])
-        except Exception:
-            market = None
     close_epoch = crypto15m._parse_close_epoch(pos.get("close_time") or "")
     closed = close_epoch is not None and kalshi_auth.server_now() >= close_epoch
+    resting = status in ("submitted", "placing")
+    # Nothing trades after the close, so no price is read then: the result
+    # comes from the market page in _settle_if_closed, as it always has.
+    market = None
+    if not closed and (resting or status in ("filled", "exiting")):
+        market = await paper_quote(
+            pos["ticker"], after_ms=pos.get("sent_ms") if resting else None)
 
-    # Entry still resting: fill when the executable ask reaches our limit.
-    if status in ("submitted", "placing"):
-        ask_c = _paper_side_ask_cents(market, side)
-        if ask_c is not None and ask_c <= int(pos.get("entry_limit_cents") or 0):
-            contracts = int(pos.get("target_contracts") or 0)
-            if contracts > 0:
-                style = (cfg.get("crypto15m_entry_style") or "maker").lower()
-                # A resting MAKER buy fills at OUR posted limit — a crossing
-                # seller hits our bid at our price — not at the current ask.
-                # Booking at ask_c (≤ limit) understated entry cost and biased
-                # paper P&L optimistic vs live, so a paper-validated edge could
-                # be net-negative live. A TAKER crosses and pays the ask.
-                fill_c = ask_c if style == "taker" else int(pos.get("entry_limit_cents") or ask_c)
-                cost = contracts * fill_c / 100.0
-                fee = _paper_fee_usd(fill_c, contracts, style)
+    # Entry still resting (all of it, or the rest of a part-filled one): it
+    # fills from what crosses its limit. With no current price (market is None)
+    # nothing fills.
+    if resting:
+        row = _paper_fill_resting(pos, market, cfg) if market is not None else None
+        if row is _NEED_TRADES:
+            row = _paper_fill_resting(pos, market, cfg, came=await _traded_through(
+                pos, "buy", float(pos.get("entry_limit_cents") or 0)))
+        cur = row or pos
+        if cur.get("status") == "filled":
+            return cur
+        held = int(cur.get("filled_contracts") or 0)
+        # The window closed (or the maker-cancel lead hit): the order is
+        # cancelled. What it bought before that is the position, as for a real
+        # part-filled entry (_cancel_entry_and_finalize).
+        if closed or _entry_expired(cur, cfg):
+            with db.get_db() as conn:
+                if held > 0:
+                    db.update_crypto15m_position(
+                        conn, pid, status="filled",
+                        fill_note=(f"bought {held} of {cur.get('target_contracts')}: "
+                                   "the rest did not fill before the order ran out"))
+                else:
+                    _mark_resolved(conn, pid, status="canceled", exit_reason="unfilled_expired")
+                cur = db.fetch_crypto15m_by_id(conn, pid)
+            if held > 0 and closed:
+                return await _settle_if_closed(cur) or cur
+            return cur
+        if held > 0 and market is not None:
+            # The stop guards the contracts already bought while the rest
+            # still waits, as _protect_partial_entry does for a real order:
+            # the rest is cancelled and what is held is sold.
+            _tp_mark, stop_mark = exit_marks(market, direction)
+            if should_stop_loss({**cur, "status": "filled"}, stop_mark, cfg):
                 with db.get_db() as conn:
                     db.update_crypto15m_position(
-                        conn, pid, status="filled", filled_contracts=contracts,
-                        avg_entry_cents=fill_c, cost_usd=cost, fees_usd=fee,
-                    )
-                    logger.info(f"[paper] fill {pos['asset']} x{contracts} @ {fill_c}c")
-                    return db.fetch_crypto15m_by_id(conn, pid)
-        # Unfilled and the window closed (or the maker-cancel lead hit): cancel.
-        if closed or _entry_expired(pos, cfg):
-            with db.get_db() as conn:
-                _mark_resolved(conn, pid, status="canceled", exit_reason="unfilled_expired")
-                return db.fetch_crypto15m_by_id(conn, pid)
-        return None
+                        conn, pid, status="filled",
+                        fill_note=(f"bought {held} of {cur.get('target_contracts')}: "
+                                   "its stop fired, so the rest was cancelled"))
+                    cur = db.fetch_crypto15m_by_id(conn, pid)
+                return paper_sell(cur, market, "stop_loss", _stop_slippage(cfg)) or cur
+        return row
 
     if status == "filled":
         if closed:
-            return await _settle_if_closed(pos)
-        side_prob = side_prob_from_market(market, direction)
+            return _note_at_close(pos, await _settle_if_closed(pos))
+        if market is None:
+            return None  # no current price: no stop, no take-profit this pass
+        # The same marks a real row is judged on (exit_marks): paper must not
+        # flatter a stop the live engine would have missed, or the other way
+        # round. Paper books a sale only against a bid (paper_sell), so without
+        # one nothing is booked whichever mark says "due".
+        tp_mark, stop_mark = exit_marks(market, direction)
         reason = None
-        if should_take_profit(pos, side_prob, cfg):
+        if should_take_profit(pos, tp_mark, cfg):
             reason = "take_profit"
-        # Same bid-based stop evaluation as live (exec_side_prob) — paper must
-        # not flatter a stop the live engine would have missed, or vice versa.
-        elif should_stop_loss(pos, exec_side_prob(market, side, side_prob), cfg):
+        elif should_stop_loss(pos, stop_mark, cfg):
             reason = "stop_loss"
         if reason:
-            bid_c = _paper_side_bid_cents(market, side)
-            if bid_c is None:
-                return None  # no quote to exit against — retry next tick
-            slip = _stop_slippage(cfg) if reason == "stop_loss" else 0
-            exit_c = max(1, bid_c - slip)
-            filled = int(pos.get("filled_contracts") or 0)
-            cost = float(pos.get("cost_usd") or 0.0)
-            proceeds = filled * exit_c / 100.0
-            fee = _paper_fee_usd(exit_c, filled, "taker")  # exits sweep the book
-            pnl = proceeds - cost - float(pos.get("fees_usd") or 0.0) - fee
-            with db.get_db() as conn:
-                _mark_resolved(
-                    conn, pid, status="settled", exit_reason=reason,
-                    settlement_usd=proceeds, proceeds_usd=proceeds,
-                    exit_filled_contracts=filled, exit_fees_usd=fee, pnl_usd=pnl,
-                    outcome_correct=1 if pnl > 0.01 else 0,
-                )
-                logger.info(f"[paper] {reason} {pos['asset']} pnl=${pnl:+.2f}")
-                return db.fetch_crypto15m_by_id(conn, pid)
+            return paper_sell(pos, market, reason,
+                              _stop_slippage(cfg) if reason == "stop_loss" else 0)
         return None
 
-    # Any other state (legacy paper 'exiting'/'error') — book settlement once the
-    # window closes so it can't sit open forever; otherwise wait.
     if closed:
-        return await _settle_if_closed(pos)
+        # 'exiting': part of it was sold and the rest rode to the close. Any
+        # other state (legacy paper 'error'): book the settlement once the
+        # window closes so it can't sit open forever.
+        return _note_at_close(pos, await _settle_if_closed(pos))
+    if status == "exiting" and market is not None:
+        row = _paper_sell_rest(pos, market)
+        if row is _NEED_TRADES:
+            row = _paper_sell_rest(pos, market, came=await _traded_through(
+                pos, "sell", float(pos.get("exit_limit_cents") or 0)))
+        return row
     return None
 
 
+# One at a time per position. The normal pass, the fast exits and a script's own
+# sell run in separate tasks, and two of them selling the same contracts would
+# sell more than is held, which on Kalshi buys the other side with real cash.
+_position_locks: "weakref.WeakValueDictionary[int, asyncio.Lock]" = weakref.WeakValueDictionary()
+
+
+def position_lock(pid: int) -> asyncio.Lock:
+    lock = _position_locks.get(pid)
+    if lock is None:
+        lock = _position_locks[pid] = asyncio.Lock()
+    return lock
+
+
 async def _manage_position(pos: dict, cfg: dict, env: str) -> Optional[dict]:
+    async with position_lock(pos["id"]):
+        # Whoever held the lock before may have sold it already.
+        with db.get_db() as conn:
+            pos = db.fetch_crypto15m_by_id(conn, pos["id"]) or pos
+        if pos.get("resolved"):
+            return None
+        return await _manage_position_locked(pos, cfg, env)
+
+
+async def _manage_position_locked(pos: dict, cfg: dict, env: str) -> Optional[dict]:
     status = pos.get("status")
     # Manage with the exit rules this position was OPENED under — immune to a
     # runner being deleted/renamed or a scheduled slot rolling over mid-window.
@@ -1881,42 +3135,59 @@ async def _manage_position(pos: dict, cfg: dict, env: str) -> Optional[dict]:
     filled = int(pos.get("filled_contracts") or 0)
     cost_usd = float(pos.get("cost_usd") or 0.0)
 
-    # While the window is still OPEN, settlement is impossible — so stop-loss/
-    # take-profit detection can run off the live WS ticker quote instead of a
-    # REST fetch_market per position per tick (0.2-0.5s each, and the reason
-    # exit reaction was capped at REST cadence). Once close_time passes (or no
-    # fresh quote exists) fall back to REST, which also detects settlement.
-    market = None
-    ws_market = False
+    # The price: the live ticker, else the order book, and the market page only
+    # when neither can be read (real_quote says why). While the window is open
+    # that needs no page at all, which was a REST read per position per pass.
+    # Nothing trades after the close, so no price is read then: the page the
+    # CDN still serves for some seconds shows the last quotes of the open
+    # market (a read 1.8 s after a close still said active, 2026-12-24), a stop
+    # judged on them sent a sell into a market that had closed, and an empty
+    # book after the close read as "worth 0c".
     close_epoch = crypto15m._parse_close_epoch(pos.get("close_time") or "")
-    if close_epoch is not None and kalshi_auth.server_now() < close_epoch - 2:
-        market = _ws_quote_market(pos["ticker"])
-        ws_market = market is not None
-    if market is None:
+    now = kalshi_auth.server_now()
+    closed = close_epoch is not None and now >= close_epoch
+    market = None if closed else await real_quote(pos["ticker"])
+    if (market is not None and _book_is_empty(market) and close_epoch is not None
+            and close_epoch - now > 5 and _warn_once(f"empty-book:{pid}", 60.0)):
+        # Nobody on either side with time left is rare, and it is also what a
+        # misread order book looks like. Said in the log, so that a position
+        # whose stop is not being judged is never a silent one.
+        logger.warning(
+            f"[live] {pos.get('asset')}: nobody quotes this market on either side "
+            f"({'the order book' if market.get('source') == 'book' else 'the live ticker'}) "
+            f"with {int(close_epoch - now)} s to go, so this position's stop and "
+            f"take-profit are not judged until somebody does")
+
+    # The page says how a market settled, and only the page does. It is read
+    # from 2 s before the close (as it always was), and earlier only as the
+    # price of last resort.
+    if market is None or close_epoch is None or now >= close_epoch - 2:
         try:
-            market = await kalshi_api.fetch_market(pos["ticker"])
+            page = await kalshi_api.fetch_market(pos["ticker"])
         except Exception:
-            market = None
+            page = None
+        payout = trader._market_yes_payout(page) if page else None
+        if payout is not None:
+            our = payout if direction == "yes" else (1.0 - payout)
+            settlement = filled * our
+            pnl = settlement - cost_usd - float(pos.get("fees_usd") or 0.0)
+            correct = 1 if our >= 0.99 else (0 if our <= 0.01 else (1 if pnl > 0.01 else 0))
+            with db.get_db() as conn:
+                _mark_resolved(
+                    conn, pid, status="settled",
+                    exit_reason=(pos.get("exit_reason") or "settlement"),
+                    outcome_correct=correct, settlement_usd=settlement, pnl_usd=pnl,
+                )
+                return db.fetch_crypto15m_by_id(conn, pid)
+        if market is None and page and not closed:
+            market = _quoted_market(page, "page")
 
-    payout = trader._market_yes_payout(market) if (market and not ws_market) else None
-    if payout is not None:
-        our = payout if direction == "yes" else (1.0 - payout)
-        settlement = filled * our
-        pnl = settlement - cost_usd - float(pos.get("fees_usd") or 0.0)
-        correct = 1 if our >= 0.99 else (0 if our <= 0.01 else (1 if pnl > 0.01 else 0))
-        with db.get_db() as conn:
-            _mark_resolved(
-                conn, pid, status="settled",
-                exit_reason=(pos.get("exit_reason") or "settlement"),
-                outcome_correct=correct, settlement_usd=settlement, pnl_usd=pnl,
-            )
-            return db.fetch_crypto15m_by_id(conn, pid)
-
-    side_prob = side_prob_from_market(market, direction)
-    if should_take_profit(pos, side_prob, cfg):
+    # Take-profit on the middle of the book, stop on the executable bid, and
+    # neither on a price nobody quotes: see exit_marks.
+    tp_mark, stop_mark = exit_marks(market, direction)
+    if should_take_profit(pos, tp_mark, cfg):
         return await _place_exit(pos, market, cfg, reason="take_profit")
-    # Stop-loss evaluates on the executable BID, not the mid — see exec_side_prob.
-    if should_stop_loss(pos, exec_side_prob(market, pos.get("side"), side_prob), cfg):
+    if should_stop_loss(pos, stop_mark, cfg):
         return await _place_exit(pos, market, cfg, reason="stop_loss")
 
     return None
@@ -1976,6 +3247,11 @@ def _update_pair_hist(assets: dict) -> None:
         hist = _pair_ask_hist.setdefault(
             t, {"yes": deque(maxlen=45), "no": deque(maxlen=45)}
         )
+        if on_list_price(a):
+            # Kalshi's cached list price, about 25 s old: kept out of the
+            # history a "dip" is measured against, or an old ask would stand
+            # in it as if it had just been offered.
+            continue
         ya, na = a.get("upAsk"), a.get("downAsk")
         if ya:
             hist["yes"].append(round(float(ya) * 100.0, 1))
@@ -2173,6 +3449,10 @@ async def _run_pairs(
             continue
         if sym in directional_assets:
             continue  # the directional strategy owns this asset's window
+        if on_list_price(a):
+            # No pair leg on a price about 25 s old (see LIST_PRICE_REASON).
+            _block_reasons.setdefault(sym, LIST_PRICE_REASON)
+            continue
         mins_left = a.get("minsLeft")
         if mins_left is None:
             continue
@@ -2404,7 +3684,7 @@ def _runner_cfg_for(pos: dict, runners: list[dict], base_cfg: dict) -> dict:
 
 async def _run_runner_entries(
     r: dict, env: str, assets: dict, open_positions: list[dict],
-    updated: list[dict], held: set[str], errored: set[str], stopped: set[str],
+    updated: list[dict], held: set[str], errored: set[str], exited: set[str],
     live_ok: bool, balance_usd: float, live_why: str = "",
     force_paper: bool = False,
 ) -> list[dict]:
@@ -2444,9 +3724,11 @@ async def _run_runner_entries(
             if a is None or sym in held:
                 continue
             t = a.get("ticker")
-            if t in errored or t in stopped:
-                # errored: entry failed (e.g. exchange paused); stopped: already
-                # stopped out of this window once — both die with the window.
+            if t in errored:
+                # Entry failed (e.g. exchange paused). Dies with the window.
+                continue
+            if t in exited:
+                _block_reasons[sym] = "already sold in this market"
                 continue
             ok, why = should_enter(a, rcfg, has_open=False, open_count=open_count)
             if not ok:
@@ -2538,6 +3820,128 @@ async def _sweep_other_envs_and_reap(active_env: str) -> list[dict]:
     return out
 
 
+_FAST_EXIT_SEC = 1.0
+_fast_next: dict[int, float] = {}     # position id -> not looked at before this
+
+
+def _fast_exit_due(pos: dict, cfg: dict, env: str) -> bool:
+    """Does the newest live price call for a sell? Local reads only, so it can be
+    asked many times a second; _manage_position then decides on the same rules."""
+    close = crypto15m._parse_close_epoch(pos.get("close_time") or "")
+    if (pos.get("strategy") or "") == "pair" or close is None or kalshi_auth.server_now() >= close - 2:
+        return False
+    status, real = pos.get("status"), not pos.get("dry_run")
+    if status == "exiting":
+        # The sell order is priced above the best buyer: it has to follow the
+        # price down.
+        bid = kalshi_ws.best_bid_cents(pos["ticker"], pos["direction"])
+        limit = pos.get("exit_limit_cents")
+        return bool(real and pos.get("exit_kalshi_order_id") and bid and limit
+                    and float(limit) > bid + 1e-9)
+    partial = real and status == "submitted" and int(pos.get("filled_contracts") or 0) > 0
+    if status != "filled" and not partial:
+        return False
+    market = _ws_quote_market(pos["ticker"])
+    if market is None:
+        # Paper never has the live feed: _manage_position asks for the price. In
+        # Live a dead feed is left to the normal pass, which does the same.
+        return env == db.PAPER_ENV and status == "filled"
+    cfg = _with_mgmt_snapshot(pos, cfg)
+    # Only "is it worth a look": _manage_position decides, on real_quote (which
+    # asks the order book when the ticker left a side out).
+    tp_mark, stop_mark = exit_marks(market, pos["direction"])
+    if should_take_profit(pos, tp_mark, cfg):
+        return True
+    return should_stop_loss({**pos, "status": "filled"}, stop_mark, cfg)
+
+
+def fast_exits_due(cfg: dict) -> list[dict]:
+    """Open positions whose stop or take-profit should be handled now instead of
+    at the next pass (`crypto15m_fast_exits`)."""
+    if not cfg.get("crypto15m_fast_exits", True):
+        return []
+    env, now = trader.get_env(), time.monotonic()
+    with db.get_db() as conn:
+        rows = db.get_open_crypto15m(conn, env)
+    if not rows:
+        _fast_next.clear()
+        return []
+    runners = _resolve_runners(cfg)
+    return [p for p in rows
+            if now >= _fast_next.get(p["id"], 0.0) and not position_lock(p["id"]).locked()
+            and _fast_exit_due(p, _runner_cfg_for(p, runners, cfg), env)]
+
+
+async def fast_exit(pos: dict, cfg: dict) -> Optional[dict]:
+    """Handle one position from fast_exits_due."""
+    row = None
+    waits = _no_book_wait.set(True)       # see real_quote
+    try:
+        row = await _manage_position(
+            pos, _runner_cfg_for(pos, _resolve_runners(cfg), cfg), pos.get("kalshi_env") or "")
+    except Exception as e:
+        logger.warning(f"[crypto15m] fast exit {pos.get('asset')} failed: {e}")
+    finally:
+        _no_book_wait.reset(waits)
+    # A refused sell leaves the position held. Trying again every second would
+    # only burn the request budget the other exits need.
+    refused = pos.get("status") == "filled" and row is not None and row.get("status") == "filled"
+    _fast_next[pos["id"]] = time.monotonic() + (
+        float(cfg.get("crypto15m_poll_sec") or 4) if refused else _FAST_EXIT_SEC)
+    return row
+
+
+def _wants_a_book(pos: dict) -> Optional[tuple[bool, Optional[float]]]:
+    """Will managing this open position ask Kalshi for its order book in this
+    pass? (real, after_ms) as _book_top_market takes them, or None when it
+    will not: it is closed, its ticker or the socket's own book answers, or
+    its state reads no price. Local reads only. A wrong "no" costs nothing but
+    the wait this spares: the row still reads for itself."""
+    close = crypto15m._parse_close_epoch(pos.get("close_time") or "")
+    if close is not None and kalshi_auth.server_now() >= close:
+        return None
+    status, ticker = pos.get("status"), pos["ticker"]
+    feed = _ws_quote_market(ticker)
+    if pos.get("dry_run"):
+        if status not in ("submitted", "placing", "filled", "exiting"):
+            return None
+        book = kalshi_ws.orderbook(ticker) if feed is not None else None
+        if book is not None and (book["yes"] or book["no"]):
+            return None          # paper_quote: the ticker and the socket's book
+        return False, (pos.get("sent_ms") if status in ("submitted", "placing") else None)
+    part = status == "submitted" and int(pos.get("filled_contracts") or 0) > 0
+    if (pos.get("strategy") or "") == "pair" or not (status == "filled" or part):
+        return None
+    if (feed is not None and feed.get("yes_bid_dollars") is not None
+            and feed.get("yes_ask_dollars") is not None):
+        return None              # real_quote: the ticker says both sides
+    return True, None
+
+
+async def _read_books_together(rows: list[dict]) -> None:
+    """Read at once the order books these held positions are about to ask for,
+    each market once, so the pass waits for the slowest of them and not for
+    the sum (see _pass_missed_books). The answers land in the memory the rows
+    read first (_book_top_market), failures in the memory that keeps a row
+    from asking again. Real rows first and on their own: a paper row's read
+    may take 3 s in a Paper account, and no real stop waits behind it. Paper
+    rows had the same sum: one second per market in a Live account's pass."""
+    wants: dict[tuple[str, bool], Optional[float]] = {}
+    for pos in rows:
+        want = _wants_a_book(pos)
+        if want is None:
+            continue
+        key = (pos["ticker"], want[0])
+        # The latest of the rows' "only a book read after this" is the one
+        # read that serves them all.
+        afters = [ms for ms in (wants.get(key), want[1]) if ms is not None]
+        wants[key] = max(afters) if afters else None
+    if wants:
+        await asyncio.gather(
+            *[_book_top_market(t, after_ms=after, real=real) for (t, real), after in wants.items()],
+            return_exceptions=True)
+
+
 async def run_tick(
     cfg: dict, *, authed: bool, session_start: Optional[str] = None
 ) -> list[dict]:
@@ -2547,7 +3951,7 @@ async def run_tick(
     with db.get_db() as conn:
         open_positions = db.get_open_crypto15m(conn, env)
         errored_tickers = db.crypto15m_errored_tickers(conn, env)
-        stopped_tickers = db.crypto15m_stopped_tickers(conn, env)
+        exited_tickers = db.crypto15m_exited_tickers(conn, env)
 
     updated: list[dict] = []
     # The snapshot is only needed to OPEN entries and warm the pairs history —
@@ -2556,21 +3960,50 @@ async def run_tick(
     feature_on = bool(cfg.get("crypto15m_enabled"))
     assets: dict = {}
     if feature_on:
+        kalshi_index.touch()        # entries may go out on these prices
         snap = await crypto15m.snapshot(cfg)
         assets = {a["asset"]: a for a in snap.get("assets", [])}
+        # Paper positions are booked below on the books this snapshot read.
+        note_snapshot_books(snap.get("assets", []), snap.get("fetchedMs"))
         # Keep the pairs engine's rolling ask history warm even before any runner
         # arms, so enabling one doesn't start from a cold baseline.
         _update_pair_hist(assets)
 
     # Manage EXISTING positions with their OWN runner's config, always — turning
     # a runner (or the feature) off must never abandon an open position.
-    for pos in open_positions:
-        try:
-            row = await _manage_position(pos, _runner_cfg_for(pos, runners, cfg), env)
-            if row:
-                updated.append(row)
-        except Exception as e:
-            logger.warning(f"[crypto15m] manage {pos.get('asset')} failed: {e}")
+    # Real positions first: a paper row may wait up to 3 s for an order book
+    # read (paper_quote), and a real stop must never sit behind that. With the
+    # feed down and Kalshi slow, three paper rows held a real position's check
+    # back by 9 s.
+    # A real row reads the order book when its ticker is quiet (real_quote).
+    # How long a pass may wait for that is said at _pass_missed_books: the
+    # books are read together first, and a book that failed is not asked again.
+    global _pass_missed_books, _pass_opened, _pass_reads_off
+    now = time.monotonic()
+    _pass_missed_books = {t for t, at in _snapshot_missed_books.items()
+                          if now - at < _PAPER_BOOK_RETRY_SEC}
+    _pass_opened = _pass_reads_off = False
+    in_pass = _in_pass.set(True)
+    try:
+        real_rows = [p for p in open_positions if not p.get("dry_run")]
+        paper_rows = [p for p in open_positions if p.get("dry_run")]
+        for rows in (real_rows, paper_rows):
+            try:
+                await _read_books_together(rows)
+            except Exception as e:      # the rows below still read for themselves
+                logger.debug(f"[crypto15m] reading the held books together failed: {e}")
+            _pass_opened = True
+            for pos in rows:
+                try:
+                    row = await _manage_position(pos, _runner_cfg_for(pos, runners, cfg), env)
+                    if row:
+                        updated.append(row)
+                except Exception as e:
+                    logger.warning(f"[crypto15m] manage {pos.get('asset')} failed: {e}")
+    finally:
+        _in_pass.reset(in_pass)
+        _pass_missed_books = None
+        _pass_opened = _pass_reads_off = False
 
     # Settle other envs' closed positions + reap stale rows (env-switch orphan
     # guard + leak reaper). Runs even when the feature is off — open money must
@@ -2617,6 +4050,10 @@ async def run_tick(
                 "live runner waiting for the 15m 'Real orders (LIVE)' switch"
                 if not cfg.get("crypto15m_live") else
                 "live runner not armed (needs Live mode + a verified key)")
+    # Without a balance there is nothing to size or cap a bet against, so no new
+    # real order goes out. Exits above ran already, and paper runners carry on.
+    if live_ok and not await _balance_readable(cfg, env):
+        live_ok, live_why = False, "your Kalshi balance can't be read right now, so no new real trades"
     need_balance = any(_runner_needs_balance(r["cfg"]) for r in enabled)
     balance_usd = await _bankroll_usd(cfg, bool(authed)) if need_balance else 0.0
 
@@ -2626,7 +4063,7 @@ async def run_tick(
         try:
             updated.extend(await _run_runner_entries(
                 r, env, assets, open_positions, updated, held,
-                errored_tickers, stopped_tickers, live_ok, balance_usd,
+                errored_tickers, exited_tickers, live_ok, balance_usd,
                 live_why=live_why, force_paper=paper_account,
             ))
         except Exception as e:

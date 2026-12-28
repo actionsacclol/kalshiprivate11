@@ -4,18 +4,25 @@ import {
 import { CheckCircle, XCircle, Info, AlertTriangle, X } from 'lucide-react';
 import { cls } from '../utils/format';
 import { GlassPanel } from '../components/glass/GlassPanel';
+import { GLASS_TINTS } from '../components/glass/glassPresets';
 
 export type ToastKind = 'success' | 'error' | 'info' | 'warn';
+
+export interface ToastAction {
+  label: string;
+  onClick: () => void;
+}
 
 interface Toast {
   id: number;
   kind: ToastKind;
   message: string;
   ttl: number;
+  action?: ToastAction;
 }
 
 interface ToastApi {
-  push: (message: string, kind?: ToastKind, ttl?: number) => void;
+  push: (message: string, kind?: ToastKind, ttl?: number, action?: ToastAction) => void;
   success: (m: string) => void;
   error: (m: string) => void;
   info: (m: string) => void;
@@ -36,9 +43,9 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   const [toasts, setToasts] = useState<Toast[]>([]);
 
   const push = useCallback(
-    (message: string, kind: ToastKind = 'info', ttl = 4500) => {
+    (message: string, kind: ToastKind = 'info', ttl = 4500, action?: ToastAction) => {
       const id = nextId++;
-      setToasts((cur) => [...cur, { id, kind, message, ttl }]);
+      setToasts((cur) => [...cur, { id, kind, message, ttl, action }]);
       setTimeout(() => {
         setToasts((cur) => cur.filter((t) => t.id !== id));
       }, ttl);
@@ -60,7 +67,9 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   return (
     <ToastContext.Provider value={api}>
       {children}
-      <div className="pointer-events-none fixed right-5 top-14 z-[60] flex w-[360px] max-w-full flex-col gap-2">
+      {/* Bottom right: at the top they sat on Stop all, Start Trading and the
+          session P&L at the moment the user needed to see those change. */}
+      <div className="pointer-events-none fixed bottom-5 right-5 z-[60] flex w-[360px] max-w-full flex-col-reverse gap-2">
         {toasts.map((t) => (
           <ToastItem
             key={t.id}
@@ -86,16 +95,11 @@ function ToastItem({ toast, onClose }: { toast: Toast; onClose: () => void }) {
     toast.kind === 'warn' ? AlertTriangle :
     Info;
 
-  // Live glass, and transient: a toast only costs its SVG filter while it is
-  // on screen. The entrance/exit animate the glass element itself — an
-  // ancestor with opacity < 1 would become its backdrop root and blank the
-  // refraction for the whole fade.
   return (
     <GlassPanel
       preset="modal"
       display="flex"
-      tint="linear-gradient(165deg, rgba(30,28,48,0.62), rgba(12,12,20,0.72))"
-      style={{ boxShadow: TOAST_GLOW[toast.kind] }}
+      tint={GLASS_TINTS.modal}
       className={cls(
         'glass-pop pointer-events-auto items-start gap-3 rounded-2xl p-3',
         exit && 'opacity-0 transition-opacity duration-200',
@@ -107,10 +111,18 @@ function ToastItem({ toast, onClose }: { toast: Toast; onClose: () => void }) {
           toast.kind === 'success' && 'text-krypt-win',
           toast.kind === 'error' && 'text-krypt-loss',
           toast.kind === 'warn' && 'text-krypt-warn',
-          toast.kind === 'info' && 'text-krypt-purple',
+          toast.kind === 'info' && 'text-krypt-accent',
         )}
       />
       <div className="flex-1 text-sm text-white/95">{toast.message}</div>
+      {toast.action && (
+        <button
+          onClick={() => { onClose(); toast.action?.onClick(); }}
+          className="krypt-btn-default shrink-0 px-2.5 py-1 text-xs"
+        >
+          {toast.action.label}
+        </button>
+      )}
       <button
         onClick={onClose}
         className="text-krypt-muted transition-colors hover:text-white"
@@ -121,10 +133,3 @@ function ToastItem({ toast, onClose }: { toast: Toast; onClose: () => void }) {
     </GlassPanel>
   );
 }
-
-const TOAST_GLOW: Record<ToastKind, string> = {
-  success: 'inset 0 0 0 1px rgba(34,197,94,0.3), 0 0 30px -10px rgba(34,197,94,0.5), var(--glass-shadow)',
-  error: 'inset 0 0 0 1px rgba(239,68,68,0.38), 0 0 30px -10px rgba(239,68,68,0.5), var(--glass-shadow)',
-  warn: 'inset 0 0 0 1px rgba(245,158,11,0.38), 0 0 30px -10px rgba(245,158,11,0.45), var(--glass-shadow)',
-  info: 'inset 0 0 0 1px rgba(168,85,247,0.22), 0 0 30px -12px rgba(168,85,247,0.45), var(--glass-shadow)',
-};

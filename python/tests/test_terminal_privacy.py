@@ -30,6 +30,8 @@ EXCUSED = {
     "discord.gg": "community invite, opened in your browser",
     "www.youtube.com": "link, opened in your browser",
     "python.org.": "a URL inside a comment",
+    "github.com": "links in llms.txt, text only",
+    "127.0.0.1": "this computer: the agent server's own address, in llms.txt",
     # The cross-venue panel builds a link to the matched market. The APIs we
     # actually fetch (gamma-api / clob) ARE catalogued.
     "polymarket.com": "market link, opened in your browser",
@@ -141,6 +143,7 @@ NOT_REQUESTED = {
     "www.youtube.com": "guide video link",
     "youtube.com": "guide video link",
     "github.com": "repository link",
+    "discord.gg": "invite link in llms.txt, text only",
     "localhost": "the app's own backend",
     "127.0.0.1": "the app's own backend",
 }

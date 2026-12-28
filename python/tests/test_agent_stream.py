@@ -238,6 +238,14 @@ def test_a_refusal_is_streamed_with_the_rails_reason(events):
     assert ev["summary"] == f"buy 2 YES {TICKER} @54¢"
 
 
+def test_a_batch_that_saved_no_forecast_is_not_ok(events):
+    # The page read "ok" as "Saved its forecasts" for three refusals.
+    _call("record_forecasts", {"forecasts": [
+        {"ticker": "KXTEST-26OCT", "fair_value_cents": 140, "rationale": "a rationale that is long enough"}]})
+    ev = calls(events)[-1]
+    assert ev["outcome"] == "refused" and ev["reason"]
+
+
 def test_a_paper_fill_is_labelled_paper(events):
     fid = json.loads(_call("record_forecast", {
         "ticker": TICKER, "fair_value_cents": 80,
@@ -280,6 +288,8 @@ def test_token_and_key_material_fed_through_every_argument_is_absent(events):
             ("place_order", {"ticker": secret, "side": secret, "action": "buy",
                              "count": 1, "price_cents": 50, "forecast_id": secret}),
             ("backtest_crypto15m", {"days": secret}),
+            ("backtest_crypto15m", {"since_days": secret}),
+            ("backtest_script", {"since_days": secret}),
             ("get_price_history", {"ticker": secret, "interval": secret}),
             ("get_cross_venue", {"ticker": secret}),
             ("record_forecasts", {"model": secret, "forecasts": [
@@ -411,3 +421,11 @@ def test_a_settled_forecaster_is_scored_on_its_own_calls():
     assert f["brierAi"] == pytest.approx(0.04) and f["brierMarket"] == pytest.approx(0.25)
     assert f["skill"] > 0 and f["verdict"] == "too-few"
     assert f["open"] == []                         # settled calls are not open
+
+
+def test_a_queued_order_says_it_is_pending_and_a_sent_one_does_not():
+    # The page called a queued, then rejected, order a "REAL order".
+    args = {"ticker": "KXTEST-1", "side": "yes", "action": "buy", "count": 1, "price_cents": 50}
+    queued = mcp_server.summarize_call("place_order", args, {"pending": True, "approvalId": 4}, "live")
+    sent = mcp_server.summarize_call("place_order", args, {"filled": 1}, "live")
+    assert queued["pending"] is True and "pending" not in sent

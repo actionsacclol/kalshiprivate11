@@ -2,7 +2,6 @@ import { describe, expect, it } from 'vitest';
 import * as THREE from 'three';
 import { BODY_R, Walker, atExit, collide, exitDistance, step, visibleFrom, type WalkSpace } from '../src/hub/walk';
 import { ROOMS, SHIP_WALK } from '../src/hub/engine/layout';
-import { COUNCIL_WALK, TABLE_R, seatOf } from '../src/hub/council/room';
 
 // First-person walk (walk.ts): the hub is still read-only, so what needs
 // pinning is the room geometry — you start somewhere open, walls hold,
@@ -78,28 +77,6 @@ describe('the ship on foot', () => {
   });
 });
 
-describe('the council on foot', () => {
-  it('starts in open floor, facing the table', () => {
-    const s = COUNCIL_WALK.start;
-    expect(isFree(COUNCIL_WALK, s.x, s.z)).toBe(true);
-    expect(s.z).toBeGreaterThan(0); // in front of the table, looking down -z
-  });
-
-  it('the table and the seats are solid', () => {
-    const [x, z] = walk(COUNCIL_WALK, [0, 7], [0, 0]);
-    expect(Math.hypot(x, z)).toBeGreaterThanOrEqual(TABLE_R);
-    for (let i = 0; i < 6; i++) {
-      const [sx, sz] = seatOf(i);
-      expect(isFree(COUNCIL_WALK, sx, sz)).toBe(false);
-    }
-  });
-
-  it('stays inside the bunker', () => {
-    const [, z] = walk(COUNCIL_WALK, [6, 7], [6, 30]);
-    expect(z).toBeLessThan(8.6);
-  });
-});
-
 describe('the doors out', () => {
   it('the ship: back down the corridor and through the stern door', () => {
     const s = SHIP_WALK.start;
@@ -112,20 +89,6 @@ describe('the doors out', () => {
     const [x, z] = walk(SHIP_WALK, [-7.6, 4], [-14, 4]);
     expect(atExit(x, z, SHIP_WALK)).toBe(false);
     expect(exitDistance(x, z, SHIP_WALK)).toBeGreaterThan(1);
-  });
-
-  it('the council: the vault door is the way out, the rest of the wall is not', () => {
-    const s = COUNCIL_WALK.start;
-    expect(atExit(s.x, s.z, COUNCIL_WALK)).toBe(false);
-    const [x, z] = walk(COUNCIL_WALK, [-6.35, 3], [-6.35, -9]);
-    expect(atExit(x, z, COUNCIL_WALK)).toBe(true);
-    // off-centre still counts: the door is 3.5 m across
-    const [xo, zo] = walk(COUNCIL_WALK, [-7.6, 3], [-7.6, -9]);
-    expect(atExit(xo, zo, COUNCIL_WALK)).toBe(true);
-    // a metre short of it does not
-    expect(atExit(-6.35, -5.0, COUNCIL_WALK)).toBe(false);
-    const [x2, z2] = walk(COUNCIL_WALK, [5, 3], [5, -9]);
-    expect(atExit(x2, z2, COUNCIL_WALK)).toBe(false);
   });
 
   it('standing still by a door never throws you out', () => {

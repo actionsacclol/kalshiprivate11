@@ -1,15 +1,18 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import math
 import time
 import uuid
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Any, Optional
 
 import crypto15m
 import db
+import kalshi_api
+import kalshi_fees
 from kalshi_api import shard_name as get_shard_name
 from kalshi_api import (
     KalshiAPIError, cancel_order, fetch_market, find_order_by_client_id,
@@ -101,6 +104,14 @@ async def refresh_balance(cfg: dict, force: bool = False) -> tuple[int, int]:
         return (cached["cents"], cached["portfolio_cents"]) if cached else (0, 0)
 
 
+def balance_is_recent(cfg: dict, env: str) -> bool:
+    """Was this account's balance really read lately? refresh_balance answers a
+    failed read with the last good figure, however old it is."""
+    c = _balance_cache.get(env)
+    limit = max(300.0, 3 * float(cfg.get("balance_poll_interval", 60)))
+    return bool(c) and asyncio.get_running_loop().time() - c["at"] <= limit
+
+
 def cached_shard_balances(env: str | None = None) -> dict | None:
     """{exchange_index: dollars} from the last successful balance read, or
     None when we do not know — no successful read yet, or a key whose response
@@ -143,41 +154,116 @@ def _compute_position_usd(balance_usd: float, edge_pts: float, cfg: dict) -> flo
 
 
 
+def reach_cents(ask_cents: float) -> int:
+    """The whole-cent limit that reaches a seller at `ask_cents`: rounded UP.
+
+    Combo markets and the ends of others trade in tenths of a cent. An ask of
+    58.4c used to become an order at 58c, which waits just below the seller
+    instead of buying (9 of 21 combo books on 2026-12-24). A limit is the most we
+    pay, not the price: at 59c the seller's 58.4c is still what it costs."""
+    return math.ceil(round(ask_cents, 4))
+
+
 def _best_cross_price_cents(orderbook: dict, side: str) -> Optional[int]:
     side = side.lower()
     opposing_bids = orderbook.get("no" if side == "yes" else "yes") or []
     if not opposing_bids:
         return None
     try:
-        # round, don't truncate: book levels are deci-cent FLOATS now (a 5.7c
-        # opposing bid must cross at 94c, not int(5.7)->5 -> 95c overbid).
-        best = max(int(round(float(b[0]))) for b in opposing_bids
-                   if b and b[0] is not None)
-    except (ValueError, TypeError):
+        best = max(float(b[0]) for b in opposing_bids if b and b[0] is not None)
+        cross = reach_cents(100.0 - best)
+    except (ValueError, TypeError, OverflowError):
         return None
-    cross = 100 - best
-    return cross if 1 <= cross <= 99 else None
+    # A seller above 99c is answered with 99, which the price limits then judge.
+    # None would mean "no seller" and send an order at a guessed price instead.
+    return min(cross, 99) if cross >= 1 else None
+
+
+_LEVELS_KEPT = 10
+
+
+def _book_levels(book: dict) -> Optional[str]:
+    """The best bids of both sides as JSON. Never raises: it is only a record,
+    and the order it sits next to must go out at the right price without it."""
+    try:
+        return json.dumps({side: sorted(([float(b[0]), round(float(b[1]), 2)]
+                                         for b in book.get(side) or []), reverse=True)[:_LEVELS_KEPT]
+                           for side in ("yes", "no")}, separators=(",", ":"))
+    except (TypeError, ValueError, IndexError):
+        return None
+
+
+def _book_top(book: dict) -> Optional[dict]:
+    """Best YES bid and ask as fractions, and the best levels with their sizes,
+    for the backtest's record. None when both sides are empty: that is also what
+    a failed read looks like."""
+    try:
+        yes = max((float(b[0]) for b in book.get("yes") or []), default=None)
+        no = max((float(b[0]) for b in book.get("no") or []), default=None)
+    except (TypeError, ValueError, IndexError):
+        return None
+    if yes is None and no is None:
+        return None
+    return {"yes_bid": None if yes is None else round(yes / 100, 4),
+            "yes_ask": None if no is None else round((100 - no) / 100, 4),
+            "book_ms": int(time.time() * 1000),
+            "levels": _book_levels(book)}
+
+
+def _save_books(candidates: list[tuple[dict, str]]) -> None:
+    """Keep the book each tried signal was priced on. After the orders are out,
+    and never at their expense: a failure here is only logged."""
+    tried = [(sig, src) for sig, src in candidates if sig.get("book")]
+    if not tried:
+        return
+    try:
+        with db.get_db() as conn:
+            for sig, src in tried:
+                # A convergence signal is identified by its newest whale.
+                table = "alerts" if src == "momentum" else "whale_trades"
+                db.save_signal_book(conn, table, sig["id"], sig["book"])
+    except Exception as e:
+        logger.warning(f"signal books not saved: {e}")
+
+
+def market_top_cents(signal_price_cents: float, cfg: dict) -> int:
+    """The most a "market" order pays. It takes whatever is on offer up to here.
+
+    This used to be the highest entry price alone, which the slippage check then
+    compared with the signal: at the defaults that refused every signal under
+    80¢, so the style almost never traded."""
+    top = int(cfg.get("max_entry_price_cents", 99) or 99)
+    slip = int(cfg.get("max_entry_slippage_cents", 0) or 0)
+    if slip > 0:
+        top = min(top, int(signal_price_cents) + slip)
+    return max(1, min(99, top))
 
 
 async def _compute_limit_price_cents(
-    ticker: str, direction: str, signal_price_cents: int, cfg: dict
+    ticker: str, direction: str, signal_price_cents: int, cfg: dict,
+    seen: Optional[dict] = None,
 ) -> int:
+    """`seen`, when given, receives the book this price came from as seen["book"]."""
     direction = direction.lower()
     style = cfg.get("order_style", "limit_cross")
-    if style == "market":
-        # Cross at the user's max entry price, not a hardcoded 99¢. Returning 99
-        # made every market-style order fail the entry-price band check below
-        # (and risked overpaying) whenever max_entry_price_cents < 99.
-        return max(1, min(99, int(cfg.get("max_entry_price_cents", 99) or 99)))
     try:
         book = await get_orderbook(ticker)
+        if seen is not None:
+            seen["book"] = _book_top(book)
         cross = _best_cross_price_cents(book, direction)
         if cross is not None:
+            if style == "market":
+                top = market_top_cents(signal_price_cents, cfg)
+                # Out of the user's price range the ask itself goes back, and
+                # execute_signal refuses it: nothing may rest up there.
+                return top if int(cfg["min_entry_price_cents"]) <= cross <= top else cross
             if style == "limit_mid":
                 our_bids = book.get(direction) or []
                 if our_bids:
+                    # Down, as the ask goes up: halfway then never reaches the
+                    # seller, and the order waits as this style promises.
                     best_ours = max(
-                        int(round(float(b[0]))) for b in our_bids
+                        math.floor(float(b[0])) for b in our_bids
                         if b and b[0] is not None
                     )
                     return max(1, min(99, (cross + best_ours) // 2))
@@ -222,12 +308,14 @@ def _compute_edge(signal: dict, source: str) -> float:
     return conf - implied
 
 
-def _taker_fee_cents(price_cents: int) -> float:
+def _taker_fee_cents(price_cents: int, ticker: Optional[str] = None) -> float:
     """Kalshi taker fee in cents per contract at `price_cents` — the continuous
     marginal rate 7·p·(1−p) (per-order round-up is negligible at the main
-    engine's multi-contract sizes). ~1.75c at 50c, ~0.9c at 85c."""
+    engine's multi-contract sizes). ~1.75c at 50c, ~0.9c at 85c. With a
+    ticker, the series' own rate where its record was read (kalshi_fees): a
+    few series charge none."""
     p = max(1, min(99, int(price_cents))) / 100.0
-    return 7.0 * p * (1.0 - p)
+    return kalshi_fees.coeff(ticker)[0] * 100.0 * p * (1.0 - p)
 
 
 def _net_edge(signal: dict, source: str, cfg: dict) -> float:
@@ -237,7 +325,7 @@ def _net_edge(signal: dict, source: str, cfg: dict) -> float:
     edge = _compute_edge(signal, source)
     if cfg.get("fee_aware_edge", True):
         _, cost_cents = _signal_cost_cents(signal, source)
-        edge -= _taker_fee_cents(cost_cents)
+        edge -= _taker_fee_cents(cost_cents, signal.get("ticker"))
     return edge
 
 
@@ -408,8 +496,8 @@ def _breach_persists(env: str, kind: str, breached: bool) -> bool:
             try:
                 with db.get_db() as conn:
                     db.set_risk_breach_start(conn, env, kind, None)
-            except Exception:
-                pass
+            except Exception as e:
+                logger.warning("daily risk: could not clear the saved %s breach: %s", kind, e)
         return False
     first = _day_risk_breach.get(key)
     if first is None:
@@ -420,7 +508,9 @@ def _breach_persists(env: str, kind: str, breached: bool) -> bool:
             try:
                 with db.get_db() as conn:
                     persisted = db.get_risk_breach_start(conn, env, kind)
-            except Exception:
+            except Exception as e:
+                logger.warning("daily risk: could not read the saved %s breach, "
+                               "so its timer restarts: %s", kind, e)
                 persisted = None
         first = float(persisted) if (persisted and persisted <= now) else now
         _day_risk_breach[key] = first
@@ -428,8 +518,9 @@ def _breach_persists(env: str, kind: str, breached: bool) -> bool:
             try:
                 with db.get_db() as conn:
                     db.set_risk_breach_start(conn, env, kind, first)
-            except Exception:
-                pass
+            except Exception as e:
+                logger.warning("daily risk: could not save the %s breach, so a "
+                               "restart would forget it: %s", kind, e)
     return (now - first) >= _DAY_RISK_PERSIST_SEC
 
 
@@ -485,12 +576,13 @@ def _is_blocked_by_daily_risk(cfg: dict, env: str) -> tuple[bool, str]:
 _DAY_INDEX = {"mon": 0, "tue": 1, "wed": 2, "thu": 3, "fri": 4, "sat": 5, "sun": 6}
 
 
-def _is_blocked_by_trading_hours(cfg: dict) -> tuple[bool, str]:
+def _is_blocked_by_trading_hours(cfg: dict, now=None) -> tuple[bool, str]:
     if not cfg.get("trading_hours_enabled"):
         return False, ""
     from datetime import datetime, timedelta, timezone
     offset_min = int(cfg.get("trading_timezone_offset_min", 0) or 0)
-    local_now = datetime.now(timezone.utc) + timedelta(minutes=offset_min)
+    # `now` (already local) lets the backtest ask about a recorded moment.
+    local_now = now or datetime.now(timezone.utc) + timedelta(minutes=offset_min)
     days = [d.lower() for d in (cfg.get("trading_days") or [])]
     weekday_short = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"][local_now.weekday()]
     if weekday_short not in days:
@@ -578,8 +670,15 @@ async def execute_signal(
         return None
 
     limit_cents = await _compute_limit_price_cents(
-        signal["ticker"], direction, signal_cost_cents, cfg
+        signal["ticker"], direction, signal_cost_cents, cfg, signal
     )
+    if source == "momentum":
+        # A momentum alert is not a trade at a price, so there is nothing to fall
+        # back on: without a seller in view, the order would rest at a guess.
+        book = signal.get("book") or {}
+        if book.get("yes_ask" if direction == "yes" else "yes_bid") is None:
+            logger.info(f"[skip] {signal['ticker']}: no current price to buy at")
+            return None
     if not (cfg["min_entry_price_cents"] <= limit_cents <= cfg["max_entry_price_cents"]):
         logger.info(
             f"[skip] {signal['ticker']}: order price {limit_cents}c outside band "
@@ -662,11 +761,21 @@ async def execute_signal(
         # been delivered before the abort. Route both through the coid-lookup
         # recovery instead of booking a phantom 'error' row that hides a live
         # order from the exposure/open-count/dup-market caps.
+        #
+        # Kalshi's own codes for that answer are 409 order_already_exists and
+        # 409 order_in_progress (docs: getting_started/order_errors). This
+        # looked for the word "duplicate" alone, which is in neither, so both
+        # were booked as "not placed" with no lookup: a real order the app
+        # called failed, and bought again on the next scan. A 408 is Kalshi
+        # giving up on a request it may already have carried out.
         body_l = str(e.body).lower()
+        at_kalshi = kalshi_api.rejection_code(e) in kalshi_api.MAYBE_PLACED_CODES
         maybe_delivered = (
-            "duplicate" in body_l
+            at_kalshi
+            or "duplicate" in body_l
             or ("client_order_id" in body_l and "exist" in body_l)
             or (e.status == 409 and "env_changed" in body_l)
+            or e.status == 408
         )
         if e.status and 400 <= int(e.status) < 500 and not maybe_delivered:
             row["status"] = "error"
@@ -676,7 +785,8 @@ async def execute_signal(
                 pid = db.insert_bot_position(conn, row)
                 db.log_event(conn, pid, "error", note=row["error"])
                 return db.fetch_position_by_id(conn, pid)
-        return await _book_lost_entry(row, signal, client_order_id, f"HTTP {e.status}")
+        return await _book_lost_entry(row, signal, client_order_id, f"HTTP {e.status}",
+                                      at_kalshi=at_kalshi)
     except Exception as e:
         return await _book_lost_entry(
             row, signal, client_order_id, f"{type(e).__name__}: {str(e)[:160]}"
@@ -696,7 +806,7 @@ async def execute_signal(
 
 
 async def _book_lost_entry(
-    row: dict, signal: dict, client_order_id: str, err: str
+    row: dict, signal: dict, client_order_id: str, err: str, *, at_kalshi: bool = False,
 ) -> Optional[dict]:
     """An entry POST raised but may have been delivered. Adopt the live order
     if the coid lookup finds it; book 'error' only on a confirmed miss. On an
@@ -707,7 +817,12 @@ async def _book_lost_entry(
     an env flip the current credentials query the other account, where the
     order can never appear — that's an unconfirmable lookup, not a miss. The
     row stays 'submitted' and the env-scoped poll resolves it when its env is
-    active again."""
+    active again.
+
+    `at_kalshi`: Kalshi itself said an order with this id is there or on its
+    way in. A new order takes 1 to 3 seconds to show in the lists, so a lookup
+    that finds nothing is not a miss then either: the row stays 'submitted'
+    and the poll adopts the order, or gives it up after its own misses."""
     found = None
     confirmed = False
     row_env = row.get("kalshi_env")
@@ -717,13 +832,14 @@ async def _book_lost_entry(
                 client_order_id, ticker=signal["ticker"], pin_env=row_env,
             )
             confirmed = True
-        except Exception:
-            pass
+        except Exception as e:
+            logger.warning("order %s: lookup after a lost response failed, "
+                           "outcome unknown: %s", client_order_id, e)
     if found:
         row["status"] = "submitted"
         row["kalshi_order_id"] = found.get("order_id")
         note = f"response lost ({err}); recovered via coid"
-    elif confirmed:
+    elif confirmed and not at_kalshi:
         row["status"] = "error"
         row["error"] = err
         note = err
@@ -744,8 +860,11 @@ async def scan_for_trades(cfg: dict) -> list[dict]:
     global _last_scan_skip_log
     now_ts = time.time()
 
-    def _skip_log(reason: str) -> None:
+    def _skip_log(reason: str, idle: bool = False) -> None:
+        # `idle`: nothing is wrong, there was just nothing to do. The Trading
+        # checks panel shows those grey, not as a red failure.
         last_cycle["skipReason"] = reason
+        last_cycle["idle"] = idle
         last_cycle["at"] = time.time()
         # Dedup on the stable prefix — reasons embed live values ("today
         # pnl=$-51.37") that change every snapshot, which defeated the dedup
@@ -759,7 +878,7 @@ async def scan_for_trades(cfg: dict) -> list[dict]:
         logger.info(f"[skip-cycle] {reason}")
 
     if not cfg.get("enable_trading"):
-        _skip_log("enable_trading=false (master kill-switch off in Settings)")
+        _skip_log("The main bot is off. Press Start Trading to run it.", idle=True)
         return []
 
     env = get_env()
@@ -824,18 +943,23 @@ async def scan_for_trades(cfg: dict) -> list[dict]:
 
     if not candidates:
         bits = []
+        if not (cfg.get("trade_whales") or cfg.get("trade_momentum") or cfg.get("trade_convergence")):
+            # The state of a new install: one sentence that says where the switch is.
+            _skip_log("The main bot follows no signals yet. Turn on whale or momentum signals in "
+                      "Settings, under Bot signals.", idle=True)
+            return []
         if not cfg.get("trade_whales"):
-            bits.append("whales OFF")
+            bits.append("big-trade signals are switched off")
         if not cfg.get("trade_momentum"):
-            bits.append("momentum OFF")
+            bits.append("price-move signals are switched off")
         if not bits:
             bits.append(
-                f"no fresh signals match thresholds "
-                f"(whale min_conf={cfg.get('min_confidence_whale')}, "
-                f"momentum min_conf={cfg.get('min_confidence_momentum')}, "
-                f"max_age={cfg.get('max_signal_age_sec')}s)"
+                f"no recent big trade or price move passed your settings "
+                f"(confidence {cfg.get('min_confidence_whale')} for big trades, "
+                f"{cfg.get('min_confidence_momentum')} for price moves, "
+                f"at most {cfg.get('max_signal_age_sec')} s old). That is normal"
             )
-        _skip_log("no candidates: " + ", ".join(bits))
+        _skip_log("Nothing to trade right now: " + ", ".join(bits) + ".", idle=True)
         return []
 
     candidates.sort(key=lambda c: _net_edge(c[0], c[1], cfg), reverse=True)
@@ -871,6 +995,7 @@ async def scan_for_trades(cfg: dict) -> list[dict]:
         if balance_usd < 5.0:
             logger.info("[halt-cycle] balance now below $5")
             break
+    _save_books(candidates)
 
     if inserted:
         await refresh_balance(cfg, force=True)
@@ -936,23 +1061,55 @@ def _order_fees_usd(order: dict) -> float:
     return (_f(order.get("taker_fees")) + _f(order.get("maker_fees"))) / 100.0
 
 
+def exact_contracts(v: Any):
+    """A contract count as Kalshi states it. Kalshi trades hundredths of a
+    contract: our 10-lot can meet somebody's 7.46 and be filled in two parts.
+    An int when it is whole, so a whole count reads exactly as it always did."""
+    x = round(_f(v), 2)
+    return int(x) if x == int(x) else x
+
+
+def whole_held(n: Any) -> int:
+    """The whole contracts in a count we HOLD: rounded down. The app sends
+    whole contracts, and selling more than is held does not fail on Kalshi: the
+    extra opens a position on the other outcome. 7.56 was read as 8."""
+    return int(math.floor(_f(n) + 1e-9))
+
+
+def whole_sold(n: Any) -> int:
+    """The whole contracts in a count we SOLD: rounded up, for the same
+    reason. Believing fewer were sold leaves more on the row than Kalshi
+    holds, and the next sale would be for more than is there."""
+    return int(math.ceil(_f(n) - 1e-9))
+
+
 def _parse_kalshi_order(order: dict) -> dict:
+    """`filled` is whole contracts as a BUY holds them (rounded down);
+    `sold` the same count for an order that was a sale (rounded up);
+    `filled_exact` what Kalshi said. The cost is Kalshi's own dollars for all
+    of it, and the average is over the exact count: 7.46 contracts for $3.73
+    is 50c each, not "7 at 53.3c"."""
     if order.get("fill_count_fp") is not None or order.get("taker_fill_cost_dollars") is not None:
-        filled = int(round(_f(order.get("fill_count_fp"))))
-        cost_cents = int(round(
-            (_f(order.get("taker_fill_cost_dollars")) + _f(order.get("maker_fill_cost_dollars"))) * 100
-        ))
+        exact = exact_contracts(order.get("fill_count_fp"))
+        # Not whole cents: these prices move in 0.1c, and a contract bought at
+        # 95.7c was booked as 96c.
+        cost_cents = round(
+            (_f(order.get("taker_fill_cost_dollars")) + _f(order.get("maker_fill_cost_dollars"))) * 100, 4
+        )
         place_count = int(round(_f(order.get("initial_count_fp"))))
-        remaining = int(round(_f(order.get("remaining_count_fp"))))
+        # Up: 0.40 of a contract still waiting is an order still waiting.
+        remaining = whole_sold(order.get("remaining_count_fp"))
     else:
-        filled = int(order.get("taker_fill_count") or 0) + int(order.get("maker_fill_count") or 0)
+        exact = int(order.get("taker_fill_count") or 0) + int(order.get("maker_fill_count") or 0)
         cost_cents = int(order.get("taker_fill_cost") or 0) + int(order.get("maker_fill_cost") or 0)
         place_count = int(order.get("place_count") or 0)
         remaining = int(order.get("remaining_count") or 0)
     status = (order.get("status") or "").lower()
-    avg_cents = (cost_cents / filled) if filled else None
+    avg_cents = (cost_cents / exact) if exact else None
     return {
-        "filled": filled,
+        "filled": whole_held(exact),
+        "sold": whole_sold(exact),
+        "filled_exact": exact,
         "cost_cents": cost_cents,
         "avg_cents": avg_cents,
         "status": status,
@@ -986,27 +1143,39 @@ def _fill_contract_side(f: dict, order_side: str = "") -> str:
 
 def _parse_kalshi_fill(f: dict, default_side: str = "") -> dict:
     """`default_side` is the side of the ORDER this fill belongs to, when the
-    caller knows it (it always should); see _fill_contract_side."""
-    if f.get("count") is not None:
+    caller knows it (it always should); see _fill_contract_side.
+
+    The count and the price are Kalshi's own, not whole numbers: a fill is
+    for hundredths of a contract at tenths of a cent or finer. Rounded, 10 at
+    95.7c was booked at 96c, 10 at 99.6c had "no price" and was skipped, 0.46
+    of a contract was no fill at all, and three fills of 3.5, 3.5 and 3 summed
+    to 11. `count` is an int when whole; `fee_usd` is Kalshi's own fee for the
+    fill, None when the record has none."""
+    if f.get("count_fp") not in (None, ""):
+        count = exact_contracts(f.get("count_fp"))
+    else:
         count = int(_f(f.get("count")))
-    else:
-        count = int(round(_f(f.get("count_fp"))))
     side = _fill_contract_side(f, default_side)
-    if side == "yes":
-        cents = f.get("yes_price")
-        if cents in (None, "") and f.get("yes_price_dollars") is not None:
-            cents = int(round(_f(f.get("yes_price_dollars")) * 100))
-    else:
-        cents = f.get("no_price")
-        if cents in (None, "") and f.get("no_price_dollars") is not None:
-            cents = int(round(_f(f.get("no_price_dollars")) * 100))
+    dollars = f.get("yes_price_dollars" if side == "yes" else "no_price_dollars")
+    legacy = f.get("yes_price" if side == "yes" else "no_price")
+    price_cents: Optional[float] = None
     try:
-        price_cents: Optional[int] = int(cents) if cents not in (None, "") else None
+        if dollars not in (None, ""):
+            price_cents = round(float(dollars) * 100.0, 4)
+        elif legacy not in (None, ""):
+            price_cents = float(int(legacy))
     except (TypeError, ValueError):
         price_cents = None
-    if price_cents is not None and not (1 <= price_cents <= 99):
+    if price_cents is not None and not (0.0 < price_cents < 100.0):
         price_cents = None
-    return {"count": count, "side": side, "price_cents": price_cents}
+    elif price_cents is not None and price_cents == int(price_cents):
+        price_cents = int(price_cents)
+    fee = f.get("fee_cost")
+    try:
+        fee_usd = float(fee) if fee not in (None, "") else None
+    except (TypeError, ValueError):
+        fee_usd = None
+    return {"count": count, "side": side, "price_cents": price_cents, "fee_usd": fee_usd}
 
 
 def _position_fees_usd(p: dict) -> float:
@@ -1023,7 +1192,8 @@ def _parse_kalshi_position(p: dict) -> dict:
         qty_signed = float(p.get("position_fp") or 0)
     except (TypeError, ValueError):
         qty_signed = 0.0
-    filled = int(abs(round(qty_signed)))
+    exact = exact_contracts(abs(qty_signed))
+    filled = whole_held(exact)
     side = "yes" if qty_signed > 0 else ("no" if qty_signed < 0 else "")
     try:
         exposure_usd = float(p.get("market_exposure_dollars") or 0)
@@ -1033,10 +1203,11 @@ def _parse_kalshi_position(p: dict) -> dict:
         fees_usd = float(p.get("fees_paid_dollars") or 0)
     except (TypeError, ValueError):
         fees_usd = 0.0
-    cost_cents = int(round(exposure_usd * 100))
-    avg_cents = (cost_cents / filled) if filled else None
+    cost_cents = round(exposure_usd * 100, 4)
+    avg_cents = (cost_cents / exact) if exact else None
     return {
         "filled": filled,
+        "filled_exact": exact,
         "cost_cents": cost_cents,
         "avg_cents": avg_cents,
         "fees_usd": fees_usd,
@@ -1286,6 +1457,12 @@ async def _poll_open_orders_inner(cfg: dict) -> list[dict]:
             order = (resp.get("order") if isinstance(resp, dict) else resp) or {}
             parsed = _parse_kalshi_order(order)
         except KalshiAPIError as e:
+            # The rescue books the row as 'filled', and nothing watches a filled
+            # row's order. After one bad answer about an order that is partly
+            # filled, its rest would wait in the market with nobody to cancel it.
+            if e.status != 404 and pos["status"] == "partial":
+                logger.debug(f"order poll {kid}: HTTP {e.status} (partly filled; retried)")
+                continue
             row = _try_rescue_from_position_aggregate(pos)
             if row:
                 _clear_failure(pos["id"])
@@ -1367,11 +1544,15 @@ async def _poll_open_orders_inner(cfg: dict) -> list[dict]:
         # in the book until the user says otherwise — expiring it after 90s
         # would delete the order they meant to leave working, silently. The
         # poll still books its fills; it just never cancels it.
+        #
+        # The unfilled rest of a partly filled order expires the same way. It
+        # used to wait until the market closed: the best offer is often one or
+        # two contracts, so one contract kept a stale price open for hours.
         if (
-            db_status == "submitted"
+            ((db_status == "submitted" and parsed["filled"] == 0)
+             or (db_status == "partial" and parsed["status"] == "resting"))
             and (pos.get("signal_source") or "") != "manual"
             and cfg.get("order_expiration_sec") is not None
-            and parsed["filled"] == 0
             and kid
         ):
             with db.get_db() as conn:
@@ -1405,12 +1586,13 @@ async def _poll_open_orders_inner(cfg: dict) -> list[dict]:
                                 await asyncio.sleep(0.5)
                             except Exception:
                                 await asyncio.sleep(0.5)
-                        if final404 is not None and int(final404.get("filled") or 0) > 0:
+                        filled_now = max(parsed["filled"], int((final404 or {}).get("filled") or 0))
+                        if filled_now > 0:
                             # Fills exist — leave the row; the next poll's
                             # normal path books them.
                             logger.warning(
-                                f"cancel {kid}: 404 but order shows "
-                                f"{final404.get('filled')} fills; leaving row for next poll"
+                                f"cancel {kid}: 404 but order has "
+                                f"{filled_now} fills; leaving row for next poll"
                             )
                             continue
                         with db.get_db() as conn:
@@ -1450,8 +1632,13 @@ async def _poll_open_orders_inner(cfg: dict) -> list[dict]:
                 if final is None:
                     logger.warning(f"cancel {kid}: fill state unconfirmed, retrying next poll")
                     continue
-                if int(final.get("filled") or 0) > 0:
-                    continue  # next poll's normal path books the fills
+                if max(parsed["filled"], int(final.get("filled") or 0)) > 0:
+                    # The next poll reads it as canceled, books the fills and
+                    # frees the money the rest was holding.
+                    with db.get_db() as conn:
+                        db.log_event(conn, pos["id"], "cancel",
+                                     note=f"unfilled rest canceled, age {age_sec:.0f}s")
+                    continue
                 with db.get_db() as conn:
                     db.update_bot_position(
                         conn, pos["id"], status="canceled",
@@ -1728,18 +1915,24 @@ async def reconcile_fills_from_kalshi() -> dict:
         if total_filled == 0 and total_cost_cents == 0:
             continue
 
+        # The price is over everything bought, the cost is all of it, and the
+        # row holds the whole contracts (a part of one cannot be sold here).
+        total_filled = exact_contracts(total_filled)
         avg_cents = (total_cost_cents / total_filled) if total_filled else None
         with db.get_db() as conn:
             db.update_bot_position(
                 conn, pos["id"],
-                filled_contracts=total_filled,
+                filled_contracts=whole_held(total_filled),
                 cost_usd=total_cost_cents / 100.0,
                 avg_fill_price_cents=avg_cents,
             )
             db.log_event(
                 conn, pos["id"], "reconcile-fills",
-                filled_contracts=total_filled,
+                filled_contracts=whole_held(total_filled),
                 fill_cost_cents=total_cost_cents,
+                note=(None if total_filled == whole_held(total_filled) else
+                      f"Kalshi filled {total_filled:g} contracts; the part of one "
+                      f"stays on Kalshi until the market settles"),
             )
         fills_reconciled += 1
 

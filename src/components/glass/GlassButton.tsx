@@ -83,7 +83,7 @@ export function GlassButton({
         onPointerLeave={(e) => { if (holdRef.current) press(false); onPointerLeave?.(e); }}
         className={cls(
           'relative inline-flex flex-1 select-none items-center justify-center gap-2 rounded-[10px] px-3 py-2 text-sm font-medium outline-none transition-colors',
-          'focus-visible:ring-2 focus-visible:ring-krypt-purple/60 disabled:cursor-not-allowed',
+          'focus-visible:ring-2 focus-visible:ring-krypt-accent/60 disabled:cursor-not-allowed',
           TEXT[variant],
           className,
         )}

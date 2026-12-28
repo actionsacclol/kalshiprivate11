@@ -2,7 +2,9 @@ import { filterAgentConfigPatch } from './system/sanitize';
 import { app, BrowserWindow, Menu, Notification, screen, session, shell } from 'electron';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
-import { appendLog, broadcastState, onStateBroadcast, registerIpc } from './ipc';
+import {
+  appendLog, broadcastState, noteAgentSeen, onStateBroadcast, openExternalGated, registerIpc,
+} from './ipc';
 import { setStartWithWindows } from './system/autostart';
 import { startDiscordRpc, stopDiscordRpc } from './system/discord';
 import { pythonBackend } from './system/python-backend';
@@ -103,15 +105,17 @@ function createMainWindow(): BrowserWindow {
     },
   });
 
+  // Links in the window go the same way as the app's own buttons: through
+  // the one gate in ipc.ts (shared/kalshiGate.ts says why).
   mainWindow.webContents.setWindowOpenHandler(({ url: target }) => {
-    if (/^https?:\/\//i.test(target)) void shell.openExternal(target);
+    if (/^https?:\/\//i.test(target)) void openExternalGated(target);
     return { action: 'deny' };
   });
   mainWindow.webContents.on('will-navigate', (e, target) => {
     const dev = process.env['VITE_DEV_SERVER_URL'];
     if ((dev && target.startsWith(dev)) || target.startsWith('file://')) return;
     e.preventDefault();
-    if (/^https?:\/\//i.test(target)) void shell.openExternal(target);
+    if (/^https?:\/\//i.test(target)) void openExternalGated(target);
   });
 
   const url = process.env['VITE_DEV_SERVER_URL'];
@@ -356,6 +360,7 @@ async function bootstrap(): Promise<void> {
         // One AI agent tool call (or a client connecting). Built backend-side
         // from whitelisted fields — no args, no token — and rate-limited
         // there, so this is a straight relay.
+        noteAgentSeen(data as { client?: unknown; agentId?: unknown });
         w.webContents.send('mcp:toolCall', data);
       } else if (name === 'backend:authChanged' || name === 'backend:reconciled' || name === 'backend:ready' || name === 'backend:shutdown') {
       }
@@ -460,7 +465,7 @@ async function toggleTradingFromTray(): Promise<void> {
       const msg =
         'Trading toggle saved, but the backend did not confirm it — the engine may still be '
         + (cur.config.enableTrading ? 'running' : 'stopped')
-        + '. Check the Logs page.';
+        + '. Check Settings, Privacy & logs.';
       appendLog({
         ts: new Date().toISOString(), level: 'WARN', source: 'main',
         msg: `tray toggle: ${msg}`,

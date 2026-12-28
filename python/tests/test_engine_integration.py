@@ -418,6 +418,104 @@ def test_poll_auto_cancels_stale_resting_order(fresh_db, env_paper, cfg, monkeyp
 
 
 
+def _partly_filled(monkeypatch, *, cancel=None, after=None):
+    """An order for 5 that got 2 and still waits. `after`: what Kalshi says once
+    it was cancelled."""
+    trader._poll_failures.clear()
+    seen = {"cancels": []}
+    base = {"taker_fill_count": 2, "maker_fill_count": 0, "taker_fill_cost": 100,
+            "maker_fill_cost": 0, "place_count": 5}
+
+    async def _positions(*_a, **_k):
+        return []
+
+    async def _order(_oid, **_kw):
+        if seen["cancels"] and after is not None:
+            if isinstance(after, Exception):
+                raise after
+            return {"order": {**base, **after}}
+        return {"order": {**base, "status": "resting", "remaining_count": 3}}
+
+    async def _cancel(oid, **_kw):
+        seen["cancels"].append(oid)
+        if cancel:
+            raise cancel
+        return {}
+
+    monkeypatch.setattr(trader, "get_positions", _positions)
+    monkeypatch.setattr(trader, "get_order", _order)
+    monkeypatch.setattr(trader, "cancel_order", _cancel)
+    return seen["cancels"]
+
+
+def _part(**over):
+    return seed_position(**{"status": "partial", "kalshi_order_id": "OID-P", "target_contracts": 5,
+                            "filled_contracts": 2, "cost_usd": 1.0, "created_at_offset_sec": -200, **over})
+
+
+def test_the_rest_of_a_partly_filled_order_expires_too(fresh_db, env_paper, cfg, monkeypatch):
+    cfg["order_expiration_sec"] = 90
+    pid = _part()
+    cancels = _partly_filled(monkeypatch, after={"status": "canceled", "remaining_count": 0})
+    with db.get_db() as conn:
+        held = db.current_total_exposure_usd(conn, "paper")
+    for _ in range(3):
+        run_async(trader.poll_open_orders(cfg))
+    row = fetch(pid)
+    assert cancels == ["OID-P"]                       # once, not on every pass
+    assert (row["filled_contracts"], row["target_contracts"], row["cost_usd"]) == (2, 2, 1.0)
+    assert row["status"] in ("partial", "filled") and not row["resolved"]
+    with db.get_db() as conn:
+        assert db.current_total_exposure_usd(conn, "paper") < held     # the rest's money is free
+
+
+@pytest.mark.parametrize("over, wait", [
+    ({"signal_source": "manual"}, 90), ({"created_at_offset_sec": -20}, 90), ({}, None)])
+def test_a_rest_that_should_wait_is_left_alone(fresh_db, env_paper, cfg, monkeypatch, over, wait):
+    cfg["order_expiration_sec"] = wait
+    pid = _part(**over)
+    assert _partly_filled(monkeypatch) == []
+    cancels = _partly_filled(monkeypatch)
+    run_async(trader.poll_open_orders(cfg))
+    assert cancels == [] and fetch(pid)["status"] == "partial"
+
+
+@pytest.mark.parametrize("cancel, after", [
+    (KalshiAPIError(404, "gone"), KalshiAPIError(404, "gone")),       # cancelled elsewhere, no longer readable
+    (KalshiAPIError(503, "busy"), None),
+    (None, OSError("offline")),
+    (KalshiAPIError(404, "gone"), {"status": "executed", "taker_fill_count": 5, "taker_fill_cost": 250})])
+def test_a_cancel_that_goes_wrong_never_loses_the_contracts(fresh_db, env_paper, cfg, monkeypatch, cancel, after):
+    cfg["order_expiration_sec"] = 90
+    pid = _part()
+    _partly_filled(monkeypatch, cancel=cancel, after=after)
+
+    async def _no_wait(_sec):
+        return None
+
+    monkeypatch.setattr(trader.asyncio, "sleep", _no_wait)
+    run_async(trader.poll_open_orders(cfg))
+    row = fetch(pid)
+    assert row["status"] == "partial" and row["filled_contracts"] == 2 and row["cost_usd"] == 1.0
+
+
+def test_one_bad_answer_does_not_stop_watching_a_waiting_rest(fresh_db, env_paper, cfg, monkeypatch):
+    cfg["order_expiration_sec"] = 90
+    pid = _part(ticker="KXA-1")
+    _partly_filled(monkeypatch)
+
+    async def _held(*_a, **_k):
+        return [{"ticker": "KXA-1", "position": 2, "market_exposure": 100}]
+
+    async def _busy(_oid, **_kw):
+        raise KalshiAPIError(503, "busy")
+
+    monkeypatch.setattr(trader, "get_positions", _held)
+    monkeypatch.setattr(trader, "get_order", _busy)
+    run_async(trader.poll_open_orders(cfg))
+    assert fetch(pid)["status"] == "partial"          # 'filled' is never polled again
+
+
 def _settled_market(result: str):
     async def _fetch(_ticker):
         return {"result": result, "status": "finalized"}
@@ -528,6 +626,76 @@ def test_execute_duplicate_coid_but_lookup_misses_books_error(fresh_db, env_pape
     row = run_async(
         trader.execute_signal(whale_signal(id=302, ticker="DUP-MISS"), "whale", cfg, 1000.0)
     )
+    assert row["status"] == "error"
+
+
+@pytest.mark.parametrize("status, code", [
+    (409, "order_already_exists"), (409, "order_in_progress"), (408, "request_timeout")])
+def test_kalshis_own_retry_codes_are_looked_up_not_booked_as_failed(
+        fresh_db, env_paper, cfg, monkeypatch, status, code):
+    """FAILED before: the check knew the word "duplicate" alone. Kalshi's
+    documented answers to a retried send were booked as "not placed" with no
+    lookup, the order rested unseen and the next scan bought again."""
+    cfg["enable_trading"] = True
+    monkeypatch.setattr(trader, "get_orderbook", _stub_empty_book)
+    looked = []
+
+    async def _place(**_kw):
+        raise KalshiAPIError(status, {"error": {"code": code, "message": "see the code"}})
+
+    async def _find(coid, ticker="", pin_env=None, **_kw):
+        looked.append(coid)
+        return {"order_id": "OID-THERE", "status": "resting"}
+
+    monkeypatch.setattr(trader, "place_limit_order", _place)
+    monkeypatch.setattr(trader, "find_order_by_client_id", _find)
+    row = run_async(
+        trader.execute_signal(whale_signal(id=310, ticker="RETRY-CODE"), "whale", cfg, 1000.0))
+    assert looked and row["status"] == "submitted" and row["kalshi_order_id"] == "OID-THERE"
+    with db.get_db() as conn:
+        assert db.count_open_bot_positions(conn, "paper") == 1
+
+
+@pytest.mark.parametrize("code, booked", [
+    ("order_already_exists", "submitted"), ("order_in_progress", "submitted")])
+def test_an_order_kalshi_says_it_has_is_never_a_confirmed_miss(
+        fresh_db, env_paper, cfg, monkeypatch, code, booked):
+    """A new order shows in the lists 1 to 3 seconds late. Kalshi said it has
+    this one, so a lookup that finds nothing leaves the row for the poll: it
+    still counts toward the caps and the signal is not bought again."""
+    cfg["enable_trading"] = True
+    monkeypatch.setattr(trader, "get_orderbook", _stub_empty_book)
+
+    async def _place(**_kw):
+        raise KalshiAPIError(409, {"error": {"code": code, "message": "see the code"}})
+
+    async def _find(coid, ticker="", pin_env=None, **_kw):
+        return None
+
+    monkeypatch.setattr(trader, "place_limit_order", _place)
+    monkeypatch.setattr(trader, "find_order_by_client_id", _find)
+    row = run_async(
+        trader.execute_signal(whale_signal(id=311, ticker="RETRY-MISS"), "whale", cfg, 1000.0))
+    assert row["status"] == booked and row["kalshi_order_id"] is None
+    assert str(row["error"]).startswith("UNCONFIRMED")
+    with db.get_db() as conn:
+        assert db.count_open_bot_positions(conn, "paper") == 1
+
+
+def test_a_request_kalshi_gave_up_on_and_cannot_find_is_a_miss(fresh_db, env_paper, cfg, monkeypatch):
+    cfg["enable_trading"] = True
+    monkeypatch.setattr(trader, "get_orderbook", _stub_empty_book)
+
+    async def _place(**_kw):
+        raise KalshiAPIError(408, {"error": {"code": "request_timeout", "message": "timeout"}})
+
+    async def _find(coid, ticker="", pin_env=None, **_kw):
+        return None
+
+    monkeypatch.setattr(trader, "place_limit_order", _place)
+    monkeypatch.setattr(trader, "find_order_by_client_id", _find)
+    row = run_async(
+        trader.execute_signal(whale_signal(id=312, ticker="RETRY-408"), "whale", cfg, 1000.0))
     assert row["status"] == "error"
 
 
@@ -819,3 +987,38 @@ def test_refresh_balance_is_per_env(monkeypatch):
 
     monkeypatch.setattr(trader, "get_env", lambda: "paper")
     assert run_async(trader.refresh_balance(cfg, force=False)) == (1000, 100)
+
+
+@pytest.mark.parametrize("no_bids, slip, sent", [
+    ([[38, 100]], 5, 65),          # 62c on offer: take it, paying up to 60 + 5
+    ([[38, 100]], 0, 85),          # no slippage limit: up to the highest entry price
+    ([[33, 100]], 5, None),        # 67c is past the limit
+    ([[95, 100]], 5, None),        # 5c is under the lowest entry price
+])
+def test_market_style_buys_at_once_within_the_slippage_limit(
+        fresh_db, env_paper, cfg, monkeypatch, no_bids, slip, sent):
+    cfg.update(enable_trading=True, order_style="market", max_entry_slippage_cents=slip)
+    calls: list[dict] = []
+
+    async def _book(_ticker):
+        return {"yes": [[3, 10]], "no": no_bids}
+
+    async def _place(**kw):
+        calls.append(kw)
+        return {"order": {"order_id": "OID-M", "status": "resting"}}
+    monkeypatch.setattr(trader, "get_orderbook", _book)
+    monkeypatch.setattr(trader, "place_limit_order", _place)
+    run_async(trader.execute_signal(whale_signal(id=400, ticker="MKT"), "whale", cfg, 1000.0))
+    assert [c["price_cents"] for c in calls] == ([] if sent is None else [sent])
+
+
+def test_momentum_is_not_bought_without_a_seller_in_view(fresh_db, env_paper, cfg, monkeypatch):
+    cfg["enable_trading"] = True
+    monkeypatch.setattr(trader, "get_orderbook", _stub_empty_book)
+
+    async def _boom(**_kw):
+        raise AssertionError("nothing to buy at")
+    monkeypatch.setattr(trader, "place_limit_order", _boom)
+    sig = {"id": 401, "ticker": "MOM", "direction": "yes", "price": .40, "confidence": 80.0}
+    assert run_async(trader.execute_signal(sig, "momentum", cfg, 1000.0)) is None
+    assert count_rows() == 0

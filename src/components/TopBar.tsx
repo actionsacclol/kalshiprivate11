@@ -3,18 +3,20 @@ import { useState } from 'react';
 import { userMessage } from '../utils/errors';
 import { useApp } from '../state/AppStateProvider';
 import { useToast } from '../state/ToastProvider';
+import { ModeSwitch } from './AccountModePanel';
 import { ShareButton } from './common';
 import { ShardStrip } from './terminal/ShardBalances';
 import { cls, fmtPct, fmtUsd } from '../utils/format';
 import { computeTradeWarnings } from '../utils/warnings';
-import { GlassPanel } from './glass/GlassPanel';
 import { GlassButton } from './glass/GlassButton';
+import { GlassPanel } from './glass/GlassPanel';
 import { GLASS_TINTS } from './glass/glassPresets';
 import {
   armedEngines, isRealMoney, runningEngines, type ArmedEngine,
 } from '../utils/liveEngines';
 import { useBalance } from '../state/useBalance';
 import { bragText } from '../utils/brag';
+import type { PageId } from '../state/lastPage';
 
 /**
  * Turn the main bot on or off — the one path for every control that does it.
@@ -36,22 +38,41 @@ export function useSetTrading(): (next: boolean) => Promise<void> {
       toast.error(r.message || 'Failed to toggle trading');
       return;
     }
-    toast.success(next ? 'Trading enabled' : 'Trading paused');
-    if (next && config) {
-      const blockers = computeTradeWarnings({ ...config, enableTrading: true }, account)
-        .filter((w) => w.severity === 'block');
-      if (blockers.length) toast.error(`Won't trade: ${blockers[0].message}`);
+    // "Trading enabled" then silence read as a broken app, and "Trading
+    // paused" was untrue while a strategy or the 15m engine kept going.
+    const others = runningEngines(config).filter((e) => e.id !== 'bot');
+    // One message: "started" and then "won't trade" were two toasts that
+    // disagreed.
+    const blockers = next && config
+      ? computeTradeWarnings({ ...config, enableTrading: true }, account).filter((w) => w.severity === 'block')
+      : [];
+    if (blockers.length) {
+      toast.error(`Main bot started, but it will not trade: ${blockers[0].message}`);
+      return;
     }
+    toast.success(next
+      ? 'Main bot started. It trades only when a signal passes your settings, so it can stay quiet for a while.'
+      : others.length
+        ? `Main bot paused. Still running: ${others.map((e) => e.label).join(', ')}. Stop all stops everything.`
+        : 'Main bot paused.');
   };
 }
 
-export function TopBar() {
+export function TopBar({ page }: { page?: PageId }) {
   const { config, account, backend, refresh } = useApp();
   const toast = useToast();
   const setTrading = useSetTrading();
   // Unknown is a dash, never $0.00 (utils/balance.ts).
   const bal = useBalance();
   const roi = bal.sessionRoiPct ?? bal.roiPct;
+
+  const live = config?.accountMode === 'live';
+  // In Paper nothing is signed, so a missing key is not a problem to report.
+  const engine = backend.status !== 'running'
+    ? { text: `Engine ${backend.status}`, dot: backend.status === 'starting' ? 'bg-krypt-warn' : 'bg-krypt-loss' }
+    : live && !backend.authOk
+      ? { text: 'Kalshi key needed', dot: 'bg-krypt-warn' }
+      : { text: 'Engine online', dot: 'bg-krypt-win' };
 
   const tradingOn = !!config?.enableTrading;
   const toggle = (): Promise<void> => setTrading(!tradingOn);
@@ -64,27 +85,37 @@ export function TopBar() {
     setTimeout(() => void refresh.backend(), 1000);
   };
 
+  // ShardStrip draws only with cash on two or more exchanges.
+  const split = Object.keys(account?.shardCash ?? {}).length >= 2;
+
   return (
-    // Live glass (was a plain backdrop-blur, which already made this the
-    // containing block for fixed descendants — ShardStrip portals for that
-    // reason, so nothing changes for it here).
     <GlassPanel
       preset="chrome"
       display="flex"
       tint={GLASS_TINTS.chrome}
-      className="z-20 shrink-0 items-center gap-4 border-b border-white/[0.06] px-6 py-3"
+      className="z-20 shrink-0 items-center gap-4 border-b border-krypt-border px-6 py-2.5"
     >
-      <div className="flex items-baseline gap-2">
-        <h1 className="glass-title text-lg font-semibold">
-          {config?.accountMode === 'live' ? 'Live Trading' : 'Paper Trading'}
-        </h1>
-        <span className="text-xs text-krypt-muted">
-          · {backend.status === 'running' ? 'Engine online' : `Engine ${backend.status}`}
+      {/* With the strip on the right this side is the switch and a dot, and
+          the strip's chips are what gives when the window is narrow. */}
+      <div className={cls('flex items-center gap-3', split ? 'shrink-0' : 'min-w-0')}>
+        <ModeSwitch />
+        <span className="flex items-center gap-1.5 whitespace-nowrap text-xs text-krypt-muted" title={engine.text}>
+          <span className={cls('h-1.5 w-1.5 shrink-0 rounded-full', engine.dot)} />
+          {/* With cash on more than one exchange the strip on the right takes
+              about 310px. Under 1536px these words and the pill beside them
+              then ran under it (measured at the default 1380px window: 246px
+              needed, 140 left). The dot keeps the state, the words are its
+              tooltip, and the sidebar shows the red list at every width.
+              They come back at 1800px, not 1536: at 1536 they and the word
+              Restart took the room of one exchange's chip, so a wider window
+              showed less cash than a narrower one (measured 2026-12-27). */}
+          <span className={cls(split && 'hidden min-[1800px]:inline')}>{engine.text}</span>
         </span>
-        <LiveEnginesPill engines={realMoney} />
+        {/* Small windows: the sidebar shows the same red list, always. */}
+        <LiveEnginesPill engines={realMoney} className={split ? 'hidden min-[1800px]:inline-flex' : 'hidden xl:inline-flex'} />
       </div>
 
-      <div className="ml-auto flex items-center gap-2">
+      <div className="ml-auto flex min-w-0 items-center gap-2">
         {/* Cash by exchange, always on screen. `totalUsd` beside this is money
             the ACCOUNT has; the split is money a given order can actually
             spend, because Kalshi allocates collateral per exchange and never
@@ -100,20 +131,14 @@ export function TopBar() {
             onDone={() => void refresh.account()}
           />
         )}
-        <div className="hidden items-center gap-3 px-3 md:flex">
+        <div className="hidden shrink-0 items-center gap-5 px-3 md:flex" data-tour="wallet">
           <Stat label="Balance" value={fmtUsd(bal.totalUsd)} title={bal.why ?? undefined} />
           <Stat
             label="Session P&L"
             value={fmtUsd(bal.sessionPnlUsd, { sign: true })}
             color={bal.sessionPnlUsd === null ? 'text-krypt-dim'
               : bal.sessionPnlUsd >= 0 ? 'text-krypt-win' : 'text-krypt-loss'}
-            title={bal.why ?? undefined}
-          />
-          <Stat
-            label="ROI"
-            value={fmtPct(roi)}
-            color={roi === null ? 'text-krypt-dim' : roi >= 0 ? 'text-krypt-win' : 'text-krypt-loss'}
-            title={bal.why ?? undefined}
+            title={bal.why ?? (roi === null ? undefined : `${fmtPct(roi)} ROI`)}
           />
           {bal.known && (
             <ShareButton
@@ -131,17 +156,21 @@ export function TopBar() {
 
         <GlassButton
           onClick={restart}
+          aria-label="Restart engine"
           title="Restart the trading engine (the background part of the app that talks to Kalshi)"
         >
           <RefreshCw className="h-4 w-4" />
-          Restart
+          {/* With the strip, the word costs an exchange its chip at 1380px. */}
+          <span className={split ? 'hidden min-[1800px]:inline' : 'hidden xl:inline'}>Restart</span>
         </GlassButton>
 
         <StopAllButton />
 
         <GlassButton
           onClick={toggle}
-          variant={tradingOn ? 'danger' : 'primary'}
+          // AI Agents has its own bright "do this next" button, and this one
+          // starts the main bot, not the user's AI.
+          variant={tradingOn || page === 'aiAgents' ? 'default' : 'primary'}
           className="min-w-[120px]"
           data-tour="trading-toggle"
         >
@@ -157,15 +186,17 @@ export function TopBar() {
 }
 
 /** Every engine off in one click. Pause beside it stops only the main bot;
- *  this is the switch for "stop everything that trades by itself". Shown
- *  only while something is running, and never a confirm — stopping is the
- *  safe direction. Resuming is per engine, on purpose (see shared/stopAll). */
+ *  this is the switch for "stop everything that trades by itself". Always in
+ *  the bar (disabled while nothing runs): it used to appear and vanish, which
+ *  moved the balance sideways and hid the one button a user looks for before
+ *  trusting the app with money. Never a confirm — stopping is the safe
+ *  direction. Resuming is per engine, on purpose (see shared/stopAll). */
 export function StopAllButton() {
   const { config } = useApp();
   const toast = useToast();
   const [busy, setBusy] = useState(false);
   const running = runningEngines(config);
-  if (!running.length) return null;
+  const idle = running.length === 0;
   const stop = async (): Promise<void> => {
     setBusy(true);
     try {
@@ -177,7 +208,8 @@ export function StopAllButton() {
         toast.error(r.message || 'Stop all was not confirmed by the engine. Press Restart to re-sync.');
         return;
       }
-      toast.success(`Stopped: ${running.map((e) => e.label).join(', ')}. Turn each back on from its own page.`
+      toast.success(`Stopped: ${running.map((e) => e.label).join(', ')}. `
+        + 'Open positions stay open and resting orders stay on the book. Turn each engine back on from its own page.'
         + (r.message ? ` ${r.message}.` : ''));
     } catch (e) {
       toast.error(userMessage(e, 'Failed to stop everything'));
@@ -188,9 +220,9 @@ export function StopAllButton() {
   return (
     <GlassButton
       onClick={() => void stop()}
-      disabled={busy}
+      disabled={busy || idle}
       variant="danger"
-      title={'Stop every engine that trades by itself:\n'
+      title={idle ? 'Nothing is trading by itself right now.' : 'Stop every engine that trades by itself:\n'
         + `${running.map((e) => `• ${e.label}`).join('\n')}\n\n`
         + 'Open positions are not sold and resting orders stay on the book '
         + '(cancel them from My Book). Agents can no longer trade, including exits, '
@@ -212,11 +244,11 @@ export function LiveEnginesPill({ engines, className }: { engines: ArmedEngine[]
       role="status"
       title={`Armed with REAL money:\n${engines.map((e) => `• ${e.label}`).join('\n')}`}
       className={cls(
-        'inline-flex min-w-0 items-center gap-1.5 self-center truncate rounded-full border border-krypt-loss/60 bg-krypt-loss/15 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-krypt-loss shadow-[0_0_12px_-3px_rgba(239,68,68,0.7)]',
+        'inline-flex min-w-0 items-center gap-1.5 self-center truncate rounded-full border border-krypt-loss/60 bg-krypt-loss/15 px-2 py-0.5 text-xs font-semibold capitalize text-krypt-loss',
         className,
       )}
     >
-      <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-krypt-loss" />
+      <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-krypt-loss" />
       <span className="truncate">LIVE · {engines.map((e) => e.short).join(' · ')}</span>
     </span>
   );
@@ -227,7 +259,7 @@ function Stat({
 }: { label: string; value: string; color?: string; title?: string }) {
   return (
     <div className="flex flex-col items-end leading-tight" title={title}>
-      <span className="text-[10px] uppercase tracking-wider text-krypt-muted">
+      <span className="whitespace-nowrap text-xs first-letter:uppercase text-krypt-muted">
         {label}
       </span>
       <span className={cls('font-mono text-sm tabular-nums', color || 'text-white')}>

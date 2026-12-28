@@ -211,4 +211,7 @@ def test_ai_status_publishes_only_real_prices():
     prices = ai_analyst.status({})["prices"]
     assert set(prices) == set(ai_analyst.PRICING)
     for m, (i, o) in ai_analyst.PRICING.items():
+        # A model priced by prompt length shows its higher price: the figure
+        # built from these is a ceiling ("up to about $X a day").
+        i, o = ai_analyst.PRICING_LONG[m][1] if m in ai_analyst.PRICING_LONG else (i, o)
         assert prices[m] == {"inPerMTok": i, "outPerMTok": o}

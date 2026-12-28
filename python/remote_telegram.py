@@ -30,6 +30,13 @@ logger = logging.getLogger("remote.telegram")
 
 API = "https://api.telegram.org"
 POLL_TIMEOUT = 25          # seconds Telegram holds the request open
+# sendMessage has its own, short limit. It used to share the client's 35 s
+# long-poll timeout, so one message to a slow or unreachable Telegram held its
+# caller for 35 s; a caller in the rules pass was the next stop loss.
+SEND_TIMEOUT = 5.0
+# The longest "retry after" a send waits out before giving up. Telegram can ask
+# for minutes after a flood; a reply that late is worse than a stated failure.
+MAX_RATE_WAIT = 10.0
 _RECONNECT_MIN = 2.0
 _RECONNECT_MAX = 60.0
 
@@ -98,18 +105,34 @@ class TelegramBot:
             )
         return self._client
 
-    async def _call(self, method: str, **params) -> Any:
+    async def _call(self, method: str, *, _timeout: Optional[float] = None,
+                    _retry_429: bool = False, **params) -> Any:
         c = await self._http()
-        try:
-            r = await c.post(f"{API}/bot{self.token}/{method}", json=params)
-        except Exception as e:
-            self.last_error = f"{method}: {e}"
-            return None
+        kw = {} if _timeout is None else {"timeout": _timeout}
+        for attempt in (0, 1):
+            try:
+                r = await c.post(f"{API}/bot{self.token}/{method}", json=params, **kw)
+            except Exception as e:
+                self.last_error = f"{method}: {e}"
+                return None
+            # Rate limited: Telegram says how long to wait. Wait that long ONCE
+            # and resend. A 429 used to be handled like any other failure, so a
+            # reply or an alert sent during a burst was simply lost.
+            if r.status_code == 429 and _retry_429 and attempt == 0:
+                wait = _retry_after(r)
+                if wait is not None and wait <= MAX_RATE_WAIT:
+                    await asyncio.sleep(wait)
+                    continue
+            break
         if r.status_code >= 400:
             body = r.text[:160]
             self.last_error = f"{method}: HTTP {r.status_code} {body}"
             if r.status_code == 401:
                 self.last_error = "Telegram rejected the bot token."
+            elif r.status_code == 429:
+                self.last_error = (
+                    "Telegram is rate limiting this bot, so a message was not "
+                    "sent. It clears by itself; send fewer messages at once.")
             elif r.status_code == 409:
                 # Telegram allows exactly one getUpdates consumer per token.
                 # Raw, this surfaces as "HTTP 409 Conflict", which tells the
@@ -131,7 +154,8 @@ class TelegramBot:
         if not target:
             return False
         for chunk in _chunks(text, 3900):     # Telegram's limit is 4096
-            res = await self._call("sendMessage", chat_id=target, text=chunk,
+            res = await self._call("sendMessage", _timeout=SEND_TIMEOUT,
+                                   _retry_429=True, chat_id=target, text=chunk,
                                    disable_web_page_preview=True)
             if res is None:
                 return False
@@ -192,7 +216,10 @@ class TelegramBot:
                     self.chat_id = chat_id
                     if self._on_paired:
                         self._on_paired(chat_id)
-                    logger.info("telegram: paired with chat %s", chat_id)
+                    # Not the chat id: it is the user's Telegram identity,
+                    # and this log is what Copy diagnostics pastes into a
+                    # support chat (which masks the same id as "(paired)").
+                    logger.info("telegram: paired with a chat")
                     await self.send(
                         "Paired. This chat can now reach your terminal.\n"
                         "Send 'help' for what it can do.", chat=chat_id)
@@ -219,12 +246,38 @@ class TelegramBot:
             await self.send(reply)
 
 
+def _retry_after(r) -> Optional[float]:
+    """Seconds a 429 said to wait, or None when it did not say. Telegram puts
+    it in the body (parameters.retry_after); the header is the fallback."""
+    v = None
+    try:
+        v = ((r.json() or {}).get("parameters") or {}).get("retry_after")
+    except Exception:
+        v = None
+    if v is None:
+        v = r.headers.get("retry-after")
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return None
+    return v if v >= 0 else None
+
+
 def _chunks(text: str, size: int):
     if len(text) <= size:
         yield text
         return
     buf = ""
     for line in text.splitlines(keepends=True):
+        # One line longer than the limit cannot be saved by breaking between
+        # lines: it went out whole, the API refused it (HTTP 400), and the
+        # whole message was lost. Cut such a line by length.
+        while len(line) > size:
+            if buf:
+                yield buf
+                buf = ""
+            yield line[:size]
+            line = line[size:]
         if len(buf) + len(line) > size:
             if buf:
                 yield buf

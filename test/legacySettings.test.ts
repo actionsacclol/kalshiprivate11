@@ -100,7 +100,8 @@ describe('migrateConfig', () => {
     const raw = { ...SECRET_GATES, enableTrading: true, gamblingMode: false, gamblingTradeProbability: 0.1 };
     const out = migrateConfig(raw, defaults, { live: true });
     const { gamblingMode: _g, gamblingTradeProbability: _p, ...rest } = raw;
-    expect(out).toEqual({ ...defaults, ...rest });
+    // An existing file that does not name the two signal switches had them on.
+    expect(out).toEqual({ ...defaults, ...rest, tradeWhales: true, tradeMomentum: true });
   });
 });
 
@@ -169,5 +170,37 @@ describe('settings-store load', () => {
     expect('gamblingMode' in store.get().config).toBe(false);
     const onDisk = JSON.parse(readFileSync(join(userData, 'settings.json'), 'utf-8'));
     expect('gamblingMode' in onDisk.config).toBe(false);
+  });
+});
+
+describe('the two signal switches, off on a new install since 7.0.0', () => {
+  beforeEach(() => { userData = mkdtempSync(join(tmpdir(), 'krypt-legacy-')); });
+  afterEach(() => rmSync(userData, { recursive: true, force: true }));
+
+  it('a new install follows nothing until its owner picks what', async () => {
+    const store = await freshStore();
+    const c = store.load().config;
+    expect([c.tradeWhales, c.tradeMomentum]).toEqual([false, false]);
+    // It is written down, so a later start reads the same thing.
+    const saved = JSON.parse(readFileSync(join(userData, 'settings.json'), 'utf-8'));
+    expect(saved.config.tradeWhales).toBe(false);
+    expect((await freshStore()).load().config.tradeMomentum).toBe(false);
+  });
+
+  it('an upgrade never switches a running bot\'s signals off', async () => {
+    // What it had stays, whichever way.
+    writeFileSync(join(userData, 'settings.json'),
+      JSON.stringify({ config: { tradeWhales: true, tradeMomentum: false } }), 'utf-8');
+    let c = (await freshStore()).load().config;
+    expect([c.tradeWhales, c.tradeMomentum]).toEqual([true, false]);
+    // A file that does not name them is from when both were on.
+    writeFileSync(join(userData, 'settings.json'), JSON.stringify({ config: { minWhaleUsd: 5000 } }), 'utf-8');
+    c = (await freshStore()).load().config;
+    expect([c.tradeWhales, c.tradeMomentum, c.minWhaleUsd]).toEqual([true, true, 5000]);
+  });
+
+  it('a saved setup or a patch is not an old settings file', async () => {
+    const { DEFAULT_CONFIG } = await freshStore();
+    expect(migrateConfig({ minWhaleUsd: 5000 }, DEFAULT_CONFIG).tradeWhales).toBe(false);
   });
 });

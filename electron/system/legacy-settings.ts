@@ -103,6 +103,14 @@ export function migrateConfig(
   const src: Record<string, unknown> =
     raw && typeof raw === 'object' ? { ...(raw as Record<string, unknown>) } : {};
   const gamblingWasOn = src.gamblingMode === true;
+  // The two signal switches default to off since 7.0.0. A settings file from
+  // before that which does not name them had them ON, so an upgrade must not
+  // switch a running bot's signals off behind its owner's back.
+  if (opts.live) {
+    for (const k of ['tradeWhales', 'tradeMomentum'] as const) {
+      if (typeof src[k] !== 'boolean') src[k] = true;
+    }
+  }
   migrateAccountMode(src, opts.live === true);
   for (const k of REMOVED_CONFIG_KEYS) delete src[k];
   if (gamblingWasOn) {

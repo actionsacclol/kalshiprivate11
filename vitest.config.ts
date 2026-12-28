@@ -1,5 +1,6 @@
 import { defineConfig } from 'vitest/config';
 import react from '@vitejs/plugin-react';
+import i18n from './scripts/i18n-plugin.mjs';
 import path from 'node:path';
 
 /**
@@ -16,9 +17,9 @@ import path from 'node:path';
  * are fast, deterministic, and the part that quietly rots.
  */
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react({ babel: { plugins: [i18n] } })],
   resolve: {
-    alias: { '@shared': path.resolve(__dirname, 'shared') },
+    alias: { '@shared': path.resolve(__dirname, 'shared'), '@i18n': path.resolve(__dirname, 'src/i18n/index.ts') },
   },
   test: {
     environment: 'jsdom',

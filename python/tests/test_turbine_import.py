@@ -54,3 +54,10 @@ def test_lookback_snaps_to_recorded_change_field():
 def test_dual_side_and_panic_fade_are_skipped():
     assert ti.import_strategy({"archetype": "dual_side", "asset": "BTC"}) is None
     assert ti.import_strategy({"archetype": "panic_fade", "asset": "BTC"}) is None
+
+
+def test_a_library_strategy_carries_the_exits_it_was_scored_with():
+    base = merge_with_defaults({})
+    for it in ti.import_all()[0]:
+        assert {k: it["config"][k] for k in ti.EXIT_KEYS} == {k: base[k] for k in ti.EXIT_KEYS}
+        assert it["config"]["crypto15m_entry_style"] == "taker"

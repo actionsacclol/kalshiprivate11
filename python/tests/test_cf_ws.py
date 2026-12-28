@@ -202,6 +202,8 @@ def test_asset_snapshot_ignores_stale_ws_quote(monkeypatch):
 
 
 def test_active_tickers_reads_snapshot_cache(monkeypatch):
+    # Windows other tests learned are the next clause of the same set.
+    monkeypatch.setattr(crypto15m, "known_windows", {})
     monkeypatch.setitem(crypto15m._snapshot_cache, "data", {"assets": [
         {"asset": "BTC", "hasMarket": True, "ticker": "KXBTC15M-A"},
         {"asset": "ETH", "hasMarket": True, "ticker": "KXETH15M-B"},
@@ -222,7 +224,7 @@ def test_fetch_spots_prefers_cf_over_coinbase_over_rest(monkeypatch):
     async def _run():
         crypto15m._spot_cache.update(
             at=asyncio.get_event_loop().time(),
-            spots={"BTC": 67900.0, "HYPE": 30.0}, source="cryptocompare",
+            spots={"BTC": 67900.0, "HYPE": 30.0}, source="coinbase",
         )
         return await crypto15m.fetch_spots()
 
@@ -230,7 +232,7 @@ def test_fetch_spots_prefers_cf_over_coinbase_over_rest(monkeypatch):
     assert spots["BTC"] == pytest.approx(68000.0)   # cf wins
     assert spots["ETH"] == pytest.approx(3500.0)    # coinbase fills
     assert spots["HYPE"] == pytest.approx(30.0)     # REST fills the rest
-    assert source == "kalshi-cf+coinbase-ws+cryptocompare"
+    assert source == "kalshi-cf+coinbase-ws+coinbase"
 
 
 def test_settle_partial_feeds_model_before_sampler(monkeypatch):

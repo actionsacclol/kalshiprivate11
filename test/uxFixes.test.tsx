@@ -1,12 +1,13 @@
-import { act, fireEvent, render, screen, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AccountSnapshot, BotPosition, TraderConfig } from '@shared/types';
-import { defaultAgent } from '@shared/agents';
+import { agentExportJson, defaultAgent, type McpAgent } from '@shared/agents';
+import { AGENT_TEMPLATES } from '../src/utils/agentTemplates';
 
 /**
  * The pre-release UX fixes, as a person would meet them: an unknown balance
  * is a dash, every position says which book it is in, deleting the agent
- * Autopilot runs as switches Autopilot off, a client that never calls back
+ * Autopilot runs as switches Autopilot off, an app that never calls back
  * gets a hint, the trade ticket says which mode it was priced in, and a
  * crashed setup screen still lets you in.
  */
@@ -61,9 +62,6 @@ beforeEach(() => {
     terminal: {
       onMcpToolCall: vi.fn(() => () => {}),
       mcpSeen: vi.fn(async () => ({ clients: [] })),
-      mcpCopyConfig: vi.fn(async () => ({ ok: true })),
-      mcpInstallConfig: vi.fn(async () => ({ ok: true, message: 'Added to Claude Desktop. Now fully quit Claude Desktop.', files: ['x'], backups: [] })),
-      mcpOpenConfigFolder: vi.fn(async () => ({ ok: true })),
       agentsClosePaper: vi.fn(async () => ({ closed: 2 })),
       preview: vi.fn(async () => ({ blockers: [], warnings: [], costUsd: 0.5, feeUsd: 0.01, totalUsd: 0.51, maxPayoutUsd: 1, breakevenProb: 0.5, maxProfitUsd: null, restingBestCents: null, marketableNow: false })),
       submit: vi.fn(),
@@ -91,7 +89,7 @@ describe('an unknown balance is a dash (QA: "All-time P&L −$1.18" with no key)
     expect(text).not.toContain('$0.00');
     expect(text).toMatch(/No Kalshi key saved/);
     // Hit rate over zero settled whale signals: a dash, not 0.0%.
-    expect(screen.getByText('Whales hit').nextSibling?.textContent).toBe('—');
+    expect(screen.getByText('Whale wins').nextSibling?.textContent).toBe('—');
     // The first import of the Dashboard pulls its whole page graph; under a
     // parallel `test:all` (pytest saturating the CPU) that alone passed 5s.
   }, 30_000);
@@ -139,22 +137,43 @@ describe('Positions: one book at a time, every row says which', () => {
 
 describe('agents', () => {
   const sam = { ...defaultAgent('paper'), id: 'sam', name: 'Sports Sam' };
+  const q = <T extends HTMLElement>(name: string): T => document.querySelector(`[data-qa="${name}"]`) as T;
+  type Extra = Partial<Parameters<typeof import('../src/components/agents/AgentsSection').AgentsSection>[0]>;
+  const show = async (config: Partial<TraderConfig>, extra: Extra = {}) => {
+    const patch = vi.fn(async (_p: Record<string, unknown>) => {});
+    app.value = { config, backend: { status: 'running' }, refresh: { state: vi.fn(async () => {}) } };
+    const { AgentsSection } = await import('../src/components/agents/AgentsSection');
+    const props = {
+      config, status: null, board: null, activity: null, patch, autopilot: null,
+      lineOf: () => ({ text: 'Not connected yet.' }), onConnectApp: vi.fn(), onRunNow: vi.fn(), onPauseAutopilot: vi.fn(), ...extra,
+    };
+    render(<AgentsSection {...props} />);
+    return props.patch as typeof patch;
+  };
+  const statusOf = (id: string, effectiveMode: 'off' | 'paper' | 'live', serverName: string) => ({
+    agents: [{ id, hasToken: true, effectiveMode, serverName, spentTodayUsd: 0, lastSeenAt: null, calls: 0, clients: [] }],
+  }) as never;
+  const clipboard = (): ReturnType<typeof vi.fn> => {
+    const writeText = vi.fn(async () => {});
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+    return writeText;
+  };
+  const saved = (patch: ReturnType<typeof vi.fn>) => (patch.mock.calls[0][0] as { mcpAgents: McpAgent[] }).mcpAgents;
 
   it('deleting the agent Autopilot runs as turns Autopilot off, and can close its paper positions', async () => {
-    const patch = vi.fn(async () => {});
     const config = {
       accountMode: 'paper', mcpTradeMode: 'paper', mcpAgents: [defaultAgent('paper'), sam],
       autopilotAgentId: 'sam', autopilotEnabled: true,
     } as Partial<TraderConfig>;
-    const { AgentsSection } = await import('../src/components/agents/AgentsSection');
-    render(<AgentsSection config={config} status={null} board={null}
-      activity={{ paperByAgent: { sam: { agentId: 'sam', realizedUsd: 0, unrealizedUsd: 0, openPositions: 2, fills: 3 } }, orders: [] } as never}
-      patch={patch} />);
-    // A card with no scoreboard row shows dashes, not counted zeros.
+    const patch = await show(config, {
+      activity: { paperByAgent: { sam: { agentId: 'sam', realizedUsd: 0, unrealizedUsd: 0, openPositions: 2, fills: 3 } }, orders: [] } as never,
+    });
+    // A row with no scoreboard row shows dashes, not counted zeros.
     const card = document.querySelector('[data-qa="agent-card-sam"]') as HTMLElement;
     expect(within(card).getByText('Forecasts').nextSibling?.textContent).toBe('—');
 
-    fireEvent.click(document.querySelector('[data-qa="agent-delete-sam"]')!);
+    fireEvent.click(q('agent-more-sam'));
+    fireEvent.click(q('agent-delete-sam'));
     expect(screen.getByText(/Autopilot will be switched off/)).toBeTruthy();
     fireEvent.click(within(document.querySelector('[data-qa="agent-close-paper"]') as HTMLElement).getByRole('checkbox'));
     const dialog = screen.getByText(/Autopilot will be switched off/).closest('[role="dialog"]') as HTMLElement ?? document.body;
@@ -172,32 +191,182 @@ describe('agents', () => {
   it('an agent set to live shows Paper while the app is in Paper', async () => {
     const liveSam = { ...sam, mode: 'live' as const };
     const config = { accountMode: 'paper', mcpTradeMode: 'live', mcpAgents: [defaultAgent('paper'), liveSam] } as Partial<TraderConfig>;
-    const { AgentsSection } = await import('../src/components/agents/AgentsSection');
-    render(<AgentsSection config={config} status={null} board={null} activity={null} patch={vi.fn()} />);
+    await show(config);
     const card = document.querySelector('[data-qa="agent-card-sam"]') as HTMLElement;
     expect(within(card).queryByText('Live')).toBeNull();
     expect(within(card).getByTitle(/trades paper until the app is Live/).textContent).toMatch(/^Paper/);
   });
-});
 
-describe('Connect: one click for Claude Desktop, and a hint when nothing calls back', () => {
-  it('Add to Claude Desktop goes through main (no config text in the renderer), then hints after a minute', async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    app.value = {
-      config: { mcpEnabled: true, mcpTradeMode: 'paper', accountMode: 'paper' },
-      backend: { status: 'running', authOk: false }, refresh: { state: vi.fn(async () => {}) },
-    };
-    const { ConnectAgent } = await import('../src/components/ConnectAgent');
-    render(<ConnectAgent onAutopilot={vi.fn()} hideAutopilot />);
-    fireEvent.click(screen.getByRole('button', { name: 'Claude Desktop' }));
-    fireEvent.click(screen.getByTestId('connect-install'));
+  it('paper P&L: not loaded is a dash, no fills is words, an unmarked position is a dash', async () => {
+    const config = { accountMode: 'paper', mcpTradeMode: 'paper', mcpAgents: [defaultAgent('paper'), sam] } as Partial<TraderConfig>;
+    const pnl = (id: string): string | null | undefined =>
+      within(q(`agent-card-${id}`)).getByText('Paper P&L').nextSibling?.textContent;
+    await show(config);
+    expect(pnl('sam')).toBe('—');
+    cleanup();
+    await show(config, {
+      activity: { orders: [], paperByAgent: {
+        default: { agentId: 'default', realizedUsd: 0, unrealizedUsd: 0, openPositions: 0, fills: 0 },
+        sam: { agentId: 'sam', realizedUsd: 2, unrealizedUsd: null, openPositions: 1, fills: 1 },
+      } } as never,
+    });
+    expect(pnl('default')).toBe('No trades yet');
+    expect(pnl('sam')).toBe('—');
+  });
+
+  it('a switch-off that did not save says the agent is still on', async () => {
+    const patch = await show({ accountMode: 'paper', mcpTradeMode: 'paper', mcpAgents: [defaultAgent('paper'), sam] }, {
+      patch: vi.fn(async () => { throw new Error('disk full'); }),
+    });
+    fireEvent.click(screen.getByRole('switch', { name: 'Sports Sam on/off' }));
     await flush();
-    const k = (window as unknown as { krypt: { terminal: Record<string, ReturnType<typeof vi.fn>> } }).krypt;
-    expect(k.terminal.mcpInstallConfig).toHaveBeenCalledWith({ client: 'claude-desktop', agentId: 'default' });
-    expect(screen.getByText('Open config folder')).toBeTruthy();
-    expect(screen.queryByTestId('connect-wait-hint')).toBeNull();
-    await act(async () => { vi.advanceTimersByTime(61_000); });
-    expect(screen.getByTestId('connect-wait-hint').textContent).toMatch(/Restart Claude Desktop after adding/);
+    expect(patch).toHaveBeenCalledTimes(1);
+    expect(toast.error).toHaveBeenCalledWith('Sports Sam is still on. That did not save. Try again.');
+    expect(toast.push).not.toHaveBeenCalled();
+  });
+
+  it('a switch-off the engine did not confirm never says "try again": that would switch it on', async () => {
+    await show({ accountMode: 'live', mcpTradeMode: 'live', mcpAgents: [defaultAgent('paper'), { ...sam, mode: 'live' }] }, {
+      patch: vi.fn(async () => { throw new Error('[unconfirmed] Saved, but the engine did not confirm it.'); }),
+    });
+    fireEvent.click(screen.getByRole('switch', { name: 'Sports Sam on/off' }));
+    await flush();
+    expect(toast.error).not.toHaveBeenCalled();
+    expect(toast.push).toHaveBeenCalledWith('Saved, but the engine did not confirm it.', 'error', 15_000);
+  });
+
+  it('the message offers a practice order only to an agent that is on paper', async () => {
+    const live = { accountMode: 'live', mcpTradeMode: 'live', mcpAgents: [defaultAgent('paper'), { ...sam, mode: 'live' }] } as Partial<TraderConfig>;
+    const writeText = clipboard();
+    const copied = async (id: string): Promise<string> => {
+      fireEvent.click(q(`agent-copy-${id}`));
+      await flush();
+      return (writeText.mock.calls.at(-1) as string[])[0];
+    };
+    await show(live, { status: statusOf('sam', 'live', 'krypt-trader-sports-sam-sam') });
+    expect(await copied('default')).toContain('one practice order');
+    expect(await copied('sam')).toContain('Do not place any orders.');
+    expect(await copied('sam')).toContain('Use krypt-trader-sports-sam-sam.');
+    cleanup();
+    // Just went live, and the engine's status is still the old one.
+    await show(live, { status: statusOf('sam', 'paper', 'krypt-trader-sports-sam-sam') });
+    expect(await copied('sam')).toContain('Do not place any orders.');
+    cleanup();
+    // Agent trading off: no orders either.
+    await show({ ...live, mcpTradeMode: 'off' });
+    expect(await copied('default')).toContain('Do not place any orders.');
+    // Its name in the app is not known yet: Default's would make it work as Default.
+    expect(q<HTMLButtonElement>('agent-copy-sam').disabled).toBe(true);
+  });
+
+  it("Autopilot's agent gets Run now and Pause; nothing in the list is a bright button", async () => {
+    const onRunNow = vi.fn();
+    const onPauseAutopilot = vi.fn();
+    await show({ accountMode: 'paper', mcpTradeMode: 'paper', autopilotEnabled: true, mcpAgents: [defaultAgent('paper'), sam] }, { onRunNow, onPauseAutopilot });
+    fireEvent.click(q('agent-run-default'));
+    fireEvent.click(q('agent-pause-default'));
+    expect(onRunNow).toHaveBeenCalledTimes(1);
+    expect(onPauseAutopilot).toHaveBeenCalledTimes(1);
+    expect(q('agent-copy-default')).toBeNull();
+    expect(q('agent-run-sam')).toBeNull();
+    expect(document.querySelector('.glass-btn-primary, .krypt-btn-primary')).toBeNull();
+  });
+
+  it('Create makes one agent on paper at once, with a name of its own, and opens Connect', async () => {
+    const t = (window as unknown as { krypt: { terminal: Record<string, unknown> } }).krypt.terminal;
+    let apps = [{ id: 'cursor', found: true, entry: 'none', addedAt: null as number | null, seenAt: null }];
+    t.mcpApps = vi.fn(async () => apps);
+    t.mcpConnectApp = vi.fn(async () => {
+      apps = [{ ...apps[0], entry: 'current', addedAt: Date.now() }];
+      return { ok: true, message: '' };
+    });
+    const first = AGENT_TEMPLATES[0];
+    const taken = { ...sam, name: first.name };
+    const patch = await show({ accountMode: 'live', mcpTradeMode: 'live', mcpEnabled: true, mcpAgents: [defaultAgent('live'), taken] });
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    fireEvent.click(q('agent-new'));
+    fireEvent.click(q('template-continue'));
+    fireEvent.click(q('template-continue'));
+    await flush();
+    expect(patch).toHaveBeenCalledTimes(1);
+    const list = saved(patch);
+    expect(list).toHaveLength(3);
+    expect(list[2]).toMatchObject({ name: `${first.name} 2`, mode: 'paper', enabled: true, guide: first.guide });
+    expect(list[0].mode).toBe('live');
+    expect(q('agent-editor')).toBeNull();
+    expect(q('agent-connect-modal').textContent).toContain(`Connect ${first.name} 2`);
+  });
+
+  it('after a connect, the window shows what to do next in that app', async () => {
+    const t = (window as unknown as { krypt: { terminal: Record<string, unknown> } }).krypt.terminal;
+    let apps = [{ id: 'cursor', found: true, entry: 'none', addedAt: null as number | null, seenAt: null }];
+    t.mcpApps = vi.fn(async () => apps);
+    t.mcpConnectApp = vi.fn(async () => {
+      apps = [{ ...apps[0], entry: 'current', addedAt: Date.now() }];
+      return { ok: true, message: '' };
+    });
+    await show({ accountMode: 'paper', mcpTradeMode: 'paper', mcpEnabled: true, mcpAgents: [defaultAgent('paper'), sam] },
+      { status: statusOf('sam', 'paper', 'krypt-trader-sports-sam-sam') });
+    fireEvent.click(q('agent-more-sam'));
+    fireEvent.click(q('agent-connect-sam'));
+    await flush();
+    expect(screen.queryByTestId('paste-card')).toBeNull();
+    fireEvent.click(within(screen.getByTestId('ai-app-cursor')).getByRole('button', { name: 'Connect' }));
+    await flush(); await flush(); await flush();
+    expect(t.mcpConnectApp).toHaveBeenCalledWith({ client: 'cursor', agentId: 'sam' });
+    expect(screen.getByTestId('paste-card').textContent).toContain('Use krypt-trader-sports-sam-sam.');
+    fireEvent.click(screen.getByRole('button', { name: 'Use another AI' }));
+    expect(screen.queryByTestId('paste-card')).toBeNull();
+    expect(screen.getByTestId('ai-app-cursor')).toBeTruthy();
+  });
+
+  it('a template that did not save keeps the window open and connects nothing', async () => {
+    await show({ accountMode: 'paper', mcpTradeMode: 'paper', mcpAgents: [defaultAgent('paper')] },
+      { patch: vi.fn(async () => { throw new Error('disk full'); }) });
+    fireEvent.click(q('agent-new'));
+    fireEvent.click(q('template-continue'));
+    await flush();
+    expect(toast.error).toHaveBeenCalledWith('disk full');
+    expect(q('agent-templates')).toBeTruthy();
+    expect(q('agent-connect-modal')).toBeNull();
+  });
+
+  it('Blank and Import open the editor and save nothing by themselves', async () => {
+    const patch = await show({ accountMode: 'paper', mcpTradeMode: 'paper', mcpAgents: [defaultAgent('paper')] });
+    fireEvent.click(q('agent-new'));
+    fireEvent.click(screen.getByTestId('template-blank'));
+    fireEvent.click(q('template-continue'));
+    expect(q('agent-editor')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    fireEvent.click(q('agent-new'));
+    fireEvent.click(q('agent-import'));
+    fireEvent.change(q('agent-import-json'), { target: { value: agentExportJson({ ...sam, mode: 'live' }) } });
+    fireEvent.click(screen.getByRole('button', { name: 'Review' }));
+    expect(q('agent-editor').textContent).toContain('This agent uses practice money.');
+    expect(patch).not.toHaveBeenCalled();
+  });
+
+  it('the editor can take real money away but never give it, and saving keeps what it is', async () => {
+    const config = { accountMode: 'live', mcpTradeMode: 'live', mcpAgents: [defaultAgent('paper'), { ...sam, mode: 'live' }] } as Partial<TraderConfig>;
+    const patch = await show(config);
+    fireEvent.click(q('agent-edit-sam'));
+    expect(q('agent-mode').textContent).toBe('This agent is set to Live: it can spend real money when agent trading is live.');
+    expect(within(q('agent-editor')).queryByRole('button', { name: 'Paper' })).toBeNull();
+    fireEvent.change(q('agent-name'), { target: { value: 'Sam Two' } });
+    fireEvent.click(q('agent-save'));
+    await flush();
+    expect(saved(patch).map((a) => [a.id, a.name, a.mode])).toEqual([['default', 'Default', 'paper'], ['sam', 'Sam Two', 'live']]);
+    cleanup();
+    const again = await show(config);
+    fireEvent.click(q('agent-edit-sam'));
+    fireEvent.click(q('agent-to-paper'));
+    fireEvent.click(q('agent-save'));
+    await flush();
+    expect(saved(again).map((a) => [a.id, a.mode])).toEqual([['default', 'paper'], ['sam', 'paper']]);
+    cleanup();
+    await show(config);
+    fireEvent.click(q('agent-edit-default'));
+    expect(document.querySelector('[data-qa="agent-to-paper"]')).toBeNull();
   });
 });
 

@@ -12,9 +12,11 @@
   --glass-hairline-hi: rgba(255, 255, 255, 0.2);
   --glass-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.07);
   --glass-shadow: 0 22px 44px -22px rgba(0, 0, 0, 0.8), 0 2px 8px -2px rgba(0, 0, 0, 0.4);
-  /* Mostly opaque: at ~0.55 the aurora and grid showed through tables (the
+  /* Mostly opaque: at ~0.55 the grid showed through tables (the
      Terminal list was hard to scan). The rim and blur still read as glass. */
   --glass-frost-bg: linear-gradient(160deg, rgba(24, 22, 38, 0.84), rgba(11, 11, 18, 0.9));
+  /* Tables and number tiles: solid, so nothing moves behind a figure. */
+  --flat-bg: #101018;
   --glass-ease: cubic-bezier(0.34, 1.36, 0.42, 1);
 }
 
@@ -32,8 +34,7 @@ body,
 body {
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
-  font-family: 'Chakra Petch', Inter, system-ui, sans-serif;
-  letter-spacing: 0.01em;
+  font-family: 'Segoe UI Variable Text', 'Segoe UI', system-ui, -apple-system, sans-serif;
 }
 
 ::-webkit-scrollbar {
@@ -76,10 +77,9 @@ button {
   image-rendering: pixelated;
 }
 
-/* Soft "alive" bob for the lounging pet + a glowing blue drop shadow. */
+/* Soft "alive" bob for the lounging pet. */
 .krypt-pet {
   animation: krypt-bob 2.8s ease-in-out infinite;
-  filter: drop-shadow(0 0 6px rgba(56, 189, 248, 0.45));
 }
 @keyframes krypt-bob {
   0%, 100% { transform: translateY(0); }
@@ -91,11 +91,7 @@ button {
   }
 }
 
-/* ── The living backdrop (GlassBackdrop.tsx) ──
-   Fixed, behind everything, transform-only animation. The blobs are
-   radial gradients that already fall off to transparent, so they need no
-   `filter: blur()` — a CSS blur on a moving 900px layer re-runs every frame,
-   which is exactly the kind of cost this app can't afford. */
+/* ── The backdrop (GlassBackdrop.tsx) ── fixed, behind everything, never moves. */
 .glass-backdrop {
   position: fixed;
   inset: 0;
@@ -103,68 +99,7 @@ button {
   overflow: hidden;
   pointer-events: none;
   contain: strict;
-  background:
-    radial-gradient(1100px 760px at 8% -12%, rgba(76, 36, 150, 0.2), transparent 62%),
-    radial-gradient(900px 700px at 104% 112%, rgba(120, 28, 92, 0.07), transparent 60%),
-    #040407;
-}
-.glass-aurora {
-  position: absolute;
-  border-radius: 50%;
-  will-change: transform;
-  backface-visibility: hidden;
-}
-.glass-aurora-a {
-  width: 80vmax;
-  height: 80vmax;
-  left: -26vmax;
-  top: -38vmax;
-  background: radial-gradient(closest-side, rgba(168, 85, 247, 0.34), rgba(168, 85, 247, 0.12) 50%, rgba(168, 85, 247, 0) 100%);
-  animation: glass-drift-a 38s ease-in-out infinite alternate;
-}
-.glass-aurora-b {
-  width: 66vmax;
-  height: 66vmax;
-  right: -22vmax;
-  bottom: -32vmax;
-  background: radial-gradient(closest-side, rgba(236, 72, 153, 0.15), rgba(236, 72, 153, 0.05) 52%, rgba(236, 72, 153, 0) 100%);
-  animation: glass-drift-b 47s ease-in-out infinite alternate;
-}
-.glass-aurora-c {
-  width: 42vmax;
-  height: 42vmax;
-  left: 44%;
-  top: 34%;
-  background: radial-gradient(closest-side, rgba(34, 211, 238, 0.12), rgba(34, 211, 238, 0.035) 52%, rgba(34, 211, 238, 0) 100%);
-  animation: glass-drift-c 55s ease-in-out infinite alternate;
-}
-.glass-aurora-d {
-  width: 58vmax;
-  height: 58vmax;
-  left: 34%;
-  top: -34vmax;
-  background: radial-gradient(closest-side, rgba(99, 102, 241, 0.24), rgba(99, 102, 241, 0.07) 52%, rgba(99, 102, 241, 0) 100%);
-  animation: glass-drift-d 63s ease-in-out infinite alternate;
-}
-@keyframes glass-drift-a {
-  0% { transform: translate3d(0, 0, 0) scale(1); }
-  50% { transform: translate3d(16vw, 12vh, 0) scale(1.12); }
-  100% { transform: translate3d(6vw, 30vh, 0) scale(0.94); }
-}
-@keyframes glass-drift-b {
-  0% { transform: translate3d(0, 0, 0) scale(1.05); }
-  50% { transform: translate3d(-18vw, -10vh, 0) scale(0.92); }
-  100% { transform: translate3d(-6vw, -26vh, 0) scale(1.1); }
-}
-@keyframes glass-drift-c {
-  0% { transform: translate3d(0, 0, 0) scale(0.9); }
-  50% { transform: translate3d(-22vw, 8vh, 0) scale(1.2); }
-  100% { transform: translate3d(14vw, -14vh, 0) scale(1); }
-}
-@keyframes glass-drift-d {
-  0% { transform: translate3d(0, 0, 0) scale(1); }
-  50% { transform: translate3d(-14vw, 16vh, 0) scale(1.1); }
-  100% { transform: translate3d(18vw, 6vh, 0) scale(0.95); }
+  background: #07070b;
 }
 /* The faint grid is what makes refraction VISIBLE: a smooth gradient bent
    by a lens looks unchanged, a straight line bent by one doesn't. */
@@ -193,20 +128,21 @@ button {
   inset: 0;
   background: radial-gradient(ellipse 120% 95% at 50% 35%, transparent 55%, rgba(0, 0, 0, 0.72) 100%);
 }
-@media (prefers-reduced-motion: reduce) {
-  .glass-aurora {
-    animation: none;
-  }
-}
 /* Minimized or closed to the tray (state/visibility.ts sets the attribute
    from main's window events). backgroundThrottling is off, so Chromium never
-   learns the window is hidden and kept compositing the aurora's four
-   infinite drifts, and every other infinite animation, for nobody. Paused,
-   not removed: they resume where they were when the window comes back. */
+   learns the window is hidden and kept compositing every infinite
+   animation for nobody. Paused, not removed: they resume where they were when the window comes back. */
 :root[data-window-hidden] *,
 :root[data-window-hidden] *::before,
 :root[data-window-hidden] *::after {
   animation-play-state: paused !important;
+}
+
+/* GlassSwitch hides its real <input> visually; keyboard focus still needs
+   to show up somewhere, so ring the whole control. */
+.mac-glass-control:has(input:focus-visible) {
+  outline: 2px solid theme('colors.krypt.accent');
+  outline-offset: 3px;
 }
 
 /* ── Glass surfaces ── */
@@ -275,13 +211,6 @@ button {
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
 }
-/* GlassSwitch hides its real <input> visually; keyboard focus still needs
-   to show up somewhere, so ring the whole control. */
-.mac-glass-control:has(input:focus-visible) {
-  outline: 2px solid rgba(168, 85, 247, 0.7);
-  outline-offset: 3px;
-}
-
 /* Entrance for overlays. Animated on the glass element ITSELF: opacity < 1
    on an ANCESTOR of a backdrop-filter makes that ancestor the backdrop root,
    so the glass would see nothing behind it for the whole fade and then pop. */
@@ -293,20 +222,14 @@ button {
   animation: glass-pop 340ms var(--glass-ease) both;
 }
 
-/* Heading shimmer: a white-to-lilac gradient clipped to the glyphs. */
-.glass-title {
-  background: linear-gradient(180deg, #ffffff 45%, #ebe4ff 100%);
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
+@media (prefers-reduced-motion: reduce) {
+  .glass-pop {
+    animation: none;
+  }
 }
 
-/* Sticky table heads now sit over translucent cards: give them their own
-   frost so scrolled rows never show through the column labels. */
 thead.sticky {
-  background-color: rgba(15, 15, 24, 0.86);
-  -webkit-backdrop-filter: blur(14px);
-  backdrop-filter: blur(14px);
+  background-color: var(--flat-bg);
 }
 
 @layer components {
@@ -318,6 +241,11 @@ thead.sticky {
       linear-gradient(160deg, rgba(255, 255, 255, 0.16), rgba(255, 255, 255, 0.045) 28%, rgba(255, 255, 255, 0.03) 72%, rgba(168, 85, 247, 0.16)) border-box;
     -webkit-backdrop-filter: blur(16px) saturate(1.45);
     backdrop-filter: blur(16px) saturate(1.45);
+    box-shadow: var(--glass-highlight), var(--glass-shadow);
+  }
+  .krypt-flat {
+    @apply rounded-2xl border border-krypt-border;
+    background: var(--flat-bg);
     box-shadow: var(--glass-highlight), var(--glass-shadow);
   }
   .krypt-card-hover {
@@ -342,13 +270,11 @@ thead.sticky {
     box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.45), 0 0 0 3px rgba(168, 85, 247, 0.16), 0 0 18px -4px rgba(168, 85, 247, 0.45);
   }
   .krypt-label {
-    @apply mb-1 block text-xs font-medium uppercase tracking-wider text-krypt-muted;
+    @apply mb-1 block text-xs font-medium text-krypt-muted;
   }
   .krypt-help {
     @apply mt-1 text-xs text-krypt-dim;
   }
-  /* Used under inputs on the AI Agents page and the Autopilot panel, and
-     never defined: those hints rendered at body size. Same look as help. */
   .krypt-hint {
     @apply mt-1 block text-xs text-krypt-dim;
   }
@@ -356,7 +282,7 @@ thead.sticky {
      for free; the hero buttons additionally get live glass + the lens
      wobble via GlassButton. */
   .krypt-btn {
-    @apply inline-flex select-none items-center justify-center gap-2 rounded-[10px] px-3 py-2 text-sm font-medium text-white disabled:cursor-not-allowed disabled:opacity-50;
+    @apply inline-flex select-none items-center justify-center gap-2 rounded-[10px] px-3 py-2 text-sm font-medium text-white outline-none focus-visible:ring-2 focus-visible:ring-krypt-accent disabled:cursor-not-allowed disabled:opacity-50;
     border: 1px solid rgba(255, 255, 255, 0.1);
     transition: transform 0.22s var(--glass-ease), box-shadow 0.2s, background-color 0.2s, border-color 0.2s, filter 0.2s;
   }
@@ -401,48 +327,26 @@ thead.sticky {
   .krypt-btn-ghost {
     @apply krypt-btn border-transparent bg-transparent hover:bg-white/[0.06];
   }
-  .krypt-btn-rainbow {
-    @apply krypt-btn border-transparent font-semibold text-white shadow-krypt-soft hover:shadow-krypt-strong;
-    background-image:
-      linear-gradient(180deg, rgba(255, 255, 255, 0.25), rgba(255, 255, 255, 0) 55%),
-      linear-gradient(90deg, #ff4d6d, #ff9e00, #ffe600, #38f59b, #2bd6ff, #8b5cf6, #ff4d6d);
-    background-size: 100% 100%, 300% 100%;
-    animation: krypt-rainbow 5s linear infinite;
-  }
   .krypt-pill {
-    @apply inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium uppercase tracking-wider;
-    border: 1px solid rgba(255, 255, 255, 0.1);
-    background: linear-gradient(180deg, rgba(255, 255, 255, 0.07), rgba(255, 255, 255, 0.02));
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.07);
+    @apply inline-flex items-center gap-1 rounded border border-krypt-border px-1.5 py-0.5 text-xs font-medium;
   }
   .krypt-section-title {
-    @apply mb-4 flex items-center gap-2 text-xs font-semibold uppercase tracking-[0.16em] text-krypt-muted;
+    @apply mb-4 flex items-center gap-2 text-sm font-semibold text-white;
   }
   .krypt-table {
     @apply w-full text-sm;
     font-variant-numeric: tabular-nums;
-    /* Tables carry their own near-solid backing. Several (the Terminal's market
-       list, Positions, Signals) sit in a bare bordered box rather than a card,
-       so with translucent surfaces they were fully see-through and the aurora
-       and grid ran straight through the rows. Inside a card this just stacks
-       on the card's own dark fill. */
-    background-color: rgba(9, 9, 15, 0.93);
+    background-color: var(--flat-bg);
   }
-  .krypt-table th {
-    @apply px-3 py-2 text-left text-[11px] font-semibold uppercase tracking-wider text-krypt-muted;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.09);
+  /* :where keeps these at one class of specificity, so a cell's own
+     text-right or P&L colour wins. */
+  .krypt-table :where(th) {
+    @apply border-b border-krypt-border px-3 py-2 text-left text-xs font-medium text-krypt-muted;
   }
-  .krypt-table td {
-    @apply px-3 py-2 text-white/90;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.045);
-    transition: background-color 0.15s;
+  .krypt-table :where(td) {
+    @apply border-b border-white/[0.04] px-3 py-2 text-white/90;
   }
-  .krypt-table tr:hover td {
-    background-color: rgba(255, 255, 255, 0.035);
+  .krypt-table tr:hover :where(td) {
+    @apply bg-white/[0.03];
   }
-}
-
-@keyframes krypt-rainbow {
-  0% { background-position: 0 0, 0% 50%; }
-  100% { background-position: 0 0, 300% 50%; }
 }

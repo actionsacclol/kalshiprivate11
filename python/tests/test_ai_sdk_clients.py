@@ -137,3 +137,33 @@ def test_autopilot_runs_end_to_end_through_the_real_anthropic_sdk(wire):
     assert autopilot.runs(1)[0]["status"] == "ok"
     assert wire["counted"] == [("api.anthropic.com", True)]
     assert all(c.is_closed for c in wire["clients"])
+
+
+@pytest.mark.parametrize("model,thinks", [("claude-haiku-4-5", False), ("claude-opus-5", True)])
+def test_haiku_is_never_sent_adaptive_thinking(wire, model, thinks):
+    # Haiku 4.5 answers it with a 400, so picking that model failed every call.
+    import autopilot
+    ai_analyst.analyze(_detail(), {"ai_provider": "anthropic", "ai_model": model})
+
+    class _OneTurn:
+        steps, lim = 0, {"maxSteps": 1}
+        def __init__(self): self.model = model
+        def tools(self): return []
+        def system(self): return "s"
+        def should_stop(self): return None
+        def add_usage(self, *a): pass
+
+    assert asyncio.run(autopilot._loop_anthropic(_OneTurn(), "sk-test"))[1] == "ok"
+    sent = [json.loads(r.content) for r in wire["requests"]]
+    assert [b["model"] for b in sent] == [model, model]
+    assert [b.get("thinking") for b in sent] == [{"type": "adaptive"} if thinks else None] * 2
+
+
+def test_an_account_without_credit_is_told_where_to_add_it():
+    body = {"type": "error", "error": {"type": "invalid_request_error", "message":
+            "Your credit balance is too low to access the Anthropic API."}}
+    req = httpx2.Request("POST", "https://api.anthropic.com/v1/messages")
+    e = anthropic.BadRequestError(f"Error code: 400 - {body}", body=body,
+                                  response=httpx2.Response(400, json=body, request=req))
+    assert str(ai_analyst.anthropic_error(e, "claude-sonnet-5")) == (
+        "This Claude account has no API credit. Add some on Anthropic's website under Billing.")

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -9,6 +10,7 @@ import crypto15m
 import crypto15m_trader as ct
 import db
 import kalshi_api
+import kalshi_ws
 import trader
 from config import merge_with_defaults
 
@@ -53,6 +55,9 @@ def _live_cfg(cfg):
     # fetch is stubbed/failing in tests, so fund the start-bankroll fallback.
     cfg["start_bankroll_usd"] = 1000.0
     return cfg
+
+
+REAL_BALANCE_IS_RECENT = trader.balance_is_recent
 
 
 def run_async(coro):
@@ -158,6 +163,26 @@ def test_should_stop_loss(cfg):
     assert ct.should_stop_loss(pos, 0.55, cfg) is False
     assert ct.should_stop_loss(pos, None, cfg) is False
     assert ct.should_stop_loss({"status": "submitted", "filled_contracts": 1}, 0.1, cfg) is False
+
+
+def test_the_price_stop_never_sells_what_was_bought_under_it(cfg):
+    """FAILED before: "Contrarian fade" picked from the dropdown kept the 40c
+    stop. The cheap side was bought at 8c, stood under its stop at once and
+    was sold straight back, every time."""
+    cheap = {"status": "filled", "filled_contracts": 10, "cost_usd": 0.80}      # 8c each
+    assert ct.should_stop_loss(cheap, 0.07, cfg) is False
+    assert ct.should_stop_loss(cheap, 0.01, cfg) is False
+    at_stop = {"status": "filled", "filled_contracts": 10, "cost_usd": 4.00}    # bought at the stop itself
+    assert ct.should_stop_loss(at_stop, 0.39, cfg) is False
+    # Bought over the stop, it is what it was.
+    dear = {"status": "filled", "filled_contracts": 10, "cost_usd": 9.50}
+    assert ct.should_stop_loss(dear, 0.39, cfg) is True
+    assert ct.should_stop_loss(dear, 0.41, cfg) is False
+    # A price nobody recorded changes nothing either.
+    assert ct.should_stop_loss({"status": "filled", "filled_contracts": 10}, 0.39, cfg) is True
+    # The percent stop still guards the cheap side, and so does a script's own stop.
+    assert ct.should_stop_loss(cheap, 0.03, {**cfg, "crypto15m_stop_loss_pct": 0.5}) is True
+    assert ct.should_stop_loss({**cheap, "sl_cents": 5}, 0.05, cfg) is True
 
 
 def test_stop_evaluates_on_executable_bid_not_mid(cfg):
@@ -536,6 +561,7 @@ def _seed_c15(**over) -> dict:
         "close_time": over.get("close_time", ""),
         "kalshi_env": over.get("kalshi_env", "paper"),
         "dry_run": over.get("dry_run", False),
+        "strategy": over.get("strategy", ""),
     }
     post = {k: over[k] for k in
             ("exit_kalshi_order_id", "exit_filled_contracts", "proceeds_usd",
@@ -1573,9 +1599,10 @@ def test_cap_off_without_balance_still_places(fresh_db, env_prod, cfg, monkeypat
     assert len(calls) == 1 and calls[0]["count"] == 3
 
 
-def test_stopped_out_ticker_is_not_reentered_same_window(fresh_db, env_prod, cfg, monkeypatch):
+@pytest.mark.parametrize("reason", ["stop_loss", "take_profit"])
+def test_a_sold_market_is_not_bought_again(fresh_db, env_prod, cfg, monkeypatch, reason):
     _live_cfg(cfg)
-    pos = _seed_c15(status="exited", ticker="KXBTC15M-T1", exit_reason="stop_loss",
+    pos = _seed_c15(status="exited", ticker="KXBTC15M-T1", exit_reason=reason,
                     filled_contracts=10, cost_usd=8.80, kalshi_env="production")
     with db.get_db() as conn:
         db.update_crypto15m_position(conn, pos["id"], resolved=1, pnl_usd=-2.0)
@@ -2084,6 +2111,8 @@ def test_replay_parity_and_gate_integration(fresh_db, env_prod, cfg):
                VALUES ('KXBTC15M-P','BTC','KXBTC15M','up',0.93,0.93,1,1,
                        '2026-07-03T12:04:00Z','production')""")
         db.insert_crypto15m_tick(conn, {**tick, "kalshi_env": "production"})
+        # The insert stamps "now"; the replay ignores ticks after the close.
+        conn.execute("UPDATE crypto15m_ticks SET observed_at = ?", (tick["observed_at"],))
     import replay as rp
     out = rp.replay(cfg, env="production", since_days=3650)
     assert out["n"] == 1 and out["wins"] == 1
@@ -2245,3 +2274,137 @@ def test_a_fill_still_wins_over_the_closed_market_shortcut(
     res = run_async(ct._cancel_entry_and_finalize(pos, "OID-FILLED", 0))
     assert res["status"] == "filled"
     assert res["filled_contracts"] == 4
+
+
+def _held(monkeypatch, env, bid=30.0, **kw):
+    """A held position whose live quote sits at `bid` (None = no live feed)."""
+    monkeypatch.setattr(trader, "get_env", lambda: env)
+    monkeypatch.setattr(ct, "_fast_next", {})
+    monkeypatch.setattr(kalshi_ws, "ticker_quote", lambda _t: None if bid is None else {
+        "ts_ms": time.time() * 1000, "yes_bid_cents": bid, "yes_ask_cents": bid + 2, "last_cents": bid})
+    close = (datetime.now(timezone.utc) + timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return _seed_c15(**{"status": "filled", "filled_contracts": 10, "cost_usd": 8.8,
+                        "close_time": close, "kalshi_env": env, **kw})
+
+
+def test_fast_exits_are_due_only_when_the_live_price_says_so(fresh_db, cfg, monkeypatch):
+    cfg["crypto15m_exit_threshold"] = 0.5
+    _held(monkeypatch, "production", bid=60.0)
+    assert ct.fast_exits_due(cfg) == []
+    pos = _held(monkeypatch, "production", bid=30.0, ticker="KXBTC15M-T2")
+    assert pos["id"] in [p["id"] for p in ct.fast_exits_due(cfg)]
+    assert ct.fast_exits_due({**cfg, "crypto15m_fast_exits": False}) == []
+
+
+def test_fast_exits_leave_a_dead_feed_and_pairs_to_the_normal_pass(fresh_db, cfg, monkeypatch):
+    cfg["crypto15m_exit_threshold"] = 0.5
+    single = _held(monkeypatch, "production", bid=None)
+    assert ct.fast_exits_due(cfg) == []
+    _held(monkeypatch, "production", strategy="pair")
+    assert [p["id"] for p in ct.fast_exits_due(cfg)] == [single["id"]]
+
+
+def test_fast_exit_works_in_paper_without_the_feed(fresh_db, cfg, monkeypatch):
+    cfg["crypto15m_exit_threshold"] = 0.5
+
+    # Paper has no feed: the fast exit reads the order book. The market page is
+    # cached by Kalshi and prices no paper sale.
+    async def _top(_ticker, **_kw):
+        return {"yes_bid_cents": 30.0, "yes_ask_cents": 32.0, "yes_bid_size": 9.0,
+                "yes_ask_size": 9.0, "read_ms": ct.latency.engine_now_ms()}
+
+    async def _page(_ticker):
+        raise AssertionError("a paper position was priced on the market page")
+    monkeypatch.setattr(kalshi_api, "fetch_top_of_book", _top)
+    monkeypatch.setattr(kalshi_api, "fetch_market", _page)
+    monkeypatch.setattr(ct, "_paper_books", {})
+    monkeypatch.setattr(ct, "_paper_book_failed", {})
+    _held(monkeypatch, "paper", bid=None, dry_run=True)
+    due = ct.fast_exits_due(cfg)
+    assert run_async(ct.fast_exit(due[0], cfg))["exit_reason"] == "stop_loss"
+
+
+def test_an_unfilled_exit_is_followed_down_only_while_above_the_bid(fresh_db, cfg, monkeypatch):
+    _held(monkeypatch, "production", status="exiting", exit_kalshi_order_id="X", exit_limit_cents=30.0)
+    for bid, due in ((29.0, 1), (30.0, 0), (None, 0)):
+        monkeypatch.setattr(kalshi_ws, "best_bid_cents", lambda _t, _s, b=bid: b)
+        assert len(ct.fast_exits_due(cfg)) == due
+
+
+def _slow_sells(monkeypatch, fail=False):
+    sells = []
+
+    async def _place(**kw):
+        sells.append(kw)
+        await asyncio.sleep(0.05)
+        if fail:
+            raise RuntimeError("refused")
+        return {"order": {"order_id": f"S{len(sells)}"}}
+
+    async def _book(_t):
+        return {"yes": [[30.0, 100]], "no": []}
+
+    async def _none(*_a, **_k):
+        return None
+    monkeypatch.setattr(kalshi_api, "place_limit_order", _place)
+    monkeypatch.setattr(kalshi_api, "get_orderbook", _book)
+    monkeypatch.setattr(kalshi_api, "find_order_by_client_id", _none)
+    monkeypatch.setattr(ct, "_poll_exit", _none)
+    monkeypatch.setattr(ct, "_chase_exit", _none)
+    monkeypatch.setattr(ct, "_settle_if_closed", _none)
+    return sells
+
+
+def test_a_fast_exit_and_a_pass_together_sell_once(fresh_db, cfg, monkeypatch):
+    cfg["crypto15m_exit_threshold"] = 0.5
+    pos = _held(monkeypatch, "production")
+    sells = _slow_sells(monkeypatch)
+
+    async def both():
+        fast = asyncio.create_task(ct.fast_exit(pos, cfg))
+        await asyncio.sleep(0.01)
+        assert ct.fast_exits_due(cfg) == []          # it is being sold right now
+        await asyncio.gather(fast, ct._manage_position(pos, cfg, "production"),
+                             ct._manage_position(pos, cfg, "production"))
+    run_async(both())
+    assert len(sells) == 1 and sells[0]["count"] == 10
+
+
+def test_a_refused_fast_exit_waits_for_the_normal_pace(fresh_db, cfg, monkeypatch):
+    cfg["crypto15m_exit_threshold"] = 0.5
+    pos = _held(monkeypatch, "production")
+    _slow_sells(monkeypatch, fail=True)
+    run_async(ct.fast_exit(pos, cfg))
+    assert ct._fast_next[pos["id"]] - time.monotonic() > 3
+    assert ct.fast_exits_due(cfg) == []
+
+
+def test_no_new_real_entry_without_a_readable_balance(fresh_db, env_prod, cfg, monkeypatch):
+    _live_cfg(cfg)          # fixed size, start bankroll set: it still must not trade
+    monkeypatch.setattr(trader, "_balance_cache", {})
+    monkeypatch.setattr(trader, "balance_is_recent", REAL_BALANCE_IS_RECENT)
+
+    async def _down(**_kw):
+        raise RuntimeError("no answer")
+    monkeypatch.setattr(trader, "get_balance", _down)
+    monkeypatch.setattr(crypto15m, "snapshot", _stub_snapshot([signal_asset()]))
+    calls = _capture_orders(monkeypatch)
+    run_async(ct.run_tick(cfg, authed=True))
+    assert calls == [] and "balance" in ct._block_reasons["BTC"]
+
+    async def _up(**_kw):
+        return {"balance": 50000}
+    monkeypatch.setattr(trader, "get_balance", _up)
+    run_async(ct.run_tick(cfg, authed=True))
+    assert len(calls) == 1
+
+
+def test_an_old_balance_does_not_count_as_read(cfg, monkeypatch):
+    async def ages():
+        now = asyncio.get_running_loop().time()
+        out = []
+        for old in (10, 299, 400):
+            monkeypatch.setattr(trader, "_balance_cache", {"production": {"at": now - old}})
+            out.append(REAL_BALANCE_IS_RECENT(cfg, "production"))
+        return out
+    assert run_async(ages()) == [True, True, False]

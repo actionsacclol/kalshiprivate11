@@ -49,9 +49,9 @@ export function ResolutionRiskPanel({ risk }: { risk: ResolutionRisk }) {
           <div className={cls('font-mono text-3xl font-medium', scoreTone)}>
             {risk.score === null ? '—' : risk.score}
           </div>
-          <div className="text-[10px] uppercase tracking-wider text-krypt-dim">score</div>
+          <div className="text-xs first-letter:uppercase text-krypt-dim">score</div>
         </div>
-        <p className="text-[11px] leading-relaxed text-krypt-muted">{risk.scoreNote}</p>
+        <p className="text-xs leading-relaxed text-krypt-muted">{risk.scoreNote}</p>
       </div>
 
       <div className="space-y-1.5">
@@ -61,8 +61,8 @@ export function ResolutionRiskPanel({ risk }: { risk: ResolutionRisk }) {
             <div key={c.id} className="flex gap-2.5 rounded-lg bg-white/[0.02] px-3 py-2">
               <Icon className={cls('mt-0.5 h-3.5 w-3.5 shrink-0', TONE[c.verdict])} />
               <div className="min-w-0">
-                <div className="text-[11px] font-medium text-white/90">{c.label}</div>
-                <div className="text-[11px] leading-relaxed text-krypt-muted">{c.detail}</div>
+                <div className="text-xs font-medium text-white/90">{c.label}</div>
+                <div className="text-xs leading-relaxed text-krypt-muted">{c.detail}</div>
               </div>
             </div>
           );
@@ -71,7 +71,7 @@ export function ResolutionRiskPanel({ risk }: { risk: ResolutionRisk }) {
 
       {risk.settlementSources && risk.settlementSources.length > 0 && (
         <div>
-          <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-krypt-muted">
+          <div className="mb-1.5 text-xs font-semibold first-letter:uppercase text-krypt-muted">
             Settles against
           </div>
           <div className="flex flex-wrap gap-1.5">
@@ -86,18 +86,18 @@ export function ResolutionRiskPanel({ risk }: { risk: ResolutionRisk }) {
         <div>
           <button
             onClick={() => setRulesOpen((v) => !v)}
-            className="flex w-full items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-krypt-muted hover:text-white"
+            className="flex w-full items-center gap-1.5 text-xs font-semibold first-letter:uppercase text-krypt-muted hover:text-white"
           >
             <ChevronDown className={cls('h-3 w-3 transition-transform', rulesOpen && 'rotate-180')} />
             Settlement rules
           </button>
           {rulesOpen && (
             <div className="mt-2 space-y-3 rounded-lg border border-krypt-border bg-krypt-surface2/40 p-3">
-              <p className="whitespace-pre-wrap text-[11px] leading-relaxed text-krypt-muted">
+              <p className="whitespace-pre-wrap text-xs leading-relaxed text-krypt-muted">
                 {risk.rulesPrimary}
               </p>
               {risk.rulesSecondary && (
-                <p className="whitespace-pre-wrap border-t border-krypt-border pt-3 text-[11px] leading-relaxed text-krypt-dim">
+                <p className="whitespace-pre-wrap border-t border-krypt-border pt-3 text-xs leading-relaxed text-krypt-dim">
                   {risk.rulesSecondary}
                 </p>
               )}
@@ -106,9 +106,9 @@ export function ResolutionRiskPanel({ risk }: { risk: ResolutionRisk }) {
         </div>
       )}
 
-      <div className="flex gap-2.5 rounded-lg border border-krypt-indigo/25 bg-krypt-indigo/[0.06] px-3 py-2.5">
-        <ShieldCheck className="mt-0.5 h-3.5 w-3.5 shrink-0 text-krypt-indigo" />
-        <p className="text-[11px] leading-relaxed text-krypt-muted">{risk.venueNote}</p>
+      <div className="flex gap-2.5 rounded-lg border border-krypt-accent/25 bg-krypt-accent/[0.06] px-3 py-2.5">
+        <ShieldCheck className="mt-0.5 h-3.5 w-3.5 shrink-0 text-krypt-accent" />
+        <p className="text-xs leading-relaxed text-krypt-muted">{risk.venueNote}</p>
       </div>
     </div>
   );
@@ -122,7 +122,7 @@ function SourceChip({ name, url }: { name: string; url: string | null }) {
     </>
   );
   if (!url) {
-    return <span className="krypt-badge !text-[10px] normal-case tracking-normal">{body}</span>;
+    return <span className="krypt-badge !text-xs normal-case tracking-normal">{body}</span>;
   }
   return (
     <button
@@ -130,7 +130,7 @@ function SourceChip({ name, url }: { name: string; url: string | null }) {
       // fetches a settlement source itself, and a source URL is chosen by
       // Kalshi, not by us.
       onClick={() => void window.krypt.app.openExternal(url)}
-      className="krypt-badge !text-[10px] normal-case tracking-normal transition-colors hover:border-krypt-purple/50 hover:text-white"
+      className="krypt-badge !text-xs normal-case tracking-normal transition-colors hover:border-krypt-accent/50 hover:text-white"
       title={url}
     >
       {body}

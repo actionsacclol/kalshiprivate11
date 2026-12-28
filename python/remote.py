@@ -39,6 +39,7 @@ named in the Privacy panel, and it is why this is off until you switch it on.
 from __future__ import annotations
 
 import logging
+import re
 import secrets
 import string
 import time
@@ -90,6 +91,9 @@ class RemoteState:
     telegram_code_at: float = 0.0
     pending: dict[str, Pending] = field(default_factory=dict)
     hits: dict[str, list] = field(default_factory=dict)
+    # rule id -> (reason it last triggered without selling, when that was last
+    # seen). See rule_event_is_news.
+    rule_notices: dict[int, dict] = field(default_factory=dict)
 
 
 STATE = RemoteState()
@@ -286,7 +290,7 @@ async def _positions(authed: bool) -> str:
     for p in rows[:20]:
         out.append(
             f"{p['ticker']}\n"
-            f"  {p['side'].upper()} {p['contracts']} @ {_cents(p['avgCostCents'])} "
+            f"  {p['side'].upper()} {(p.get('contractsExact') or p['contracts']):g} @ {_cents(p['avgCostCents'])} "
             f"avg | mark {_cents(p['markCents'])} | "
             f"unreal {_usd(p['unrealizedUsd'])}"
         )
@@ -328,7 +332,14 @@ async def _quote(args: list[str]) -> str:
         f"Last {_cents(m['lastPrice'])} | volume {m['volume'] if m['volume'] is not None else '—'}",
     ]
     mins = m["minutesToClose"]
-    if mins is not None:
+    # A game is over days before its stated close: say when it is expected to
+    # end, which is what "how long is my money in this" means.
+    end = m.get("minutesToEnd") if m.get("endsBeforeClose") else None
+    if end is not None:
+        lines.append("Expected to end any moment" if end <= 0
+                     else f"Expected to end in {end / 60:.1f}h" if end > 90
+                     else f"Expected to end in {end:.0f}m")
+    elif mins is not None:
         lines.append(f"Closes in {mins / 60:.1f}h" if mins > 90 else f"Closes in {mins:.0f}m")
     lines.append(
         f"Resolution risk: {risk['score'] if risk['score'] is not None else '—'}"
@@ -428,6 +439,8 @@ async def _stage_order(action: str, args: list[str], sender: str, *,
     except Exception:
         pass
 
+    import kalshi_fees
+    await kalshi_fees.learn(ticker)      # this series' own fee, as on the desktop ticket
     pv = terminal.preview(req, cfg=cfg, authed=authed, market=market,
                           book_snapshot=book, position=position,
                           exchange_status=ex_status)
@@ -528,7 +541,104 @@ async def _agent_decide(cmd: str, args: list[str]) -> str:
 
 # ── Push notifications ──────────────────────────────────────────────────────
 
-def format_rule_event(data: dict) -> str:
+# A stop or a take that triggered and sold NOTHING stays armed and is tried
+# again on every rules pass (3 s). Each pass sent a message that said the stop
+# "fired": about 1,200 an hour during an exchange pause, none of them saying
+# that nothing was sold, or whether this was the Paper or the Live account.
+
+_EXIT_KINDS = ("stop", "take")
+# After this long with no trigger from a rule, the next one is told again even
+# if the reason is the same: the price came back and fell through a second
+# time, and that is a new event, not a repeat of the old one.
+RULE_NOTICE_GAP_SEC = 300.0
+
+
+def _clean_reason(text) -> str:
+    """The reason alone, so it fits inside "NOT sold: <reason>. Still armed."
+    Only trims words that sentence already says; if the wording upstream
+    changes, the message gets longer, never wrong."""
+    t = " ".join(str(text or "").split())
+    i = t.find("Still armed")
+    if i > 0:
+        t = t[:i]
+    for lead in ("Triggered, but ", "Kalshi refused this exit and nothing was sent: "):
+        if t.startswith(lead):
+            t = t[len(lead):]
+    t = t.strip().rstrip(".:—- ").strip()
+    return t[:300] or "no reason was given"
+
+
+def rule_not_sold_reason(data: dict) -> Optional[str]:
+    """Why an exit rule triggered and sold nothing, or None when this event is
+    not that case (an alert, a sale, or a rule that stopped for a human).
+
+    A rule event is only ever sent for a rule that triggered. So an exit rule
+    that is still armed afterwards (or still marked 'firing') did not sell."""
+    rule = (data or {}).get("rule") or {}
+    if str(rule.get("kind") or "").lower() not in _EXIT_KINDS:
+        return None
+    if str(rule.get("status") or "").lower() not in ("armed", "firing"):
+        return None
+    return _clean_reason(rule.get("lastError") or data.get("reason")
+                         or data.get("message"))
+
+
+def rule_event_is_news(data: dict, now: Optional[float] = None) -> bool:
+    """False for a repeat the user has already been told about.
+
+    One message per rule per change of reason. A sale, an alert and an
+    unconfirmed exit are always news, and clear the rule's memory so the next
+    refusal on it is told too."""
+    rule = (data or {}).get("rule") or {}
+    try:
+        rid = int(rule.get("id") or 0)
+    except (TypeError, ValueError):
+        rid = 0
+    reason = rule_not_sold_reason(data or {})
+    if reason is None or not rid:
+        STATE.rule_notices.pop(rid, None)
+        return True
+    # An event may name its reason itself; otherwise it is the text. Prices,
+    # sizes and ages are folded so "the bid is 41c" moving by a cent does not
+    # make every pass a "new" reason. Only those: with every digit folded,
+    # "HTTP 409" and "HTTP 503" were one reason and the second was never told.
+    key = re.sub(r"\$\d[\d,]*(?:\.\d+)?|\d+(?:\.\d+)?(?=\s?(?:c\b|¢|%|s\b|contracts?\b))",
+                 "#", str(data.get("reason") or reason).lower())
+    now = time.monotonic() if now is None else now
+    # The reasons told for this rule in the last five minutes, not only the
+    # last one: a rule whose refusal flipped between two reasons each pass
+    # ("no bid" / "spread too wide") was news every time.
+    told = {k: at for k, at in (STATE.rule_notices.get(rid) or {}).items()
+            if now - at < RULE_NOTICE_GAP_SEC}
+    is_news = key not in told
+    # Stamped on every sighting: a refusal that repeats each pass is told
+    # once, and again only after it has been quiet for five minutes.
+    told[key] = now
+    while len(told) > 8:
+        told.pop(min(told, key=told.get))
+    STATE.rule_notices[rid] = told
+    if len(STATE.rule_notices) > 500:
+        for old in list(STATE.rule_notices)[:250]:
+            STATE.rule_notices.pop(old, None)
+    return is_news
+
+
+def format_rule_event(data: dict, env: Optional[str] = None) -> str:
+    """The phone message for one rule event. PAPER or LIVE comes first: paper
+    trades production's tickers, so without it a practice stop and a real one
+    read the same."""
     rule = data.get("rule") or {}
-    return (f"[{rule.get('kind', 'rule').upper()}] {data.get('message', '')}\n"
-            f"{rule.get('ticker', '')}")
+    if not (data.get("env") or env):
+        import kalshi_auth
+        env = kalshi_auth.get_env()
+    mode = _mode_label(data.get("env") or env)
+    kind = str(rule.get("kind") or "rule").upper()
+    ticker = rule.get("ticker", "")
+    reason = rule_not_sold_reason(data)
+    if reason is not None:
+        lines = [f"{mode} {kind} triggered, NOT sold: {reason}. Still armed."]
+        if rule.get("title"):
+            lines.append(str(rule["title"])[:120])
+        lines.append(f"{ticker} {str(rule.get('side') or '').upper()}".strip())
+        return "\n".join(lines)
+    return f"{mode} [{kind}] {data.get('message', '')}\n{ticker}"

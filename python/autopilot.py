@@ -46,8 +46,15 @@ import mcp_server
 
 logger = logging.getLogger("autopilot")
 
-_MAX_TOKENS = 4000
-_TIMEOUT_SEC = 120.0
+# One turn's reply ceiling, thinking included. At 4,000 a reasoning model
+# could use it all before writing a word or a tool call, and the run was
+# saved as "ok" with an empty report. Not a charge: only what is written is
+# billed, and the daily token budget still stops the run.
+_MAX_TOKENS = 16000
+# One request, not the whole run. Raised with the reply ceiling (4,000 ->
+# 16,000 tokens): a long reply at a slow provider's pace did not finish in the
+# old 120 s, and the SDK then sent the same billed request again, twice.
+_TIMEOUT_SEC = 300.0
 # A single tool result fed back to the model. get_market renders run to ~10k
 # characters; a backtest trimmed by the workbench is smaller. Past this the
 # tail is cut and the model is told so.
@@ -79,6 +86,9 @@ properly beats many skimmed.
 - Record a forecast for every market you form a view on, including ones you \
 decide not to trade. Those forecasts are how the user learns whether you are \
 any good.
+- You cannot read the news or the web here. What you know stops at your \
+training date, so a market that turns on recent events is one you cannot \
+judge: say so in the report and record no forecast for it.
 - You have at most {max_steps} tool calls in this run. Stop early when you \
 are done.
 - Finish with a short plain-text report: what you looked at, forecasts \
@@ -277,9 +287,42 @@ def _clip(text: str) -> str:
 
 
 def _cost(model: str, i: int, o: int, cache_write: int = 0, cache_read: int = 0) -> Optional[float]:
-    # Cache writes bill at 1.25x input and reads at 0.1x on Anthropic.
-    eff_in = i + int(cache_write * 1.25) + int(cache_read * 0.1)
-    return ai_analyst._cost_usd(model, eff_in, o)
+    # Cache writes bill at 1.25x input on Anthropic. Reads bill at 0.1x on
+    # the older models and less on the newer ones (ai_analyst.CACHE_READ_SHARE).
+    # The whole prompt, cached part included, decides a long-prompt price.
+    share = ai_analyst.CACHE_READ_SHARE.get(model, 0.1)
+    eff_in = i + cache_write * 1.25 + cache_read * share
+    return ai_analyst._cost_usd(model, eff_in, o, prompt_tokens=i + cache_write + cache_read)
+
+
+def _cut_short(run: "_Run", said: str) -> str:
+    """A turn that stopped at its length limit. With nothing written it is a
+    failed run: it used to be saved as "ok" with a blank report, which reads
+    as "looked and found nothing". Raised AFTER the turn's tokens were
+    counted, so the day's budget still has them. With some text, the text is
+    the report and says it is unfinished."""
+    if not said:
+        raise ai_analyst.AiError(
+            ai_analyst.ai_providers.cut_off_message(run.provider, run.model))
+    return said + "\n\n[The reply stopped at its length limit, so this report is unfinished.]"
+
+
+def _why_ended(run: "_Run", status_: str) -> Optional[str]:
+    """One plain sentence for a run that a limit ended, or None. It goes
+    FIRST in the report, because the runs list shows the first line: a run
+    stopped at its tool-call limit used to show only the model's leftover
+    words ("Let me check the status first.") as if they were its report."""
+    if status_ == "steps":
+        return (f"Stopped: this run reached its limit of {run.lim['maxSteps']} tool calls "
+                "before the model wrote its report. Give it more tool calls per run, "
+                "or a narrower mission.")
+    if status_ == "budget":
+        used = usage_today()["tokens"] + run.in_tok + run.out_tok
+        return (f"Stopped: today's token budget is used up ({used:,} of "
+                f"{run.lim['dailyTokenBudget']:,} tokens). Autopilot runs again tomorrow.")
+    if status_ == "stopped":
+        return "Stopped: Autopilot was switched off during this run."
+    return None
 
 
 class _Run:
@@ -371,12 +414,12 @@ async def _anthropic_turns(run: _Run, key: str, http) -> tuple[str, str]:
     while True:
         stop = run.should_stop()
         if stop:
-            return final or "Stopped before finishing.", stop
+            return final, stop
         try:
             resp = await asyncio.to_thread(
                 client.messages.create, model=run.model, max_tokens=_MAX_TOKENS,
-                system=system, thinking={"type": "adaptive"}, tools=tools,
-                messages=messages)
+                system=system, tools=tools, messages=messages,
+                **ai_analyst.thinking_args(run.model))
         except anthropic.APIError as e:
             raise ai_analyst.anthropic_error(e, run.model) from e
         u = resp.usage
@@ -385,16 +428,20 @@ async def _anthropic_turns(run: _Run, key: str, http) -> tuple[str, str]:
         i = int(u.input_tokens or 0)
         o = int(u.output_tokens or 0)
         run.add_usage(i + cw + cr, o, _cost(run.model, i, o, cw, cr))
-        texts = [b.text for b in resp.content if getattr(b, "type", None) == "text"]
-        if texts:
-            final = "\n".join(texts).strip()
+        said = ai_analyst.text_of(resp.content)
+        if said:
+            final = said
         calls = [b for b in resp.content if getattr(b, "type", None) == "tool_use"]
         if resp.stop_reason == "refusal":
             return final or "The model declined to continue.", "error"
+        if resp.stop_reason in ("max_tokens", "model_context_window_exceeded"):
+            # The turn ran into its length limit. A tool call cut short has
+            # half its arguments, so none is run.
+            return _cut_short(run, said), "ok"
         if resp.stop_reason != "tool_use" or not calls:
             return final, "ok"
         if run.steps + len(calls) > run.lim["maxSteps"]:
-            return final or "Reached the tool-call limit for one run.", "steps"
+            return final, "steps"
         # Thinking and tool_use blocks go back exactly as received.
         messages.append({"role": "assistant", "content": resp.content})
         results = []
@@ -425,7 +472,7 @@ async def _openai_turns(run: _Run, key: str, http) -> tuple[str, str]:
     while True:
         stop = run.should_stop()
         if stop:
-            return final or "Stopped before finishing.", stop
+            return final, stop
         try:
             resp = await asyncio.to_thread(
                 client.responses.create, model=run.model, instructions=run.system(),
@@ -435,13 +482,18 @@ async def _openai_turns(run: _Run, key: str, http) -> tuple[str, str]:
         u = getattr(resp, "usage", None)
         run.add_usage(int(getattr(u, "input_tokens", 0) or 0),
                       int(getattr(u, "output_tokens", 0) or 0), None)
-        if getattr(resp, "output_text", None):
-            final = resp.output_text.strip()
+        said = (getattr(resp, "output_text", None) or "").strip()
+        if said:
+            final = said
+        if getattr(resp, "status", None) == "incomplete":
+            # max_output_tokens reached (incomplete_details.reason), possibly
+            # "before any visible output tokens are produced".
+            return _cut_short(run, said), "ok"
         calls = [it for it in (resp.output or []) if getattr(it, "type", None) == "function_call"]
         if not calls:
             return final, "ok"
         if run.steps + len(calls) > run.lim["maxSteps"]:
-            return final or "Reached the tool-call limit for one run.", "steps"
+            return final, "steps"
         # Reasoning items must travel back with the calls they produced.
         items += list(resp.output)
         for c in calls:
@@ -471,7 +523,7 @@ async def _loop_generic(run: _Run, key: str) -> tuple[str, str]:
     while True:
         stop = run.should_stop()
         if stop:
-            return final or "Stopped before finishing.", stop
+            return final, stop
         # Before the call, not after: Ollama and LM Studio truncate an
         # oversized conversation instead of refusing it, and the first thing
         # they cut is the system prompt with the rules in it.
@@ -493,7 +545,7 @@ async def _loop_generic(run: _Run, key: str) -> tuple[str, str]:
         if not turn.calls:
             return final, "ok"
         if run.steps + len(turn.calls) > run.lim["maxSteps"]:
-            return final or "Reached the tool-call limit for one run.", "steps"
+            return final, "steps"
         results = []
         for c in turn.calls:
             text, is_err = await run.tool(c.name, c.args)
@@ -528,6 +580,10 @@ async def run_once(cfg: dict, trigger: str = "schedule") -> dict:
             loop = {"openai": _loop_openai,
                     "anthropic": _loop_anthropic}.get(run.provider, _loop_generic)
             summary, status_ = await loop(run, key or "")
+            why_ended = _why_ended(run, status_)
+            if why_ended:
+                last = (summary or "").strip()
+                summary = why_ended + (f"\n\nThe last thing it wrote:\n{last}" if last else "")
             if run.estimated:
                 summary = ((summary or "").rstrip() + "\n\n[Token counts for this run "
                            "are estimates from text length: "

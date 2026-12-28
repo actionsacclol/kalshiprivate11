@@ -15,21 +15,20 @@ DEFAULT_FEE_COEFF = 0.07
 
 def kalshi_fee_per_contract(
     price: float, fee_coeff: float = DEFAULT_FEE_COEFF,
-    contracts: Optional[int] = None,
+    contracts: Optional[int] = 1, tick: float = 0.0001,
 ) -> float:
-    """Kalshi taker fee per contract, in dollars.
-
-    contracts=None → the continuous marginal rate fee_coeff·p·(1−p) (right for
-    large orders, where per-order rounding vanishes). With `contracts`, model
-    the REAL fee: Kalshi rounds the per-ORDER fee UP to the next cent, so small
-    orders pay much more per contract — a 1-lot at 95c pays 1c (3× the 0.33c
-    continuous model), which is exactly where the deep-favorite presets live.
+    """Kalshi fee per contract, in dollars: fee_coeff x C x P x (1-P) for the
+    order, rounded UP to `tick`. Accounts trading straight on Kalshi are charged
+    to $0.0001; pass tick=0.01 for the whole-cent rounding brokers apply, where a
+    1-lot at 95c pays 1c instead of 0.34c. contracts=None is the unrounded rate.
     """
     p = max(0.0, min(1.0, float(price)))
     raw = fee_coeff * p * (1.0 - p)
     if not contracts or contracts <= 0:
         return raw
-    return math.ceil(raw * contracts * 100.0) / 100.0 / contracts
+    # The epsilon: 4 lots at 50c is exactly 7c, but floats make it
+    # 7.000000000000001 and a bare ceil charged 8c.
+    return math.ceil(raw * contracts / tick - 1e-6) * tick / contracts
 
 
 def net_pnl_per_contract(
@@ -355,9 +354,7 @@ def crypto15m_eval(
             cost = s["entry_cost"]
             correct = s["fav_won"]
         built.append({"cost": cost, "correct": correct, "confidence": fp * 100.0})
-    # contracts=1 models the shipped 15m default (1-lot orders), where Kalshi's
-    # per-order round-UP dominates: at 95c the real fee is 1c/contract, 3× the
-    # continuous rate — the difference between a "+2.8c edge" and reality.
+    # contracts=1: the shipped 15m default is 1-lot orders.
     return summarize(built, fee_coeff, contracts=1)
 
 
@@ -433,8 +430,8 @@ def format_crypto15m_report(report: dict, source_label: str) -> str:
     fc = report["fee_coeff"]
     L = ["═══ Krypt Trader — 15-minute crypto backtest ═══",
          f"source: {source_label}",
-         f"fee model: ceil({fc:.3f} × C × P × (1−P)) per order, C=1 "
-         f"(matches the 1-lot default; Kalshi rounds each order's fee up to the cent)",
+         f"fee model: {fc:.3f} × C × P × (1−P) per order, C=1 "
+         f"(matches the 1-lot default; rounded up to $0.0001)",
          f"settled 15m signals: {report['n']}", ""]
     if report["n"] == 0:
         L.append("No settled 15m signals yet. Leave the app open — the recorder logs")

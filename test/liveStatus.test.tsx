@@ -113,7 +113,7 @@ describe('the Paper -> Live confirm', () => {
       remoteTradingEnabled: true, remoteTelegramEnabled: true,
     }));
     expect(msg).toContain('15-minute crypto: Real orders (LIVE)');
-    expect(msg).toContain('Scripts: live');
+    expect(msg).toContain('Your strategies: on, not kept on paper');
     expect(msg).toContain('AI agents LIVE: Default');
     expect(msg).toContain('Perps volume farmer');
     expect(msg).toContain('Remote trading');
@@ -156,6 +156,75 @@ describe('the app-wide status', () => {
     expect(screen.getByText('PAPER · bot · scripts')).toBeTruthy();
   });
 
+  it('counts agents on practice money in a Paper account, and only there', async () => {
+    const { EngineStatus } = await import('../src/components/Sidebar');
+    app.value = { config: cfg({ accountMode: 'paper', mcpEnabled: true }) };
+    const { rerender } = render(<EngineStatus />);
+    expect(screen.getByText('PAPER · agents').getAttribute('title')).toContain('imaginary money');
+    app.value = { config: cfg({ accountMode: 'paper', mcpEnabled: true, enableTrading: true }) };
+    rerender(<EngineStatus />);
+    expect(screen.getByText('PAPER · bot · agents')).toBeTruthy();
+    // Live: paper agents next to a real engine must not read as real money.
+    app.value = { config: cfg({ mcpEnabled: true, enableTrading: true }) };
+    rerender(<EngineStatus />);
+    expect(screen.getByText('LIVE · bot')).toBeTruthy();
+    app.value = { config: cfg({ accountMode: 'paper', mcpEnabled: true, mcpTradeMode: 'off' }) };
+    rerender(<EngineStatus />);
+    expect(screen.getByText('PAUSED')).toBeTruthy();
+  });
+
+  it('the top bar switch only opens the checklist or the confirm; it never switches by itself', async () => {
+    const { ModeSwitch } = await import('../src/components/AccountModePanel');
+    const update = vi.fn(async () => ({}));
+    vi.stubGlobal('krypt', {
+      config: { update },
+      terminal: { rules: async () => ({ armedCount: 2 }) },
+    });
+    const refresh = new Proxy({}, { get: () => async () => undefined });
+    const state = (accountMode: 'paper' | 'live') => ({
+      config: cfg({ accountMode }), credentialsAll: null, positions: [], refresh,
+    });
+    const tab = (name: string) => screen.getByRole('tab', { name });
+    app.value = state('paper');
+    const { rerender } = render(<ModeSwitch />);
+    expect(tab('Paper').getAttribute('aria-selected')).toBe('true');
+    act(() => tab('Paper').click());
+    expect(screen.queryByTestId('back-to-paper-confirm')).toBeNull();
+    act(() => tab('Live').click());
+    expect(screen.getByTestId('golive-account')).toBeTruthy();
+    expect((screen.getByTestId('golive-account-apply') as HTMLButtonElement).disabled).toBe(true);
+    act(() => screen.getByText('Stay on Paper').click());
+    expect(screen.queryByTestId('golive-account')).toBeNull();
+
+    app.value = state('live');
+    rerender(<ModeSwitch />);
+    expect(tab('Live').getAttribute('aria-selected')).toBe('true');
+    await act(async () => tab('Paper').click());
+    expect(screen.getByTestId('back-to-paper-confirm')).toBeTruthy();
+    expect(update).not.toHaveBeenCalled();
+    // Stored but unconfirmed: an error, never "Back on Paper".
+    toast.success.mockClear(); toast.error.mockClear();
+    update.mockRejectedValueOnce(new Error('[unconfirmed] Saved, but the engine did not confirm it.'));
+    await act(async () => screen.getByText('Switch to Paper').click());
+    expect(update).toHaveBeenCalledWith(expect.objectContaining({ accountMode: 'paper' }));
+    expect(toast.success).not.toHaveBeenCalled();
+    expect(toast.error).toHaveBeenCalled();
+    vi.unstubAllGlobals();
+  });
+
+  it('Start Trading is quiet on AI Agents only', async () => {
+    const { TopBar } = await import('../src/components/TopBar');
+    app.value = {
+      config: cfg({ accountMode: 'paper' }), account: null,
+      backend: { status: 'running', authOk: false }, refresh: {},
+    };
+    const bright = (): boolean => !!screen.getByText('Start Trading').closest('.glass-btn-primary');
+    const { rerender } = render(<TopBar page="dashboard" />);
+    expect(bright()).toBe(true);
+    rerender(<TopBar page="aiAgents" />);
+    expect(bright()).toBe(false);
+  });
+
   it('the top bar pill lists the real-money engines and is absent otherwise', async () => {
     const { LiveEnginesPill } = await import('../src/components/TopBar');
     const { container, rerender } = render(<LiveEnginesPill engines={[]} />);
@@ -165,18 +234,18 @@ describe('the app-wide status', () => {
   });
 });
 
-describe('Scripts: leaving Paper mode', () => {
-  // The master "Scripts live" confirm is skipped while Paper mode is on, so on
+describe('Strategies: leaving Paper mode', () => {
+  // The master switch's confirm is skipped while Paper mode is on, so on
   // the paper-then-live path the Paper switch is what starts real orders.
-  it('asks, naming the account, when Scripts live is armed; a cancel keeps paper', async () => {
-    const { confirmLeavePaperMode } = await import('../src/pages/Scripts');
+  it('asks, naming the account, when strategies are running; a cancel keeps paper', async () => {
+    const { confirmLeavePaperMode } = await import('../src/components/scripts/RunCard');
     const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false);
     expect(confirmLeavePaperMode(cfg({ scriptsLiveEnabled: true, scriptsPaperMode: true }))).toBe(false);
     expect(confirm.mock.calls[0][0]).toContain('REAL orders on your Kalshi account');
   });
 
   it('does not ask in Paper: the app places no real order there', async () => {
-    const { confirmLeavePaperMode } = await import('../src/pages/Scripts');
+    const { confirmLeavePaperMode } = await import('../src/components/scripts/RunCard');
     const confirm = vi.spyOn(window, 'confirm');
     confirm.mockClear();
     expect(confirmLeavePaperMode(cfg({ accountMode: 'paper', scriptsLiveEnabled: true, scriptsPaperMode: true }))).toBe(true);
@@ -184,7 +253,7 @@ describe('Scripts: leaving Paper mode', () => {
   });
 
   it('lets it through without asking when nothing is armed', async () => {
-    const { confirmLeavePaperMode } = await import('../src/pages/Scripts');
+    const { confirmLeavePaperMode } = await import('../src/components/scripts/RunCard');
     const confirm = vi.spyOn(window, 'confirm');
     expect(confirmLeavePaperMode(cfg({ scriptsLiveEnabled: false, scriptsPaperMode: true }))).toBe(true);
     expect(confirm).not.toHaveBeenCalled();

@@ -47,7 +47,7 @@ from typing import Callable, Optional
 
 import kalshi_auth
 import ws_ssl
-from kalshi_perps_api import usd_micro, cc
+from kalshi_perps_api import usd_micro, quote_micro, cc
 
 logger = logging.getLogger("perps_ws")
 
@@ -213,7 +213,8 @@ class _Client:
         return sc
 
     async def _connect_once(self, gen: int) -> None:
-        # Paper never dials: the handshake is signed, and Paper signs nothing.
+        # Paper never dials the perps feed: its handshake is signed, and the one
+        # thing Paper may sign is the predictions feed's (kalshi_ws), not this.
         if self.env == "paper" or not kalshi_auth.credentials_present(self.env):
             # No creds for this env yet — the REST poll remains the baseline.
             await asyncio.sleep(5)
@@ -401,8 +402,11 @@ class _Client:
             # Ignored by the recorder's explicit-column insert.
             "recv_ms": int(time.time() * 1000),
             "last_usd_micro": usd_micro(msg.get("price")),
-            "bid_usd_micro": usd_micro(msg.get("bid")),
-            "ask_usd_micro": usd_micro(msg.get("ask")),
+            # A side nobody quotes is None: Kalshi sends 0.0000 for no bid and
+            # its largest number for no ask (kalshi_perps_api.NO_QUOTE_MICRO).
+            # The farmer joins these prices, and buys a short back at the ask.
+            "bid_usd_micro": quote_micro(msg.get("bid")),
+            "ask_usd_micro": quote_micro(msg.get("ask")),
             "bid_size_cc": cc(msg.get("bid_size_fp")),
             "ask_size_cc": cc(msg.get("ask_size_fp")),
             "volume_24h_cc": cc(msg.get("volume_24h")),

@@ -1,10 +1,12 @@
-import { describe, expect, it } from 'vitest';
+import { createElement } from 'react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 import type { CredentialsStatusAll, TraderConfig } from '@shared/types';
 import type { ForecastScore, ForecastScoreboard, PaperBook } from '@shared/market';
 import {
   agentRecord, agentRecordFor, agentsLiveOnProduction, backToPaperPatch, CAP_KEYS, currentCaps,
   defaultLiveSelection, goLiveAgentNames, goLiveChecklist, goLivePatch, goLiveSummary, liveAgents,
-  liveCandidates, STARTER_CAPS, starterCapsPatch,
+  liveCandidates, liveDraft, STARTER_CAPS, starterCapsPatch,
   type AgentCaps, type GoLiveInput,
 } from '../src/utils/goLive';
 
@@ -96,15 +98,25 @@ describe('agentRecord: the verdict thresholds', () => {
     expect(worse.needsAck).toBe(true);
   });
 
-  it('only a real win at n>=30 with a non-losing paper book needs no acknowledgement', () => {
-    const win = agentRecord(board({ n: 35, nPaired: 35, verdict: 'ai-better', skill: 0.08 }), paper(12, [3]));
+  // Was "only a real win at n>=30 ... needs no acknowledgement". The verdict
+  // is re-read after every settlement for every agent, so at that bar a
+  // no-skill agent was regularly shown as a winner; now "ahead" takes 100
+  // events, says it could be luck, and is acknowledged like any other record.
+  it('a real win takes 100 events, says it could be luck, and still needs the tick-box', () => {
+    const win = agentRecord(board({ n: 120, nPaired: 120, verdict: 'ai-better', skill: 0.08 }), paper(12, [3]));
     expect(win.verdict).toBe('beats');
-    expect(win.headline).toBe('So far it beats the market (n=35). Past markets, not a promise.');
+    expect(win.headline).toBe('Ahead of the market so far (n=120). It could still be luck.');
     expect(win.paperPnlUsd).toBe(15);
-    expect(win.needsAck).toBe(false);
+    expect(win.tone).toBe('good');
+    expect(win.needsAck).toBe(true);
 
-    const losingPaper = agentRecord(board({ n: 35, nPaired: 35, verdict: 'ai-better' }), paper(-8, [2]));
+    const early = agentRecord(board({ n: 35, nPaired: 35, verdict: 'ai-better', skill: 0.08 }), paper(12, [3]));
+    expect(early.verdict).toBe('no-edge');
+    expect(early.tone).toBe('warn');
+
+    const losingPaper = agentRecord(board({ n: 120, nPaired: 120, verdict: 'ai-better' }), paper(-8, [2]));
     expect(losingPaper.verdict).toBe('beats');
+    expect(losingPaper.tone).toBe('warn');
     expect(losingPaper.notes.join(' ')).toMatch(/DOWN \$6\.00/);
     expect(losingPaper.needsAck).toBe(true);
   });
@@ -146,7 +158,7 @@ describe('starter caps', () => {
 
 describe('goLiveChecklist', () => {
   const caps = currentCaps(paperCfg);
-  const winning = agentRecord(board({ n: 35, nPaired: 35, verdict: 'ai-better' }), paper(5));
+  const winning = agentRecord(board({ n: 120, nPaired: 120, verdict: 'ai-better' }), paper(5));
   const input = (p: Partial<GoLiveInput> = {}): GoLiveInput => ({
     config: paperCfg, creds: creds(true), verify: { ok: true, message: 'ok', fingerprint: 'fp1', balanceUsd: 12 },
     record: winning, recordAck: false, caps, approval: true, approvalOffAck: false,
@@ -178,7 +190,10 @@ describe('goLiveChecklist', () => {
     expect(step(input({ record: weak }), 'record').state).toBe('block');
     expect(step(input({ record: weak, recordAck: true }), 'record').state).toBe('warn');
     expect(step(input({ record: weak, recordAck: true }), 'record').detail).toBe(weak.headline);
-    expect(step(input(), 'record').state).toBe('ok');
+    // The best record there is asks for the same tick: never "ok" unasked.
+    expect(winning.verdict).toBe('beats');
+    expect(step(input(), 'record').state).toBe('block');
+    expect(step(input({ recordAck: true }), 'record').state).toBe('warn');
   });
 
   it('approval off counts only through its own confirm', () => {
@@ -203,8 +218,9 @@ describe('goLiveChecklist', () => {
   });
 
   it('is ready only when nothing blocks', () => {
-    expect(goLiveChecklist(input()).ready).toBe(true);
-    expect(goLiveChecklist(input({ verify: null })).ready).toBe(false);
+    expect(goLiveChecklist(input({ recordAck: true })).ready).toBe(true);
+    expect(goLiveChecklist(input()).ready).toBe(false);
+    expect(goLiveChecklist(input({ recordAck: true, verify: null })).ready).toBe(false);
   });
 });
 
@@ -333,7 +349,7 @@ describe('Go live: which agents go live', () => {
       ...board({ n: 35, nPaired: 35, verdict: 'ai-better' }),
       byAgent: [
         { agentId: 'sam1', total: 50, pending: 5, lastAt: null, ...score({ n: 45, nPaired: 40, verdict: 'market-better', skill: -0.1 }) },
-        { agentId: 'res1', total: 60, pending: 0, lastAt: null, ...score({ n: 60, nPaired: 60, verdict: 'ai-better', skill: 0.05 }) },
+        { agentId: 'res1', total: 60, pending: 0, lastAt: null, ...score({ n: 120, nPaired: 120, verdict: 'ai-better', skill: 0.05 }) },
       ],
     };
     const s = agentRecordFor(b, { agentId: 'sam1', realizedUsd: -3, unrealizedUsd: 1, openPositions: 1, fills: 4 }, 'sam1');
@@ -345,6 +361,124 @@ describe('Go live: which agents go live', () => {
     expect(none.verdict).toBe('none');
     // Unmarked is unknown, never $0.
     expect(agentRecordFor(b, { agentId: 'res1', realizedUsd: 2, unrealizedUsd: null, openPositions: 1, fills: 1 }, 'res1').paperPnlUsd).toBeNull();
+  });
+});
+
+// ── Changing a live setup ───────────────────────────────────────────────────
+
+const app = vi.hoisted(() => ({ value: {} as Record<string, unknown> }));
+const toast = vi.hoisted(() => ({ success: vi.fn(), error: vi.fn(), warn: vi.fn(), info: vi.fn(), push: vi.fn() }));
+vi.mock('../src/state/AppStateProvider', () => ({ useApp: () => app.value }));
+vi.mock('../src/state/ToastProvider', () => ({ useToast: () => toast }));
+
+const liveCfg = {
+  ...multiCfg, accountMode: 'live', mcpTradeMode: 'live', ...STARTER_CAPS,
+} as Partial<TraderConfig>;
+const modes = (p: Partial<TraderConfig>) => Object.fromEntries((p.mcpAgents ?? []).map((a) => [a.id, a.mode]));
+
+describe('running the checklist again while live', () => {
+  it('starts from what is in force, and saving it unchanged changes nothing', () => {
+    const d = liveDraft(liveCfg);
+    expect(d).toEqual({ caps: { ...STARTER_CAPS }, approval: true, approvalOffAck: false, liveAgentIds: ['res1'] });
+    const after = { ...liveCfg, ...goLivePatch(liveCfg, d)! };
+    expect(currentCaps(after)).toEqual(currentCaps(liveCfg));
+    expect(after.mcpLiveApproval).toBe(true);
+    expect(liveAgents(after).map((a) => a.id)).toEqual(['res1']);
+  });
+
+  it('approvals that are off stay off, and the step says so', () => {
+    const c = { ...liveCfg, mcpLiveApproval: false };
+    const d = liveDraft(c);
+    expect(goLivePatch(c, d)!.mcpLiveApproval).toBe(false);
+    expect(goLiveSummary(d)).toMatch(/WITHOUT asking you per order/);
+    // Anything but an explicit false asks, as in the backend.
+    expect(liveDraft({ ...liveCfg, mcpLiveApproval: undefined }).approval).toBe(true);
+  });
+
+  it('adds a second agent and keeps the first', () => {
+    const d = liveDraft(liveCfg);
+    const p = goLivePatch(liveCfg, { ...d, liveAgentIds: [...d.liveAgentIds, 'sam1'] })!;
+    expect(modes(p)).toEqual({ default: 'paper', sam1: 'live', res1: 'live', off1: 'paper' });
+    expect(p).not.toHaveProperty('accountMode');
+    for (const k of CAP_KEYS) expect(p).not.toHaveProperty(k);
+  });
+
+  it('puts an unticked agent back on paper', () => {
+    const both = { ...liveCfg, ...goLivePatch(liveCfg, { ...liveDraft(liveCfg), liveAgentIds: ['sam1', 'res1'] })! };
+    expect(liveDraft(both).liveAgentIds).toEqual(['sam1', 'res1']);
+    const p = goLivePatch(both, { ...liveDraft(both), liveAgentIds: ['sam1'] })!;
+    expect(modes(p)).toEqual({ default: 'paper', sam1: 'live', res1: 'paper', off1: 'paper' });
+    // Nobody ticked is not "all on paper": it writes nothing, Back to paper does that.
+    expect(goLivePatch(both, { ...liveDraft(both), liveAgentIds: [] })).toBeNull();
+  });
+});
+
+describe('the Change button', () => {
+  beforeAll(() => {
+    (globalThis as unknown as { ResizeObserver: unknown }).ResizeObserver = class {
+      observe(): void {}
+      unobserve(): void {}
+      disconnect(): void {}
+    };
+    HTMLCanvasElement.prototype.getContext = (() => null) as never;
+  });
+  const q = <T extends HTMLElement>(name: string): T => document.querySelector(`[data-qa="${name}"]`) as T;
+  const settle = async (): Promise<void> => { await act(async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); }); };
+
+  const open = async (config: Partial<TraderConfig>) => {
+    const none = async (): Promise<void> => {};
+    const update = vi.fn(async (_p: Partial<TraderConfig>) => ({}));
+    app.value = {
+      config, credentialsAll: creds(true), backend: { authOk: true, status: 'running' },
+      refresh: { state: none, credentials: none, account: none, backend: none },
+    };
+    (window as unknown as { krypt: unknown }).krypt = {
+      config: { update },
+      credentials: { test: vi.fn(async () => ({ ok: true, data: { balanceUsd: 12 } })) },
+    };
+    const { GoLivePanel } = await import('../src/components/GoLivePanel');
+    render(createElement(GoLivePanel, {
+      board: board({ n: 2, nPaired: 2 }), paper: paper(0), onClose: vi.fn(),
+    }));
+    return update;
+  };
+
+  it('goes back to the checklist, and nothing is written until the last button', async () => {
+    const update = await open({ ...liveCfg, mcpLiveApproval: false });
+    expect(q('golive-done')).toBeTruthy();
+    fireEvent.click(q('golive-change'));
+    expect(q<HTMLInputElement>('golive-agent-res1').checked).toBe(true);
+    expect(q<HTMLInputElement>('golive-agent-sam1').checked).toBe(false);
+    // Off now, so off here: shown as such, not quietly switched back on.
+    expect(q('golive-step-approval').dataset.state).toBe('warn');
+    expect(q('golive-step-approval').textContent).toContain('sent without asking you');
+    // Adding an agent needs the key check and the record tick again.
+    fireEvent.click(q('golive-agent-sam1'));
+    expect(q<HTMLButtonElement>('golive-review').disabled).toBe(true);
+    fireEvent.click(q('golive-verify'));
+    await settle();
+    fireEvent.click(q('golive-record-ack'));
+    expect(q<HTMLButtonElement>('golive-review').disabled).toBe(false);
+    fireEvent.click(q('golive-review'));
+    expect(q('golive-summary').textContent).toContain('Live: Sports Sam, Careful Researcher.');
+    expect(q('golive-summary').textContent).toContain('WITHOUT asking you per order');
+    expect(update).not.toHaveBeenCalled();
+    fireEvent.click(q('golive-apply'));
+    await settle();
+    expect(update).toHaveBeenCalledTimes(1);
+    const sent = update.mock.calls[0][0];
+    expect(modes(sent)).toEqual({ default: 'paper', sam1: 'live', res1: 'live', off1: 'paper' });
+    expect(sent.mcpLiveApproval).toBe(false);
+    expect(Object.keys(sent).sort()).toEqual(['mcpAgents', 'mcpLiveApproval', 'mcpTradeMode']);
+    expect(screen.getByRole('button', { name: 'Change' })).toBeTruthy();
+  });
+
+  it('shows the caps, approvals and agents that are live now', async () => {
+    await open(liveCfg);
+    fireEvent.click(q('golive-change'));
+    expect(q('golive-step-approval').dataset.state).toBe('ok');
+    expect(q('golive-step-caps').textContent).toContain('$5.00/order');
+    expect(q('golive-step-agents').textContent).toContain('Careful Researcher goes live');
   });
 });
 

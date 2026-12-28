@@ -10,7 +10,7 @@ can run live.
 
 Honesty: this is a best-effort translation of Turbine's natural-language rules,
 not a bit-exact port. Turbine's mid-window sell-to-close exits are NOT modeled
-(our backtest holds to settlement), and price bands are applied as an ENTRY
+(ours are the app's own stop and take-profit, see EXIT_KEYS), and price bands are applied as an ENTRY
 window on the bought side. Archetypes that need stateful entry tracking
 (panic_fade) or simultaneous both-side entries (dual_side) are skipped.
 """
@@ -21,11 +21,21 @@ import os
 import sys
 from typing import Optional
 
+from config import DEFAULT_CONFIG
+
 # In a PyInstaller bundle the data file is unpacked under sys._MEIPASS (see the
 # --add-data entry in scripts/build-python.mjs); in dev it sits next to this
 # module.
 _BASE = getattr(sys, "_MEIPASS", os.path.dirname(__file__))
 _LIB_PATH = os.path.join(_BASE, "turbine_strategies.json")
+
+
+# The exits a strategy is scored with. They travel with it when it is added as a
+# runner: left out, the user's own stop applied and the runner was not the
+# strategy whose numbers they had just read.
+EXIT_KEYS = ("crypto15m_exit_threshold", "crypto15m_stop_loss_pct",
+             "crypto15m_take_profit_cents", "crypto15m_stop_slippage_cents")
+_EXITS = {k: DEFAULT_CONFIG[k] for k in EXIT_KEYS}
 
 
 def _ge(field: str, v: float) -> dict:
@@ -175,7 +185,7 @@ def import_all(path: str = _LIB_PATH) -> tuple[list[dict], list[dict]]:
     """Returns (imported, skipped). Each imported item:
     {name, asset, archetype, turbine, config}. House settlement-edge strategies
     are prepended (the measured-edge class)."""
-    imported: list[dict] = [dict(h) for h in _HOUSE]
+    imported: list[dict] = [{**h, "config": {**h["config"], **_EXITS}} for h in _HOUSE]
     skipped: list[dict] = []
     for s in load_library(path):
         cfg = import_strategy(s)
@@ -184,5 +194,5 @@ def import_all(path: str = _LIB_PATH) -> tuple[list[dict], list[dict]]:
         if cfg is None:
             skipped.append(entry)
         else:
-            imported.append({**entry, "config": cfg})
+            imported.append({**entry, "config": {**cfg, **_EXITS}})
     return imported, skipped
